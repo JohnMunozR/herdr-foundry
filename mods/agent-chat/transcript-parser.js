@@ -287,11 +287,54 @@ function injectAgyStep(state, step) {
   }
 }
 
+function applyQuestionAnswers(item, rawText) {
+  if (!item || item.kind !== "question") return;
+  const questions =
+    Array.isArray(item.questions) && item.questions.length > 0
+      ? item.questions
+      : item.question
+        ? [item.question]
+        : [];
+  if (questions.length === 0) return;
+
+  const answers = new Map();
+  const lines = String(rawText || "").replace(/\r\n?/g, "\n").split("\n");
+  for (const line of lines) {
+    const m = /^A(\d+):\s*(.*)$/.exec(line.trim());
+    if (m) {
+      answers.set(Number(m[1]), m[2].trim());
+    }
+  }
+  if (answers.size === 0) return;
+
+  for (let qi = 0; qi < questions.length; qi += 1) {
+    const q = questions[qi];
+    const qNum = qi + 1;
+    if (!answers.has(qNum)) continue;
+    const ans = answers.get(qNum) || "";
+    q.answered = true;
+    q.answer = ans;
+    let matchedAny = false;
+    for (const opt of q.options || []) {
+      const label = String(opt.label || "");
+      const isMatch = q.multiSelect
+        ? Boolean(ans && label && ans.includes(label))
+        : Boolean(ans) && (ans === label || ans === String(opt.index));
+      opt.selected = isMatch;
+      if (isMatch) matchedAny = true;
+    }
+    q.customAnswer = ans && !matchedAny ? ans : "";
+  }
+}
+
 function applyAgyResult(state, toolId, result) {
   const item = state.openTools.get(toolId);
   if (!item) return;
   item.outputPreview = truncatePreview(result.text);
   item.status = result.error ? "error" : "done";
+  if (item.kind === "question") {
+    applyQuestionAnswers(item, result.text);
+  }
   state.openTools.delete(toolId);
   const slotStep = state.agy.slotOf.get(toolId);
   if (slotStep !== undefined) {
@@ -376,22 +419,24 @@ function feedAgyObject(state, obj) {
       const args = c.args && typeof c.args === "object" ? c.args : {};
 
       if (rawName === "ask_question" && Array.isArray(args.questions) && args.questions.length > 0) {
-        const firstQ = args.questions[0];
+        const parsedQuestions = args.questions.map((q) => ({
+          title: q?.is_multi_select ? "Agent question (multi-select)" : "Agent question",
+          prompt: String(q?.question || ""),
+          multiSelect: Boolean(q?.is_multi_select),
+          options: (Array.isArray(q?.options) ? q.options : []).map((opt, idx) => ({
+            index: idx + 1,
+            label: String(opt),
+            recommended: String(opt).toLowerCase().includes("(recommended)"),
+            submitKeys: [String(idx + 1), "Enter"],
+          })),
+          allowCustom: true,
+        }));
         const qItem = {
           id: `q-${toolId}`,
           kind: "question",
           ts,
-          question: {
-            title: "Agent question",
-            prompt: String(firstQ.question || ""),
-            options: (Array.isArray(firstQ.options) ? firstQ.options : []).map((opt, idx) => ({
-              index: idx + 1,
-              label: String(opt),
-              recommended: String(opt).toLowerCase().includes("(recommended)"),
-              submitKeys: [String(idx + 1), "Enter"],
-            })),
-            allowCustom: true,
-          },
+          question: parsedQuestions[0],
+          questions: parsedQuestions,
         };
         state.items.push(qItem);
         state.openTools.set(toolId, qItem);

@@ -408,6 +408,9 @@ function estimateAssistantMarkdownHeight(md, width, fontSize) {
     } else if (b.kind === "quote") {
       const lines = countWrappedLines(cleanInlineMarkdown(b.text), Math.max(24, charsPerLine - 4));
       h += 6 + lines * lineH;
+    } else if (b.kind === "table") {
+      const rowCount = 1 + (b.rows ? b.rows.length : 0);
+      h += 16 + rowCount * Math.max(28, lineH + 10);
     } else if (b.kind === "hr") {
       h += 9;
     } else {
@@ -415,7 +418,7 @@ function estimateAssistantMarkdownHeight(md, width, fontSize) {
       h += lines * lineH;
     }
   }
-  return Math.max(68, Math.ceil(h + 8));
+  return Math.max(68, Math.ceil(h + 14));
 }
 
 /**
@@ -434,27 +437,50 @@ export function computeComposerHeight(text, contentWidth = 720, fontSize = 14, m
 }
 
 /**
- * Compute smooth breathing circle dimensions (expand -> contract cycle)
- * inside a fixed container box so there is zero layout shift.
+ * Compute smooth sub-pixel breathing circle dimensions (expand -> contract cycle)
+ * inside a fixed container box so there is zero layout shift at 60fps.
  */
 export function computeBreathingDotFrame(phase = 0, boxSize = 16) {
   const p = Number.isFinite(phase) ? phase : 0;
   const box = Math.max(10, Number(boxSize) || 16);
-  // Smooth cosine ease in [0, 1]
-  const t = 0.5 - 0.5 * Math.cos(p);
-  const coreMin = Math.max(4, Math.round(box * 0.30));
-  const coreMax = Math.max(coreMin + 2, Math.round(box * 0.62));
-  const coreSize = Math.round((coreMin + t * (coreMax - coreMin)) * 10) / 10;
+  // Smooth ease-in-out cosine curve in [0, 1]
+  const raw = 0.5 - 0.5 * Math.cos(p);
+  const t = raw * raw * (3 - 2 * raw); // smoothstep for silky turnaround at min/max
 
-  const haloMin = Math.max(coreMin + 2, Math.round(box * 0.45));
+  const coreMin = Math.max(4, box * 0.28);
+  const coreMax = Math.max(coreMin + 2, box * 0.64);
+  const coreSize = coreMin + t * (coreMax - coreMin);
+
+  const haloMin = Math.max(coreMin + 1.5, box * 0.42);
   const haloMax = box;
-  const haloSize = Math.round((haloMin + t * (haloMax - haloMin)) * 10) / 10;
+  const haloSize = haloMin + t * (haloMax - haloMin);
 
-  const haloAlpha = Math.round((0.14 + t * 0.24) * 255)
+  const haloAlpha = Math.round((0.12 + t * 0.26) * 255)
     .toString(16)
     .padStart(2, "0");
 
   return { box, coreSize, haloSize, haloAlpha };
+}
+
+export const ROW_ENTER_DURATION_MS = 240;
+
+/**
+ * Compute subtle upward glide + fade-in motion for newly arriving chat elements.
+ * Uses cubic ease-out so elements glide up 12px and clarify smoothly over 240ms.
+ */
+export function computeRowEnterMotion(enteredAt, now = Date.now(), durationMs = ROW_ENTER_DURATION_MS) {
+  const start = Number(enteredAt) || 0;
+  const dur = Math.max(1, Number(durationMs) || ROW_ENTER_DURATION_MS);
+  if (start <= 0) return { opacity: 1, offsetY: 0, done: true };
+  const elapsed = Math.max(0, now - start);
+  if (elapsed >= dur) return { opacity: 1, offsetY: 0, done: true };
+  const t = elapsed / dur;
+  const eased = 1 - Math.pow(1 - t, 3); // cubic ease-out
+  return {
+    opacity: 0.04 + 0.96 * eased,
+    offsetY: (1 - eased) * 12,
+    done: false,
+  };
 }
 
 export function filterSlashCommands(agentKind, query) {
@@ -495,10 +521,35 @@ export function stripSubmitNewline(now, before) {
   return cur.slice(i, cur.length - j) === "\n" ? before : cur;
 }
 
+const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+
+function splitTableRow(line) {
+  let trimmed = String(line || "").trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+function parseTableAlignments(sepLine) {
+  return splitTableRow(sepLine).map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    return "left";
+  });
+}
+
+function isTableStart(lines, idx) {
+  if (idx + 1 >= lines.length) return false;
+  const header = lines[idx];
+  const sep = lines[idx + 1];
+  return header.includes("|") && TABLE_SEPARATOR_RE.test(sep);
+}
+
 /**
- * Single-pass O(n) Markdown block parser for Agent Chat replies so every block
- * renders with native GPUI `div()`/`v_flex()` and strictly obeys `.font_family(chatFont)`
- * and `.text_size(chatFontSize)` (unlike TextView.markdown which locks to Herdr's global UI font).
+ * Single-pass O(n) Markdown block parser for Agent Chat replies (used for virtualized
+ * height estimation and structured block inspection, including GFM tables).
  */
 export function parseChatMarkdownBlocks(markdown) {
   const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
@@ -559,21 +610,47 @@ export function parseChatMarkdownBlocks(markdown) {
       continue;
     }
 
-    // List item (unordered or ordered)
+    // List item (unordered, ordered, or GFM task checkbox)
     const listMatch = /^(\s*)(?:[-*+]|\d+\.)\s+(.+)$/.exec(line);
     if (listMatch) {
       const items = [];
       while (i < lines.length) {
         const m = /^(\s*)(?:([-*+])|(\d+\.))\s+(.+)$/.exec(lines[i]);
         if (!m) break;
+        let text = m[4].trim();
+        let marker = m[3] || "•";
+        let checked = null;
+        if (!m[3]) {
+          const taskMatch = /^\[([ xX])\]\s+(.*)$/.exec(text);
+          if (taskMatch) {
+            checked = taskMatch[1].toLowerCase() === "x";
+            marker = checked ? "☑" : "☐";
+            text = taskMatch[2];
+          }
+        }
         items.push({
           indent: Math.min(3, Math.floor(m[1].length / 2)),
-          marker: m[3] || "•",
-          text: m[4].trim(),
+          marker,
+          checked,
+          text,
         });
         i += 1;
       }
       blocks.push({ kind: "list", items });
+      continue;
+    }
+
+    // GFM Table (header row + alignment separator + body rows)
+    if (isTableStart(lines, i)) {
+      const headers = splitTableRow(lines[i]);
+      const alignments = parseTableAlignments(lines[i + 1]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      blocks.push({ kind: "table", headers, alignments, rows });
       continue;
     }
 
@@ -586,7 +663,8 @@ export function parseChatMarkdownBlocks(markdown) {
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
       !/^(\s*)(?:[-*+]|\d+\.)\s+/.test(lines[i]) &&
-      !/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(lines[i])
+      !/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(lines[i]) &&
+      !isTableStart(lines, i)
     ) {
       pLines.push(lines[i]);
       i += 1;
@@ -600,13 +678,87 @@ export function parseChatMarkdownBlocks(markdown) {
 }
 
 /**
- * Clean inline Markdown markers for crisp display in native GPUI containers
- * (strips raw **bold** markers and turns [label](url) into clean label text).
+ * Tokenize inline Markdown formatting into styled spans for native GPUI rendering.
+ * Supports `inline code`, [links](url), ***bold italic***, **bold**, ~~strike~~, and *italic*.
+ */
+export function parseInlineMarkdown(text) {
+  const input = String(text || "");
+  if (!input) return [];
+  const re =
+    /(`[^`\n]+`|\[([^\]\n]+)\]\(([^)\s]+)\)|\*\*\*([^*\n]+)\*\*\*|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\*([^*\n]+)\*)/g;
+  const tokens = [];
+  let lastIdx = 0;
+  let m;
+  while ((m = re.exec(input)) !== null) {
+    if (m.index > lastIdx) {
+      tokens.push({ kind: "text", text: input.slice(lastIdx, m.index) });
+    }
+    const raw = m[1];
+    if (raw.startsWith("`")) {
+      tokens.push({ kind: "code", text: raw.slice(1, -1) });
+    } else if (m[2] !== undefined && m[3] !== undefined) {
+      tokens.push({ kind: "link", text: m[2], url: m[3] });
+    } else if (m[4] !== undefined) {
+      tokens.push({ kind: "bold_italic", text: m[4] });
+    } else if (m[5] !== undefined) {
+      tokens.push({ kind: "bold", text: m[5] });
+    } else if (m[6] !== undefined) {
+      tokens.push({ kind: "strike", text: m[6] });
+    } else if (m[7] !== undefined) {
+      tokens.push({ kind: "italic", text: m[7] });
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < input.length) {
+    tokens.push({ kind: "text", text: input.slice(lastIdx) });
+  }
+  return tokens;
+}
+
+/**
+ * Clean inline Markdown markers for crisp display in plain-text summaries & height estimation.
  */
 export function cleanInlineMarkdown(text) {
-  return String(text || "")
-    .replace(/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1");
+  return parseInlineMarkdown(text)
+    .map((tok) => tok.text)
+    .join("");
+}
+
+/**
+ * Extract unique Markdown links (`[label](url)`) outside fenced code blocks
+ * so Agent Chat can expose 1-click link chips outside the virtualized list.
+ */
+export function extractMarkdownLinks(markdown, maxLinks = 8) {
+  const blocks = parseChatMarkdownBlocks(markdown);
+  const seen = new Set();
+  const links = [];
+
+  const collect = (text) => {
+    if (!text || links.length >= maxLinks) return;
+    for (const tok of parseInlineMarkdown(text)) {
+      if (tok.kind !== "link" || !tok.url) continue;
+      if (seen.has(tok.url)) continue;
+      seen.add(tok.url);
+      links.push({ label: tok.text || tok.url, url: tok.url });
+      if (links.length >= maxLinks) return;
+    }
+  };
+
+  for (const b of blocks) {
+    if (links.length >= maxLinks) break;
+    if (b.kind === "code" || b.kind === "hr") continue;
+    if (b.kind === "list") {
+      for (const li of b.items || []) collect(li.text);
+    } else if (b.kind === "table") {
+      for (const h of b.headers || []) collect(h);
+      for (const row of b.rows || []) {
+        for (const cell of row || []) collect(cell);
+      }
+    } else {
+      collect(b.text);
+    }
+  }
+  return links;
 }
 
 /**

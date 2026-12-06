@@ -6,11 +6,13 @@ import {
   toggleTabChatMode,
   computeBreathingDotFrame,
   computeComposerHeight,
+  computeRowEnterMotion,
   describeWorkingActivity,
   detectAgentKind,
   groupChatItems,
   estimateChatRowHeight,
   extractFirstPromptFromTranscriptHead,
+  extractMarkdownLinks,
   extractSlashCommandTerminalOutput,
   filterSlashCommands,
   extractToolFilePath,
@@ -23,6 +25,7 @@ import {
   parseAgyModelsOutput,
   parseAgyUsageOutput,
   parseChatMarkdownBlocks,
+  parseInlineMarkdown,
   parseClipboardFileUris,
   removeAttachedPath,
   stripSubmitNewline,
@@ -355,21 +358,59 @@ test("parseBlockedCard parses Claude Code approval prompts and numbered question
   assert.match(card.command, /npm test/);
   assert.equal(card.options.length, 3);
   assert.equal(card.options[0].style, "primary");
+  assert.equal(card.options[0].selected, true);
+  assert.equal(card.options[1].selected, false);
   assert.equal(card.options[2].style, "danger");
-  assert.deepEqual(card.options[0].submitKeys, ["1", "Enter"]);
+  assert.deepEqual(card.options[0].submitKeys, ["Enter"]);
+  assert.deepEqual(card.options[1].submitKeys, ["Down", "Enter"]);
+  assert.deepEqual(card.options[2].submitKeys, ["Down", "Down", "Enter"]);
 
   const questionScreen = [
     "Which agent parser should be prioritized?",
-    "❯ 1. (Recommended) Claude Code & Antigravity",
-    "  2. Codex",
+    "  1. (Recommended) Claude Code & Antigravity",
+    "❯ 2. Codex",
     "  3. Type something else",
   ].join("\n");
 
   const qCard = parseBlockedCard(questionScreen, "agy");
   assert.equal(qCard.kind, "question");
+  assert.equal(qCard.multiSelect, false);
   assert.equal(qCard.options.length, 3);
   assert.equal(qCard.options[0].recommended, true);
+  assert.equal(qCard.options[1].selected, true);
+  assert.deepEqual(qCard.options[0].submitKeys, ["Up", "Enter"]);
+  assert.deepEqual(qCard.options[1].submitKeys, ["Enter"]);
+  assert.deepEqual(qCard.options[2].submitKeys, ["Down", "Enter"]);
   assert.equal(qCard.allowCustom, true);
+
+  // Without a cursor glyph, fall back to numeric submit keys
+  const plainNumbered = [
+    "Choose target:",
+    "1. Staging",
+    "2. Production",
+  ].join("\n");
+  const plainCard = parseBlockedCard(plainNumbered, "claude");
+  assert.deepEqual(plainCard.options[0].submitKeys, ["1", "Enter"]);
+  assert.deepEqual(plainCard.options[1].submitKeys, ["2", "Enter"]);
+
+  // Multi-select checkbox prompt uses Space to toggle and Enter to confirm
+  const multiScreen = [
+    "Which elements worked well?",
+    "❯ [x] 1. (Recommended) Tables",
+    "  [ ] 2. Lists and checkboxes",
+    "  [ ] 3. Code blocks",
+    "Space to toggle · Enter to confirm",
+  ].join("\n");
+  const mCard = parseBlockedCard(multiScreen, "agy");
+  assert.equal(mCard.kind, "question");
+  assert.equal(mCard.multiSelect, true);
+  assert.deepEqual(mCard.confirmKeys, ["Enter"]);
+  assert.equal(mCard.options.length, 3);
+  assert.equal(mCard.options[0].checked, true);
+  assert.equal(mCard.options[1].checked, false);
+  assert.deepEqual(mCard.options[0].toggleKeys, ["Space"]);
+  assert.deepEqual(mCard.options[1].toggleKeys, ["Down", "Space"]);
+  assert.deepEqual(mCard.options[2].toggleKeys, ["Down", "Down", "Space"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -584,4 +625,110 @@ test("model presets, usage summary, and resume transcript title extraction work 
   assert.ok(maxDot.coreSize > minDot.coreSize);
   assert.ok(maxDot.haloSize > minDot.haloSize);
   assert.match(maxDot.haloAlpha, /^[0-9a-f]{2}$/);
+
+  // New chat row enter motion glides upward from 12px and clarifies from ~0.04 to 1.0 over 240ms
+  const enterStart = computeRowEnterMotion(1000, 1000, 240);
+  const enterMid = computeRowEnterMotion(1000, 1120, 240);
+  const enterEnd = computeRowEnterMotion(1000, 1240, 240);
+  assert.equal(enterStart.done, false);
+  assert.ok(enterStart.opacity < 0.1 && enterStart.offsetY > 11);
+  assert.ok(enterMid.opacity > enterStart.opacity && enterMid.offsetY < enterStart.offsetY);
+  assert.deepEqual(enterEnd, { opacity: 1, offsetY: 0, done: true });
+});
+
+test("parseChatMarkdownBlocks parses GFM tables and multi-question transcripts preserve all questions", () => {
+  const md = [
+    "Intro paragraph.",
+    "",
+    "| Component | Status | Count |",
+    "| :--- | :---: | ---: |",
+    "| Tables | OK | 1 |",
+    "| Lists | OK | 3 |",
+  ].join("\n");
+  const blocks = parseChatMarkdownBlocks(md);
+  const table = blocks.find((b) => b.kind === "table");
+  assert.ok(table);
+  assert.deepEqual(table.headers, ["Component", "Status", "Count"]);
+  assert.deepEqual(table.alignments, ["left", "center", "right"]);
+  assert.equal(table.rows.length, 2);
+
+  const tableHeight = estimateChatRowHeight({ id: "t1", kind: "assistant", markdown: md }, 720, null, 14);
+  const plainHeight = estimateChatRowHeight({ id: "t2", kind: "assistant", markdown: "Intro paragraph." }, 720, null, 14);
+  assert.ok(tableHeight > plainHeight + 60);
+
+  // Inline markdown tokenizer covers bold, italic, bold_italic, strike, code, and link
+  const spans = parseInlineMarkdown(
+    "Normal **bold** *italic* ***both*** ~~strike~~ `code` [docs](https://example.com)",
+  );
+  assert.deepEqual(
+    spans.filter((s) => s.kind !== "text").map((s) => [s.kind, s.text, s.url || ""]),
+    [
+      ["bold", "bold", ""],
+      ["italic", "italic", ""],
+      ["bold_italic", "both", ""],
+      ["strike", "strike", ""],
+      ["code", "code", ""],
+      ["link", "docs", "https://example.com"],
+    ],
+  );
+
+  // Task list checkboxes parse checked state
+  const taskBlocks = parseChatMarkdownBlocks("- [x] Done\n- [ ] Todo");
+  assert.equal(taskBlocks[0].kind, "list");
+  assert.equal(taskBlocks[0].items[0].checked, true);
+  assert.equal(taskBlocks[0].items[0].marker, "☑");
+  assert.equal(taskBlocks[0].items[1].checked, false);
+  assert.equal(taskBlocks[0].items[1].marker, "☐");
+
+  // extractMarkdownLinks collects deduplicated links outside fenced code blocks
+  const extractedLinks = extractMarkdownLinks(
+    "See [Docs](https://example.com) and [main.js](file:///repo/main.js#L10).\n```md\n[ignored](https://ignored.test)\n```\nRepeat [Docs2](https://example.com).",
+  );
+  assert.deepEqual(extractedLinks, [
+    { label: "Docs", url: "https://example.com" },
+    { label: "main.js", url: "file:///repo/main.js#L10" },
+  ]);
+
+  const state = createParserState("agy");
+  feedTranscriptChunk(
+    state,
+    JSON.stringify({
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      content: "",
+      tool_calls: [
+        {
+          name: "ask_question",
+          args: {
+            questions: [
+              { question: "First?", options: ["(Recommended) A", "B"], is_multi_select: false },
+              { question: "Second?", options: ["X", "Y"], is_multi_select: true },
+            ],
+          },
+        },
+      ],
+    }) + "\n",
+  );
+  feedTranscriptChunk(
+    state,
+    JSON.stringify({
+      step_index: 2,
+      source: "USER",
+      type: "GENERIC",
+      content: "Duration: 5s\nA1: B\nA2: X, Y",
+    }) + "\n",
+  );
+  const qItem = state.items.find((i) => i.kind === "question");
+  assert.ok(qItem);
+  assert.equal(qItem.questions.length, 2);
+  assert.equal(qItem.questions[0].multiSelect, false);
+  assert.equal(qItem.questions[0].answered, true);
+  assert.equal(qItem.questions[0].options[0].selected, false);
+  assert.equal(qItem.questions[0].options[1].selected, true);
+  assert.equal(qItem.questions[1].multiSelect, true);
+  assert.equal(qItem.questions[1].answered, true);
+  assert.equal(qItem.questions[1].options[0].selected, true);
+  assert.equal(qItem.questions[1].options[1].selected, true);
+  assert.equal(qItem.question.prompt, "First?");
 });
