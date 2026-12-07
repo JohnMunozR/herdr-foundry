@@ -7,6 +7,7 @@ import {
   Textarea,
   Scrollbar,
   ScrollHandle,
+  TextView,
 } from "gpui-base";
 import {
   spaces,
@@ -36,7 +37,7 @@ import {
   DEFAULT_INITIAL_WINDOW,
   agentDisplayName,
   basenameOf,
-  cleanInlineMarkdown,
+  buildFencedCodeMarkdown,
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
@@ -45,6 +46,7 @@ import {
   describeWorkingActivity,
   ROW_ENTER_DURATION_MS,
   detectAgentKind,
+  escapePlainTextForMarkdown,
   extractFirstPromptFromTranscriptHead,
   extractMarkdownLinks,
   extractSlashCommandTerminalOutput,
@@ -58,12 +60,10 @@ import {
   normalizeAttachedPaths,
   parseAgyModelsOutput,
   parseAgyUsageOutput,
-  parseChatMarkdownBlocks,
-  parseInlineMarkdown,
   parseClipboardFileUris,
   removeAttachedPath,
   resolveMainStackTarget,
-  splitCodePillLines,
+  segmentChatMarkdown,
   stripSubmitNewline,
   summarizeSessionUsage,
   toggleTabChatMode,
@@ -240,7 +240,8 @@ export default class AgentChat extends View {
     this.parserState = null;
     this.groupedItems = [];
     this.visibleRows = [];
-    this.parsedBlocksCache = new WeakMap();
+    this.segmentedMdCache = new WeakMap();
+    this.activeSelectionText = "";
     this.visibleLimit = DEFAULT_INITIAL_WINDOW;
     this.contentWidth = 720;
     this.scrollCheckTask = null;
@@ -440,6 +441,7 @@ export default class AgentChat extends View {
       this.parserState = null;
       this.groupedItems = [];
       this.visibleRows = [];
+      this.activeSelectionText = "";
       this.blockedCard = null;
       this.slashOutputs = [];
       this.cancelSlashCaptureTasks();
@@ -745,14 +747,45 @@ export default class AgentChat extends View {
     } catch {}
   }
 
-  getParsedBlocks(item) {
+  getSegmentedMarkdown(item) {
     const md = String(item?.markdown || "");
-    if (!item || typeof item !== "object") return parseChatMarkdownBlocks(md);
-    const cached = this.parsedBlocksCache?.get(item);
-    if (cached && cached.md === md) return cached.blocks;
-    const blocks = parseChatMarkdownBlocks(md);
-    this.parsedBlocksCache?.set(item, { md, blocks });
-    return blocks;
+    if (!item || typeof item !== "object") return segmentChatMarkdown(md);
+    const cached = this.segmentedMdCache?.get(item);
+    if (cached && cached.md === md) return cached.segments;
+    const segments = segmentChatMarkdown(md);
+    this.segmentedMdCache?.set(item, { md, segments });
+    return segments;
+  }
+
+  renderSelectableMarkdown(id, markdown, {
+    font = "",
+    fontSize = 13.5,
+    lineHeight = CHAT_BODY_LINE_HEIGHT_MULT,
+    textColor,
+    align = "left",
+    bold = false,
+  } = {}) {
+    return div()
+      .w_full()
+      .min_w(0)
+      .when(Boolean(font), (el) => el.font_family(font))
+      .text_size(fontSize)
+      .line_height(lineHeight)
+      .when(Boolean(textColor), (el) => el.text_color(textColor))
+      .when(bold, (el) => el.font_semibold())
+      .when(align === "center", (el) => el.text_center())
+      .when(align === "right", (el) => el.text_right())
+      .child(
+        TextView.markdown(id, String(markdown || ""))
+          .selectable(true)
+          .scrollable(false)
+          .raw_html(false)
+          .w_full()
+          .on_link_click((url, linkCx) => this.handleMarkdownLinkClick(url, linkCx))
+          .on_selection_change((sel) => {
+            this.activeSelectionText = sel?.text || "";
+          })
+      );
   }
 
   rebuildVisibleRows() {
@@ -1396,9 +1429,9 @@ export default class AgentChat extends View {
     const { chatFont, chatFontSize } = this.getLayoutSettings();
     const enteredAt = item.id ? this.rowEnterTimes?.get(item.id) : null;
     const motion = enteredAt ? computeRowEnterMotion(enteredAt) : null;
-    const body = this.renderItemBody(item, t, mono, cx, chatFontSize);
-    const isExpandable = item.kind === "thinking" || item.kind === "tool_group";
     const rowId = item.id || `chat-row-${rowIndex}`;
+    const body = this.renderItemBody(item, t, mono, cx, chatFontSize, rowId);
+    const isExpandable = item.kind === "tool_group";
     return div()
       .id(rowId)
       .w_full()
@@ -1421,14 +1454,17 @@ export default class AgentChat extends View {
       .child(body);
   }
 
-  renderItemBody(item, t, mono, cx, chatFontSize = 14) {
+  renderItemBody(item, t, mono, cx, chatFontSize = 14, rowId = null) {
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
+    const resolvedRowId = rowId || item?.id || "row";
 
     if (item.kind === "user") {
       const titleSize = Math.max(20, Math.min(28, chatFontSize + 7));
+      const userText = String(item.text || "");
       return v_flex()
         .w_full()
+        .min_w(0)
         .pt(12)
         .pb(6)
         .gap(5)
@@ -1442,13 +1478,18 @@ export default class AgentChat extends View {
             .child("QUERY")
         )
         .child(
-          div()
-            .w_full()
-            .font_family(fonts.serif)
-            .text_size(titleSize)
-            .line_height(1.35)
-            .text_color(p.inkPrimary)
-            .child(item.text)
+          userText.trim().length > 0
+            ? this.renderSelectableMarkdown(
+                `chat-tv-user-${resolvedRowId}`,
+                escapePlainTextForMarkdown(userText),
+                {
+                  font: fonts.serif,
+                  fontSize: titleSize,
+                  lineHeight: 1.35,
+                  textColor: p.inkPrimary,
+                },
+              )
+            : div().w_full()
         );
     }
 
@@ -1456,7 +1497,7 @@ export default class AgentChat extends View {
       const copied = this.copiedId === item.id;
       const { chatFont } = this.getLayoutSettings();
       const bodyFont = chatFont || fonts.sans;
-      const blocks = this.getParsedBlocks(item);
+      const segments = this.getSegmentedMarkdown(item);
       const isLastRow = this.visibleRows?.[this.visibleRows.length - 1]?.id === item.id;
       const isStreaming = Boolean(
         isLastRow && (this.activeAgent?.status === "working" || this.sending)
@@ -1471,31 +1512,67 @@ export default class AgentChat extends View {
         .font_family(bodyFont)
         .child(
           h_flex()
+            .w_full()
             .items_center()
-            .gap(8)
+            .justify_between()
             .child(
-              isStreaming
-                ? this.renderBreathingDot(p.accent, 14)
-                : div()
-                    .w(7)
-                    .h(7)
-                    .rounded_full()
-                    .bg(p.inkMuted)
+              h_flex()
+                .items_center()
+                .gap(8)
+                .child(
+                  isStreaming
+                    ? this.renderBreathingDot(p.accent, 14)
+                    : div()
+                        .w(7)
+                        .h(7)
+                        .rounded_full()
+                        .bg(p.inkMuted)
+                )
+                .child(
+                  div()
+                    .font_family(fonts.mono)
+                    .text_size(11)
+                    .text_color(isStreaming ? p.accent : p.inkSecondary)
+                    .child(isStreaming ? "Synthesizing..." : "Answer")
+                )
+                .when(copied, (el) =>
+                  el.child(
+                    div()
+                      .font_family(fonts.mono)
+                      .text_size(10)
+                      .text_color(p.accent)
+                      .child("· Copied")
+                  )
+                )
             )
-            .child(
-              div()
-                .font_family(fonts.mono)
-                .text_size(11)
-                .text_color(isStreaming ? p.accent : p.inkSecondary)
-                .child(isStreaming ? "Synthesizing..." : "Answer")
-            )
-            .when(copied, (el) =>
+            .when(Boolean(item.markdown), (el) =>
               el.child(
-                div()
-                  .font_family(fonts.mono)
-                  .text_size(10)
-                  .text_color(p.accent)
-                  .child("· Copied")
+                h_flex()
+                  .id(`answer-copy-${resolvedRowId}`)
+                  .h(20)
+                  .px(8)
+                  .gap(4)
+                  .items_center()
+                  .rounded_full()
+                  .border_1()
+                  .border_color(copied ? p.accent : p.borderHairline)
+                  .bg(copied ? p.accentSoft : p.surface)
+                  .cursor_pointer()
+                  .tooltip("Copy full answer")
+                  .hover((s) => s.bg(p.hover).border_color(p.accent))
+                  .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                  .on_click((_e, cCx) => {
+                    cCx.stop_propagation();
+                    this.copyText(item.id, item.markdown || "", cCx);
+                  })
+                  .child(svg(ICON.copy).size(10).text_color(copied ? p.accent : p.inkMuted))
+                  .child(
+                    div()
+                      .font_family(fonts.mono)
+                      .text_size(9.5)
+                      .text_color(copied ? p.accent : p.inkSecondary)
+                      .child(copied ? "Copied" : "Copy")
+                  )
               )
             )
         )
@@ -1504,17 +1581,25 @@ export default class AgentChat extends View {
             .w_full()
             .min_w(0)
             .gap(7)
-            .children(blocks.map((b) => this.renderMarkdownBlock(b, t, mono, bodyFont, chatFontSize, fonts)))
+            .children(
+              segments.map((seg, segIdx) =>
+                this.renderMarkdownSegment(seg, segIdx, resolvedRowId, t, mono, bodyFont, chatFontSize, fonts)
+              )
+            )
         );
     }
 
     if (item.kind === "thinking") {
       const expanded = this.isItemExpanded(item);
+      const { chatFont } = this.getLayoutSettings();
+      const bodyFont = chatFont || fonts.sans;
+      const thinkText = String(item.text || "");
       return v_flex()
         .w_full()
         .gap(5)
         .child(
           h_flex()
+            .id(`thinking-hdr-${resolvedRowId}`)
             .h(24)
             .px(6)
             .gap(6)
@@ -1522,6 +1607,7 @@ export default class AgentChat extends View {
             .rounded(6)
             .cursor_pointer()
             .hover((s) => s.bg(p.hover))
+            .on_click((_e, clickCx) => this.toggleItemExpanded(item.id, clickCx))
             .child(svg(expanded ? ICON.chevDown : ICON.chevRight).size(11).text_color(p.inkMuted))
             .child(
               div()
@@ -1534,15 +1620,28 @@ export default class AgentChat extends View {
         .when(expanded, (el) =>
           el.child(
             div()
+              .w_full()
+              .min_w(0)
               .px(12)
               .py(9)
               .rounded(10)
               .bg(p.surface)
               .border_1()
               .border_color(p.borderHairline)
-              .text_size(12)
-              .text_color(p.inkSecondary)
-              .child(item.text)
+              .child(
+                thinkText.trim().length > 0
+                  ? this.renderSelectableMarkdown(
+                      `chat-tv-think-${resolvedRowId}`,
+                      escapePlainTextForMarkdown(thinkText),
+                      {
+                        font: bodyFont,
+                        fontSize: 12,
+                        lineHeight: 1.45,
+                        textColor: p.inkSecondary,
+                      },
+                    )
+                  : div().w_full()
+              )
           )
         );
     }
@@ -1915,240 +2014,108 @@ export default class AgentChat extends View {
       .child(item.text || "");
   }
 
-  renderInlineMarkdown(text, {
-    p,
-    mono,
-    chatFont,
-    fontSize,
-    textColor,
-    bold = false,
-    inlineOnly = false,
-    align = "left",
-    lineHeight = CHAT_BODY_LINE_HEIGHT_MULT,
-    maxWidthPx = 0,
-  }) {
-    const raw = String(text || "");
-    const widthScale = this.isWindows ? 1.12 : 1.04;
-    const codeFs = Math.max(10.5, fontSize - 1.5);
-    const maxCodeChars = maxWidthPx > 0
-      ? Math.max(6, Math.floor((maxWidthPx - 16) / (codeFs * 0.64 * widthScale)))
-      : 0;
-    const maxWordChars = maxWidthPx > 0
-      ? Math.max(8, Math.floor(maxWidthPx / (fontSize * (bold ? 0.62 : 0.58) * widthScale)))
-      : 0;
-    const hasOverlongWord = (str) => {
-      if (!maxWordChars || str.length <= maxWordChars) return false;
-      const parts = str.split(/\s+/);
-      for (let i = 0; i < parts.length; i += 1) {
-        if (parts[i].length > maxWordChars) return true;
-      }
-      return false;
-    };
-    const applyBase = (el) => {
-      let out = el.text_size(fontSize).line_height(lineHeight).text_color(textColor);
-      if (chatFont) out = out.font_family(chatFont);
-      if (bold) out = out.font_semibold();
-      if (align === "center") out = out.text_center();
-      else if (align === "right") out = out.text_right();
-      return out;
-    };
-
-    const renderLine = (lineText) => {
-      const tokens = parseInlineMarkdown(lineText);
-      if (tokens.length === 0) {
-        return applyBase(div().w_full().min_w(0).child(""));
-      }
-      if (tokens.length === 1 && tokens[0].kind === "text" && !hasOverlongWord(tokens[0].text)) {
-        return applyBase(
-          div()
-            .when(!inlineOnly, (el) => el.w_full())
-            .min_w(0)
-            .whitespace_normal()
-            .child(tokens[0].text),
-        );
-      }
-
-      const nodes = [];
-      for (let ti = 0; ti < tokens.length; ti += 1) {
-        const tok = tokens[ti];
-        if (tok.kind === "code") {
-          const pillLines = maxCodeChars > 0 ? splitCodePillLines(tok.text, maxCodeChars) : [tok.text];
-          if (pillLines.length <= 1) {
-            nodes.push(
-              div()
-                .max_w_full()
-                .px(5)
-                .py(1)
-                .mx(1)
-                .rounded(4)
-                .bg(p.elevated)
-                .border_1()
-                .border_color(p.borderHairline)
-                .font_family(mono)
-                .text_size(codeFs)
-                .line_height(1.35)
-                .text_color(p.inkPrimary)
-                .child(pillLines[0] || "")
-            );
-          } else {
-            nodes.push(
-              v_flex()
-                .max_w_full()
-                .px(5)
-                .py(1)
-                .mx(1)
-                .rounded(4)
-                .bg(p.elevated)
-                .border_1()
-                .border_color(p.borderHairline)
-                .font_family(mono)
-                .text_size(codeFs)
-                .line_height(1.35)
-                .text_color(p.inkPrimary)
-                .children(pillLines.map((pl) => div().child(pl)))
-            );
-          }
-          continue;
-        }
-
-        // Attach trailing whitespace to each word so flex_wrap wraps cleanly with half the GPUI nodes
-        const pieces = tok.text.match(/\S+\s*|\s+/g) || [tok.text];
-        for (let pi = 0; pi < pieces.length; pi += 1) {
-          const piece = pieces[pi];
-          const chunks = maxWordChars > 0 && piece.trim().length > maxWordChars
-            ? splitCodePillLines(piece, maxWordChars)
-            : [piece];
-          for (let ci = 0; ci < chunks.length; ci += 1) {
-            let span = div().text_size(fontSize).line_height(lineHeight);
-            if (chatFont) span = span.font_family(chatFont);
-            if (tok.kind === "bold") {
-              span = span.font_bold().text_color(p.inkPrimary);
-            } else if (tok.kind === "italic") {
-              span = span.italic().text_color(textColor);
-            } else if (tok.kind === "bold_italic") {
-              span = span.font_bold().italic().text_color(p.inkPrimary);
-            } else if (tok.kind === "strike") {
-              span = span.line_through().text_color(p.inkMuted);
-            } else if (tok.kind === "link") {
-              span = span
-                .underline()
-                .text_color(p.accent)
-                .when(Boolean(tok.url), (el) =>
-                  el
-                    .id(`chat-md-link-${(this._linkSeq = (this._linkSeq || 0) + 1)}`)
-                    .cursor_pointer()
-                    .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
-                    .on_click((_e, lCx) => {
-                      lCx.stop_propagation();
-                      this.handleMarkdownLinkClick(tok.url, lCx);
-                    })
-                );
-            } else {
-              span = span.text_color(textColor);
-              if (bold) span = span.font_semibold();
-            }
-            nodes.push(span.child(chunks[ci]));
-          }
-        }
-      }
-
-      return h_flex()
-        .when(!inlineOnly, (el) => el.w_full())
-        .min_w(0)
-        .flex_wrap()
-        .items_baseline()
-        .when(align === "center", (el) => el.justify_center())
-        .when(align === "right", (el) => el.justify_end())
-        .children(nodes);
-    };
-
-    const lines = raw.split("\n");
-    if (lines.length === 1) {
-      return renderLine(lines[0]);
-    }
-    return v_flex()
-      .when(!inlineOnly, (el) => el.w_full())
-      .min_w(0)
-      .gap(2)
-      .children(lines.map((l) => renderLine(l)));
-  }
-
-  renderMarkdownBlock(block, t, mono, chatFont, fontSize, fonts = null) {
+  renderMarkdownSegment(seg, segIdx, rowId, t, mono, chatFont, fontSize, fonts = null) {
     const p = resolveEditorialPalette(t);
     const f = fonts || resolveEditorialFonts(settings?.());
+    const bodyFont = chatFont || f.sans;
     const codeFont = f.mono || mono;
-    const effectiveWidth = computeEffectiveColumnWidth(this.contentWidth);
-    const applyFont = (el) => (chatFont ? el.font_family(chatFont) : el);
 
-    if (block.kind === "heading") {
-      const sz = block.level === 1 ? fontSize + 5 : block.level === 2 ? fontSize + 3 : fontSize + 1;
-      const hFont = block.level <= 2 ? f.serif : (chatFont || f.sans);
-      return div()
-        .w_full()
-        .pt(6)
-        .child(
-          this.renderInlineMarkdown(block.text, {
-            p,
-            mono: codeFont,
-            chatFont: hFont,
-            fontSize: sz,
-            textColor: p.inkPrimary,
-            bold: block.level > 2,
-            lineHeight: 1.35,
-            maxWidthPx: effectiveWidth,
-          })
-        );
-    }
-
-    if (block.kind === "code") {
+    if (seg.kind === "code") {
+      const codeId = `code-${rowId}-${segIdx}`;
+      const codeCopied = this.copiedId === codeId;
+      const codeText = String(seg.code || "");
       return v_flex()
         .w_full()
+        .min_w(0)
         .rounded(10)
         .bg(p.surface)
         .border_1()
         .border_color(p.borderHairline)
         .overflow_hidden()
-        .when(Boolean(block.lang), (el) =>
-          el.child(
-            div()
-              .px(12)
-              .py(4)
-              .bg(p.elevated)
-              .border_b(1)
-              .border_color(p.borderHairline)
-              .font_family(codeFont)
-              .text_size(Math.max(10, fontSize - 2.5))
-              .text_color(p.inkMuted)
-              .child(block.lang),
-          ),
+        .child(
+          h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px(12)
+            .py(4)
+            .bg(p.elevated)
+            .border_b(1)
+            .border_color(p.borderHairline)
+            .child(
+              div()
+                .font_family(codeFont)
+                .text_size(Math.max(10, fontSize - 2.5))
+                .text_color(p.inkMuted)
+                .child(seg.lang || "code")
+            )
+            .child(
+              h_flex()
+                .id(`code-copy-${rowId}-${segIdx}`)
+                .h(18)
+                .px(7)
+                .gap(4)
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(codeCopied ? p.accent : p.borderHairline)
+                .bg(codeCopied ? p.accentSoft : p.surface)
+                .cursor_pointer()
+                .hover((s) => s.bg(p.hover).border_color(p.accent))
+                .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                .on_click((_e, cCx) => {
+                  cCx.stop_propagation();
+                  this.copyText(codeId, codeText, cCx);
+                })
+                .child(
+                  div()
+                    .font_family(codeFont)
+                    .text_size(9.5)
+                    .text_color(codeCopied ? p.accent : p.inkSecondary)
+                    .child(codeCopied ? "Copied" : "Copy")
+                )
+            )
         )
         .child(
-          div()
-            .px(12)
-            .py(10)
-            .font_family(codeFont)
-            .text_size(Math.max(11, fontSize - 1.5))
-            .line_height(1.45)
-            .text_color(p.inkPrimary)
-            .child(block.code || ""),
+          codeText.length > 0
+            ? div()
+                .w_full()
+                .min_w(0)
+                .px(8)
+                .py(6)
+                .child(
+                  this.renderSelectableMarkdown(
+                    `chat-tv-code-${rowId}-${segIdx}`,
+                    buildFencedCodeMarkdown(codeText, seg.lang),
+                    {
+                      font: codeFont,
+                      fontSize: Math.max(11, fontSize - 1.5),
+                      lineHeight: 1.45,
+                      textColor: p.inkPrimary,
+                    },
+                  )
+                )
+            : div().px(12).py(8)
         );
     }
 
-    if (block.kind === "table") {
-      const headers = Array.isArray(block.headers) ? block.headers : [];
-      const rows = Array.isArray(block.rows) ? block.rows : [];
-      const alignments = Array.isArray(block.alignments) ? block.alignments : [];
-      const { widths: colWidths, weights: colWeights } = computeTableColumnLayout(
+    if (seg.kind === "table") {
+      const headers = Array.isArray(seg.headers) ? seg.headers : [];
+      const rows = Array.isArray(seg.rows) ? seg.rows : [];
+      const alignments = Array.isArray(seg.alignments) ? seg.alignments : [];
+      const effectiveWidth = computeEffectiveColumnWidth(this.contentWidth);
+      const { weights: colWeights } = computeTableColumnLayout(
         headers,
         rows,
         effectiveWidth,
         fontSize,
         { isWindows: this.isWindows },
       );
-      const colCount = colWidths.length;
-      const renderCell = (cellText, colIdx, isHeader) => {
+      const colCount = colWeights.length;
+      const renderCell = (cellText, colIdx, isHeader, rowTag) => {
         const align = alignments[colIdx] || "left";
-        const cellInnerW = Math.max(24, (colWidths[colIdx] || 120) - 21);
+        const rawCell = String(cellText || "");
+        const hasText = rawCell.trim().length > 0;
         return v_flex()
           .flex_basis(0)
           .flex_grow(colWeights[colIdx] || 1)
@@ -2160,16 +2127,20 @@ export default class AgentChat extends View {
           .overflow_hidden()
           .when(colIdx > 0, (el) => el.border_l(1).border_color(p.borderHairline))
           .child(
-            this.renderInlineMarkdown(cellText || "", {
-              p,
-              mono: codeFont,
-              chatFont,
-              fontSize: isHeader ? Math.max(11, fontSize - 0.5) : fontSize,
-              textColor: isHeader ? p.inkPrimary : t.foreground,
-              bold: isHeader,
-              align,
-              maxWidthPx: cellInnerW,
-            })
+            hasText
+              ? this.renderSelectableMarkdown(
+                  `chat-tv-cell-${rowId}-${segIdx}-${rowTag}-${colIdx}`,
+                  rawCell,
+                  {
+                    font: bodyFont,
+                    fontSize: isHeader ? Math.max(11, fontSize - 0.5) : fontSize,
+                    lineHeight: CHAT_BODY_LINE_HEIGHT_MULT,
+                    textColor: isHeader ? p.inkPrimary : t.foreground,
+                    align,
+                    bold: isHeader,
+                  },
+                )
+              : div().w_full()
           );
       };
 
@@ -2190,7 +2161,7 @@ export default class AgentChat extends View {
             .border_b(1)
             .border_color(p.borderHairline)
             .children(
-              Array.from({ length: colCount }, (_, cIdx) => renderCell(headers[cIdx] || "", cIdx, true))
+              Array.from({ length: colCount }, (_, cIdx) => renderCell(headers[cIdx] || "", cIdx, true, "h"))
             )
         )
         .children(
@@ -2203,82 +2174,20 @@ export default class AgentChat extends View {
               .when(rIdx % 2 === 1, (el) => el.bg(p.elevated))
               .children(
                 Array.from({ length: colCount }, (_, cIdx) =>
-                  renderCell(Array.isArray(row) ? row[cIdx] || "" : "", cIdx, false)
+                  renderCell(Array.isArray(row) ? row[cIdx] || "" : "", cIdx, false, rIdx)
                 )
               )
           )
         );
     }
 
-    if (block.kind === "quote") {
-      return div()
-        .w_full()
-        .pl(12)
-        .py(3)
-        .border_l(2)
-        .border_color(p.accent)
-        .child(
-          this.renderInlineMarkdown(block.text, {
-            p,
-            mono: codeFont,
-            chatFont,
-            fontSize,
-            textColor: p.inkSecondary,
-            maxWidthPx: Math.max(110, effectiveWidth - 14),
-          })
-        );
-    }
-
-    if (block.kind === "list") {
-      return v_flex()
-        .w_full()
-        .gap(3)
-        .children(
-          (block.items || []).map((li) =>
-            h_flex()
-              .w_full()
-              .gap(6)
-              .pl(li.indent * 14)
-              .child(
-                applyFont(
-                  div()
-                    .flex_none()
-                    .text_size(fontSize)
-                    .line_height(CHAT_BODY_LINE_HEIGHT_MULT)
-                    .text_color(li.checked === true ? p.accent : t.muted)
-                    .child(li.marker),
-                ),
-              )
-              .child(
-                div()
-                  .flex_1()
-                  .min_w(0)
-                  .child(
-                    this.renderInlineMarkdown(li.text, {
-                      p,
-                      mono: codeFont,
-                      chatFont,
-                      fontSize,
-                      textColor: li.checked === true ? p.inkSecondary : t.foreground,
-                      maxWidthPx: Math.max(110, effectiveWidth - (li.indent || 0) * 14 - 22),
-                    })
-                  ),
-              ),
-          ),
-        );
-    }
-
-    if (block.kind === "hr") {
-      return div().w_full().h(1).my(4).bg(t.border);
-    }
-
-    return this.renderInlineMarkdown(block.text || "", {
-      p,
-      mono: codeFont,
-      chatFont,
+    const mdText = String(seg.markdown || "");
+    if (!mdText.trim()) return div().w_full();
+    return this.renderSelectableMarkdown(`chat-tv-md-${rowId}-${segIdx}`, mdText, {
+      font: bodyFont,
       fontSize,
+      lineHeight: CHAT_BODY_LINE_HEIGHT_MULT,
       textColor: t.foreground,
-      maxWidthPx: effectiveWidth,
     });
   }
 
@@ -2429,14 +2338,22 @@ export default class AgentChat extends View {
   }
 
   handleRowSecondaryClick(key, _e, cx) {
-    const item = (this.visibleRows || []).find((r) => r?.id === key);
+    const rows = this.visibleRows || [];
+    let item = rows.find((r) => r?.id === key);
+    if (!item && typeof key === "string" && key.startsWith("chat-row-")) {
+      const idx = Number(key.slice(9));
+      if (Number.isInteger(idx) && idx >= 0 && idx < rows.length) item = rows[idx];
+    }
     if (!item) return;
+    const itemKey = item.id || key;
     if (item.kind === "assistant" && item.markdown) {
-      this.copyText(item.id, item.markdown, cx);
+      const selected = String(this.activeSelectionText || "").trim();
+      this.copyText(itemKey, selected || item.markdown, cx);
       return;
     }
     if (item.kind === "user" && item.text) {
-      this.copyText(item.id, item.text, cx);
+      const selected = String(this.activeSelectionText || "").trim();
+      this.copyText(itemKey, selected || item.text, cx);
       return;
     }
     if (item.kind === "tool_group") {
@@ -3390,7 +3307,6 @@ export default class AgentChat extends View {
   }
 
   render(cx) {
-    this._linkSeq = 0;
     // Zero per-frame allocations when #main-chat is hidden behind #main-terminal
     if (!isMainChatVisible()) {
       this.wasVisible = false;

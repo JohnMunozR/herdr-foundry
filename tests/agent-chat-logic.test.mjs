@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   resolveMainStackTarget,
   toggleTabChatMode,
+  buildFencedCodeMarkdown,
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
@@ -13,6 +14,7 @@ import {
   computeTableColumnLayout,
   describeWorkingActivity,
   detectAgentKind,
+  escapePlainTextForMarkdown,
   groupChatItems,
   estimateChatRowHeight,
   extractFirstPromptFromTranscriptHead,
@@ -32,6 +34,7 @@ import {
   parseInlineMarkdown,
   parseClipboardFileUris,
   removeAttachedPath,
+  segmentChatMarkdown,
   splitCodePillLines,
   stripSubmitNewline,
   summarizeSessionUsage,
@@ -923,4 +926,142 @@ test("regression: agent-chat feed uses native GPUI ScrollHandle auto-height layo
   assert.match(mainSrc, /id\("agent-chat-bottom-anchor"\)/);
   assert.match(mainSrc, /scroll_to_item\(this\.visibleRows\.length\)/);
   assert.equal(/renderReaderOverlay/.test(mainSrc), false, "reader overlay must stay removed");
+});
+
+test("segmentChatMarkdown coalesces contiguous prose and splits tables/code blocks cleanly", () => {
+  // Empty / whitespace input yields empty segment list
+  assert.deepEqual(segmentChatMarkdown(""), []);
+  assert.deepEqual(segmentChatMarkdown("   \n\n  \n"), []);
+
+  // Contiguous headings, paragraphs, lists, blockquotes, and rules stay in one selectable markdown segment
+  const proseOnly = [
+    "## Summary",
+    "",
+    "Intro paragraph with `inlineCode` and **bold** text.",
+    "",
+    "- Bullet one",
+    "- Bullet two",
+    "",
+    "> Quoted note",
+    "",
+    "---",
+    "",
+    "Closing line.",
+  ].join("\n");
+  const proseSegs = segmentChatMarkdown(proseOnly);
+  assert.equal(proseSegs.length, 1);
+  assert.equal(proseSegs[0].kind, "markdown");
+  assert.equal(proseSegs[0].markdown, proseOnly);
+
+  // Interleaved tables and fenced code blocks split cleanly while keeping surrounding prose intact
+  const mixedLf = [
+    "# Overview",
+    "",
+    "Before table paragraph.",
+    "",
+    "| Col A | Col B |",
+    "| :--- | ---: |",
+    "| foo | 1 |",
+    "| bar | 2 |",
+    "",
+    "Between table and code.",
+    "",
+    "```js",
+    "const x = 1;",
+    "console.log(x);",
+    "```",
+    "",
+    "After code.",
+    "- Final item",
+  ].join("\n");
+  const mixedSegs = segmentChatMarkdown(mixedLf);
+  assert.equal(mixedSegs.length, 5);
+  assert.deepEqual(mixedSegs[0], {
+    kind: "markdown",
+    markdown: "# Overview\n\nBefore table paragraph.",
+  });
+  assert.deepEqual(mixedSegs[1], {
+    kind: "table",
+    headers: ["Col A", "Col B"],
+    alignments: ["left", "right"],
+    rows: [
+      ["foo", "1"],
+      ["bar", "2"],
+    ],
+  });
+  assert.deepEqual(mixedSegs[2], {
+    kind: "markdown",
+    markdown: "Between table and code.",
+  });
+  assert.deepEqual(mixedSegs[3], {
+    kind: "code",
+    lang: "js",
+    code: "const x = 1;\nconsole.log(x);",
+  });
+  assert.deepEqual(mixedSegs[4], {
+    kind: "markdown",
+    markdown: "After code.\n- Final item",
+  });
+
+  // CRLF input produces identical segmentation
+  assert.deepEqual(segmentChatMarkdown(mixedLf.replace(/\n/g, "\r\n")), mixedSegs);
+
+  // Unclosed fenced code block (live streaming) auto-closes into a code segment without dropping lines
+  const streaming = "Working on it:\n\n```python\ndef hello():\n    return 'ok'";
+  const streamSegs = segmentChatMarkdown(streaming);
+  assert.deepEqual(streamSegs, [
+    { kind: "markdown", markdown: "Working on it:" },
+    { kind: "code", lang: "python", code: "def hello():\n    return 'ok'" },
+  ]);
+});
+
+test("buildFencedCodeMarkdown and escapePlainTextForMarkdown guard raw code and plain text", () => {
+  // Default triple-backtick fence and safe lang
+  assert.equal(
+    buildFencedCodeMarkdown("const a = 1;", "js"),
+    "```js\nconst a = 1;\n```",
+  );
+
+  // Upgrades fence length past longest consecutive backtick run in code body
+  assert.equal(
+    buildFencedCodeMarkdown("Example:\n```md\nhi\n```", "markdown"),
+    "````markdown\nExample:\n```md\nhi\n```\n````",
+  );
+  assert.equal(
+    buildFencedCodeMarkdown("````four````", "txt"),
+    "`````txt\n````four````\n`````",
+  );
+
+  // Sanitizes unsafe characters in lang tag
+  assert.equal(
+    buildFencedCodeMarkdown("echo hi", "sh; rm -rf /"),
+    "```shrm-rf\necho hi\n```",
+  );
+
+  // Escapes Markdown control characters and preserves single vs blank-line breaks
+  assert.equal(escapePlainTextForMarkdown(""), "");
+  const plain = "# Not a heading\r\n*bold* _ital_ `code` [link](url) <USER_REQUEST> > quote\n\nNext paragraph";
+  const escaped = escapePlainTextForMarkdown(plain);
+  assert.equal(
+    escaped,
+    "\\# Not a heading  \n\\*bold\\* \\_ital\\_ \\`code\\` \\[link\\]\\(url\\) \\<USER\\_REQUEST\\> \\> quote\n\nNext paragraph",
+  );
+});
+
+test("regression: agent-chat renders inline selectable TextView.markdown while keeping ScrollHandle and proportional tables", () => {
+  const mainSrc = fs.readFileSync(path.resolve("mods/agent-chat/main.js"), "utf8");
+  assert.match(mainSrc, /TextView\.markdown\(/);
+  assert.match(mainSrc, /\.selectable\(true\)/);
+  assert.match(mainSrc, /\.scrollable\(false\)/);
+  assert.match(mainSrc, /\.raw_html\(false\)/);
+  assert.match(mainSrc, /on_selection_change\(/);
+  assert.match(mainSrc, /computeTableColumnLayout\(/);
+  assert.match(mainSrc, /ScrollHandle\.new\(\)/);
+  assert.match(mainSrc, /id\("agent-chat-list"\)/);
+  assert.match(mainSrc, /id\("agent-chat-bottom-anchor"\)/);
+  assert.equal(/\bv_virtual_list\s*\(/.test(mainSrc), false);
+  assert.equal(/renderReaderOverlay/.test(mainSrc), false);
+  // Reasoning header carries its own click toggle rather than wrapping the selectable body
+  assert.match(mainSrc, /\.id\(`thinking-hdr-\$\{resolvedRowId\}`\)[\s\S]*?\.on_click\(/);
+  assert.match(mainSrc, /const isExpandable = item\.kind === "tool_group";/);
 });

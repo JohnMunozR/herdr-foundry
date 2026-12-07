@@ -1109,6 +1109,107 @@ export function parseChatMarkdownBlocks(markdown) {
 }
 
 /**
+ * Segment Markdown into hybrid blocks for native inline selection:
+ * contiguous prose/headings/lists/quotes/rules coalesce into `{ kind: "markdown", markdown }`,
+ * while fenced code blocks and GFM tables become `{ kind: "code" }` / `{ kind: "table" }` segments.
+ */
+export function segmentChatMarkdown(markdown) {
+  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+  const segments = [];
+  const mdLines = [];
+
+  const flushMarkdown = () => {
+    while (mdLines.length > 0 && !mdLines[0].trim()) mdLines.shift();
+    while (mdLines.length > 0 && !mdLines[mdLines.length - 1].trim()) mdLines.pop();
+    if (mdLines.length > 0) {
+      segments.push({ kind: "markdown", markdown: mdLines.join("\n") });
+    }
+    mdLines.length = 0;
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const fenceMatch = /^\s*(`{3,}|~{3,})\s*([a-zA-Z0-9_+-]*)/.exec(line);
+    if (fenceMatch) {
+      flushMarkdown();
+      const fenceChar = fenceMatch[1][0];
+      const fenceLen = fenceMatch[1].length;
+      const lang = fenceMatch[2] || "";
+      const codeLines = [];
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+      i += 1;
+      while (i < lines.length) {
+        if (closeRe.test(lines[i])) {
+          i += 1;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      segments.push({ kind: "code", lang, code: codeLines.join("\n") });
+      continue;
+    }
+
+    if (isTableStart(lines, i)) {
+      flushMarkdown();
+      const headers = splitTableRow(lines[i]);
+      const alignments = parseTableAlignments(lines[i + 1]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      segments.push({ kind: "table", headers, alignments, rows });
+      continue;
+    }
+
+    mdLines.push(line);
+    i += 1;
+  }
+
+  flushMarkdown();
+  return segments;
+}
+
+/**
+ * Wrap raw code in a fenced Markdown block whose backtick fence exceeds
+ * the longest backtick run inside `code`, with sanitized language tag.
+ */
+export function buildFencedCodeMarkdown(code, lang = "") {
+  const body = String(code ?? "");
+  let maxRun = 0;
+  let curRun = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    if (body.charCodeAt(i) === 96) {
+      curRun += 1;
+      if (curRun > maxRun) maxRun = curRun;
+    } else {
+      curRun = 0;
+    }
+  }
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  const safeLang = String(lang || "").replace(/[^a-zA-Z0-9_+-]/g, "");
+  return `${fence}${safeLang}\n${body}\n${fence}`;
+}
+
+/**
+ * Escape Markdown control characters in plain user/reasoning text so it renders
+ * literally inside `TextView.markdown(..., .raw_html(false))` while preserving line breaks.
+ */
+export function escapePlainTextForMarkdown(text) {
+  const normalized = String(text ?? "").replace(/\r\n/g, "\n");
+  if (!normalized) return "";
+  const escaped = normalized.replace(/[\\`*_{}\[\]()#+\-!|~><]/g, "\\$&");
+  return escaped
+    .split(/\n[ \t]*\n+/)
+    .map((para) => para.replace(/\n/g, "  \n"))
+    .join("\n\n");
+}
+
+/**
  * Tokenize inline Markdown formatting into styled spans for native GPUI rendering.
  * Supports `inline code`, [links](url), ***bold italic***, **bold**, ~~strike~~, and *italic*.
  */
