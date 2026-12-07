@@ -8,7 +8,6 @@ import {
   Scrollbar,
   v_virtual_list,
   VirtualListScrollHandle,
-  TextView,
 } from "gpui-base";
 import {
   spaces,
@@ -246,7 +245,6 @@ export default class AgentChat extends View {
     this.rowHeights = [];
     this.heightCache = new WeakMap();
     this.visibleLimit = DEFAULT_INITIAL_WINDOW;
-    this.readerItem = null;
     this.contentWidth = 720;
     this.isWindows = false;
     try {
@@ -448,7 +446,6 @@ export default class AgentChat extends View {
       this.rowEnterTimes = new Map();
       this.hasLoadedInitialRows = false;
       this.visibleLimit = DEFAULT_INITIAL_WINDOW;
-      this.readerItem = null;
       this.userScrolledUp = false;
       this.pendingScrollToBottom = true;
       this.stopWatcher();
@@ -1499,13 +1496,6 @@ export default class AgentChat extends View {
                 .text_color(isStreaming ? p.accent : p.inkSecondary)
                 .child(isStreaming ? "Synthesizing..." : "Answer")
             )
-            .child(
-              div()
-                .font_family(fonts.mono)
-                .text_size(9.5)
-                .text_color(p.inkMuted)
-                .child("· Click to select / open links")
-            )
             .when(copied, (el) =>
               el.child(
                 div()
@@ -2373,14 +2363,6 @@ export default class AgentChat extends View {
     if (!item) return;
     if (item.kind === "thinking" || item.kind === "tool_group") {
       this.toggleItemExpanded(item.id, cx);
-      return;
-    }
-    if (
-      (item.kind === "assistant" && item.markdown) ||
-      (item.kind === "user" && item.text)
-    ) {
-      this.readerItem = item;
-      cx.notify();
     }
   }
 
@@ -2449,137 +2431,6 @@ export default class AgentChat extends View {
                 );
             })
           )
-      );
-  }
-
-  renderReaderOverlay(t, cx) {
-    const item = this.readerItem;
-    if (!item) return null;
-    const p = resolveEditorialPalette(t);
-    const fonts = resolveEditorialFonts(settings?.());
-    const { chatFont, chatFontSize } = this.getLayoutSettings();
-    const bodyFont = chatFont || fonts.sans;
-    const content = item.kind === "assistant" ? String(item.markdown || "") : String(item.text || "");
-    const copied = this.copiedId === `reader-${item.id}`;
-
-    return v_flex()
-      .id("agent-chat-reader-overlay")
-      .absolute()
-      .inset_0()
-      .bg(t.background)
-      .p(16)
-      .gap(10)
-      .on_key_down((e, keyCx) => {
-        if (e.key === "escape") {
-          this.readerItem = null;
-          keyCx.notify();
-        }
-      })
-      .child(
-        h_flex()
-          .w_full()
-          .flex_none()
-          .items_center()
-          .justify_between()
-          .pb(8)
-          .border_b(1)
-          .border_color(p.borderHairline)
-          .child(
-            h_flex()
-              .gap(8)
-              .items_center()
-              .child(
-                div()
-                  .font_family(fonts.mono)
-                  .text_size(11)
-                  .font_semibold()
-                  .text_color(p.accent)
-                  .child(item.kind === "assistant" ? "Select & Links · Answer" : "Select · Query")
-              )
-              .child(
-                div()
-                  .font_family(fonts.mono)
-                  .text_size(10)
-                  .text_color(p.inkMuted)
-                  .child("Drag to select text · Click any link · Esc to close")
-              )
-          )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(
-                h_flex()
-                  .id("agent-chat-reader-copy")
-                  .h(26)
-                  .px(10)
-                  .items_center()
-                  .rounded_full()
-                  .bg(p.elevated)
-                  .border_1()
-                  .border_color(copied ? p.accent : p.borderHairline)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(p.hover).border_color(p.accent))
-                  .on_click((_e, clickCx) => this.copyText(`reader-${item.id}`, content, clickCx))
-                  .child(
-                    div()
-                      .font_family(fonts.mono)
-                      .text_size(10.5)
-                      .text_color(copied ? p.accent : p.inkPrimary)
-                      .child(copied ? "Copied" : "Copy All")
-                  )
-              )
-              .child(
-                h_flex()
-                  .id("agent-chat-reader-close")
-                  .h(26)
-                  .px(10)
-                  .items_center()
-                  .rounded_full()
-                  .bg(p.elevated)
-                  .border_1()
-                  .border_color(p.borderHairline)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(p.hover).border_color(p.borderStrong))
-                  .on_click((_e, clickCx) => {
-                    this.readerItem = null;
-                    clickCx.notify();
-                  })
-                  .child(
-                    div()
-                      .font_family(fonts.mono)
-                      .text_size(10.5)
-                      .text_color(p.inkPrimary)
-                      .child("Close")
-                  )
-              )
-          )
-      )
-      .child(
-        v_flex()
-          .relative()
-          .flex_1()
-          .min_h(0)
-          .w_full()
-          .child(
-            v_flex()
-              .id("agent-chat-reader-scroll")
-              .size_full()
-              .overflow_y_scroll()
-              .px(8)
-              .py(6)
-              .font_family(bodyFont)
-              .text_size(chatFontSize)
-              .text_color(t.foreground)
-              .child(
-                TextView.markdown(`reader-md-${item.id}`, content)
-                  .selectable(true)
-                  .scrollable(false)
-                  .w_full()
-                  .on_link_click((url, linkCx) => this.handleMarkdownLinkClick(url, linkCx))
-              )
-          )
-          .child(Scrollbar.vertical("agent-chat-reader-scroll").absolute().inset_0())
       );
   }
 
@@ -3481,11 +3332,6 @@ export default class AgentChat extends View {
                   .gap(10)
                   .items_center()
                   .on_key_down((e, cx) => {
-                    if (e.key === "escape" && this.readerItem) {
-                      this.readerItem = null;
-                      cx.notify();
-                      return;
-                    }
                     if (e.key === "escape" && this.slashOpen) {
                       this.slashOpen = false;
                       cx.notify();
@@ -3611,7 +3457,6 @@ export default class AgentChat extends View {
       const workingBannerEl = this.renderWorkingBanner(agent, t);
       const blockedCardEl = this.blockedCard ? this.renderBlockedCard(t, mono, cx) : null;
       const latestLinksEl = !blockedCardEl ? this.renderLatestLinksBar(t) : null;
-      const readerOverlayEl = this.readerItem ? this.renderReaderOverlay(t, cx) : null;
 
       return v_flex()
         .size_full()
@@ -3721,7 +3566,6 @@ export default class AgentChat extends View {
                 )
                 .child(Scrollbar.vertical("agent-chat-list").absolute().inset_0())
             )
-            .when(Boolean(readerOverlayEl), (el) => el.child(readerOverlayEl))
             .when(this.userScrolledUp && this.visibleRows.length > 0, (el) =>
               el.child(
                 h_flex()
@@ -3739,7 +3583,9 @@ export default class AgentChat extends View {
                   .border_color(t.border)
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover))
+                  .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                   .on_click((_e, cx) => {
+                    cx.stop_propagation();
                     this.userScrolledUp = false;
                     this.scrollToBottom();
                     cx.notify();
