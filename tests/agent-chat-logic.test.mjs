@@ -1075,6 +1075,12 @@ test("regression: agent-chat renders inline selectable TextView.markdown while k
   const renderRowSlice = mainSrc.slice(mainSrc.indexOf("  renderRow("), mainSrc.indexOf("  renderToolDetail("));
   assert.equal(/getLayoutSettings\(\)/.test(renderRowSlice), false, "renderRow/renderItemBody must use hoisted renderCtx");
   assert.equal(/settings\?\.\(\)/.test(renderRowSlice), false, "renderRow/renderItemBody must not call settings() per row");
+  // Composer must let Textarea handle Ctrl+V / Cmd+V natively (no secondary-v hijack) and handle paste_other cross-platform
+  assert.equal(/secondary-v/.test(mainSrc), false, "composer must not hijack secondary-v from native Textarea paste");
+  assert.equal(/foundry_chat_paste/.test(mainSrc), false, "PASTE_ACTION override must stay removed");
+  assert.match(mainSrc, /on\("paste_other"/);
+  assert.match(mainSrc, /handleComposerPasteOther/);
+  assert.match(mainSrc, /powershell\.exe/);
 });
 
 test("buildScopedTextViewId and createTranscriptRefreshGate prevent stale TextView cache and dropped refresh races", () => {

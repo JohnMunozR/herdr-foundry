@@ -28,6 +28,7 @@ import {
   layoutOptions,
   home,
   appHome,
+  pickFiles,
   window,
 } from "herdr";
 import * as fs from "fs/promises";
@@ -117,20 +118,6 @@ const WATCH_DEBOUNCE_MS = 120;
 const WORKING_POLL_MS = 750;
 const IDLE_POLL_MS = 2500;
 const RELOCATE_COOLDOWN_MS = 12000;
-const PASTE_ACTION = "foundry_chat_paste";
-const PASTE_CONTEXT = "FoundryChatComposer";
-let pasteKeysBound = false;
-
-function bindComposerPasteKeys(cx) {
-  if (pasteKeysBound || typeof cx?.bind_keys !== "function") return;
-  try {
-    cx.bind_keys([
-      { keystroke: "secondary-v", action: PASTE_ACTION, context: `${PASTE_CONTEXT} > Input` },
-      { keystroke: "ctrl-shift-v", action: PASTE_ACTION, context: `${PASTE_CONTEXT} > Input` },
-    ]);
-    pasteKeysBound = true;
-  } catch {}
-}
 
 function findLayoutNode(node, id) {
   if (!node || typeof node !== "object") return null;
@@ -225,9 +212,8 @@ export default class AgentChat extends View {
       cx.spawn((cx) => this.sendComposerMessage(cx, { fromSubmit: true }));
     });
     this.composer.on("paste_other", (_e, cx) => {
-      cx.spawn((spawnCx) => this.handleComposerPaste(spawnCx, ""));
+      cx.spawn((spawnCx) => this.handleComposerPasteOther(spawnCx));
     });
-    bindComposerPasteKeys(cx);
 
     this.attachedFiles = [];
 
@@ -1016,6 +1002,14 @@ export default class AgentChat extends View {
 
   async pickFilesToAttach(cx) {
     try {
+      if (typeof pickFiles === "function") {
+        const picked = await pickFiles({ prompt: "Attach files", multiple: true });
+        if (Array.isArray(picked) && picked.length > 0) {
+          this.addAttachedFiles(picked, cx);
+          return;
+        }
+        return;
+      }
       const plat = typeof window === "function" ? window()?.platform : "linux";
       let paths = [];
       if (plat === "macos") {
@@ -1027,7 +1021,7 @@ export default class AgentChat extends View {
         if (r?.code === 0 && r.stdout) {
           paths = r.stdout.split("\n").map((s) => s.trim()).filter(Boolean);
         }
-      } else {
+      } else if (plat !== "windows") {
         const r = await exec(
           "sh",
           [
@@ -1046,9 +1040,84 @@ export default class AgentChat extends View {
     } catch {}
   }
 
-  async handleComposerPaste(cx, clipText = "") {
+  /**
+   * Handle non-text clipboard pastes (`TextareaState` fires `paste_other` when
+   * Ctrl+V / Cmd+V finds an image or file list instead of plain text).
+   * Plain text paste is handled natively by `Textarea` across Windows/macOS/Linux.
+   */
+  async handleComposerPasteOther(cx) {
+    const plat = typeof window === "function" ? window()?.platform : (this.isWindows ? "windows" : "linux");
+    const dir = `${appHome()}/foundry/attachments`;
+
+    if (plat === "windows" || this.isWindows) {
+      // 1. Copied files from Windows Explorer (Clipboard FileDropList)
+      try {
+        const fileRes = await exec(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { [System.Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { Write-Output $_ } }",
+          ],
+          { timeout: 4000 },
+        );
+        if (fileRes?.code === 0 && fileRes.stdout?.trim()) {
+          const paths = fileRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          if (paths.length > 0) {
+            this.addAttachedFiles(paths, cx);
+            return true;
+          }
+        }
+      } catch {}
+
+      // 2. Copied screenshot / bitmap image from Windows Clipboard
+      try {
+        await fs.mkdir(dir, { recursive: true });
+        const outPath = `${dir}/paste-${Date.now()}.png`;
+        const winOutPath = outPath.replace(/\//g, "\\").replace(/'/g, "''");
+        const imgRes = await exec(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            `Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -ne $img) { $img.Save('${winOutPath}', [System.Drawing.Imaging.ImageFormat]::Png); $img.Dispose(); exit 0 } else { exit 1 }`,
+          ],
+          { timeout: 5000 },
+        );
+        if (imgRes?.code === 0 && (await fs.exists(outPath))) {
+          this.addAttachedFiles([outPath], cx);
+          return true;
+        }
+      } catch {}
+      return false;
+    }
+
+    if (plat === "macos") {
+      try {
+        await fs.mkdir(dir, { recursive: true });
+        const outPath = `${dir}/paste-${Date.now()}.png`;
+        const imgRes = await exec(
+          "osascript",
+          [
+            "-e",
+            `try\nset imgData to the clipboard as «class PNGf»\nset outFile to open for access (POSIX file "${outPath}") with write permission\nset eof outFile to 0\nwrite imgData to outFile\nclose access outFile\nreturn "ok"\non error\nreturn ""\nend try`,
+          ],
+          { timeout: 4000 },
+        );
+        if (imgRes?.code === 0 && imgRes.stdout?.trim() === "ok" && (await fs.exists(outPath))) {
+          this.addAttachedFiles([outPath], cx);
+          return true;
+        }
+      } catch {}
+      return false;
+    }
+
+    // Linux (Wayland wl-paste / X11 xclip)
     try {
-      // 1. Check clipboard for copied files (text/uri-list or x-special/gnome-copied-files)
       const uriRes = await exec(
         "sh",
         [
@@ -1072,9 +1141,9 @@ export default class AgentChat extends View {
           return true;
         }
       }
+    } catch {}
 
-      // 2. Check clipboard for image (image/png)
-      const dir = `${appHome()}/foundry/attachments`;
+    try {
       await fs.mkdir(dir, { recursive: true });
       const outPath = `${dir}/paste-${Date.now()}.png`;
       const imgRes = await exec(
@@ -1091,40 +1160,6 @@ export default class AgentChat extends View {
       );
       if (imgRes?.code === 0 && (await fs.exists(outPath))) {
         this.addAttachedFiles([outPath], cx);
-        return true;
-      }
-
-      // 3. Plain text paste (either from cx.read_from_clipboard() or wl-paste/xclip fallback)
-      let text = typeof clipText === "string" ? clipText : "";
-      if (!text) {
-        const txtRes = await exec(
-          "sh",
-          [
-            "-c",
-            'if command -v wl-paste >/dev/null 2>&1; then wl-paste --no-newline 2>/dev/null; ' +
-            'elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -o 2>/dev/null; fi',
-          ],
-          { timeout: 2500 },
-        );
-        if (txtRes?.code === 0 && typeof txtRes.stdout === "string") {
-          text = txtRes.stdout;
-        }
-      }
-      if (text) {
-        // If clipboard text itself is purely file:// URIs, attach as chips
-        const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        if (lines.length > 0 && lines.every((l) => /^file:\/\//i.test(l))) {
-          const uris = parseClipboardFileUris(text);
-          if (uris.length > 0) {
-            this.addAttachedFiles(uris, cx);
-            return true;
-          }
-        }
-        this.composer.replace(text);
-        const v = this.composer.value();
-        this.typed = [v, v];
-        this.syncSlashState();
-        cx.notify();
         return true;
       }
     } catch {}
@@ -3295,11 +3330,6 @@ export default class AgentChat extends View {
       .pb(16)
       .flex_none()
       .bg(p.canvas)
-      .key_context(PASTE_CONTEXT)
-      .on_action(PASTE_ACTION, (_e, actionCx) => {
-        const clipText = actionCx.read_from_clipboard?.() ?? "";
-        actionCx.spawn((spawnCx) => this.handleComposerPaste(spawnCx, clipText));
-      })
       .font_family(bodyFont)
       .child(
         v_flex()
