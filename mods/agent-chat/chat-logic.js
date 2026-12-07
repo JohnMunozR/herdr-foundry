@@ -348,6 +348,10 @@ export function estimateChatRowHeight(item, contentWidth = 720, expandedIds = nu
     case "assistant": {
       return estimateAssistantMarkdownHeight(String(item.markdown || ""), width, fs, { isWindows }) + lastPad;
     }
+    case "subagent_result": {
+      if (!isExpanded || !item.markdown) return 44 + lastPad;
+      return 48 + estimateAssistantMarkdownHeight(String(item.markdown || ""), Math.max(200, width - 26), fs, { isWindows }) + lastPad;
+    }
     case "thinking": {
       if (!isExpanded) return 36 + lastPad;
       const thinkChars = Math.max(24, Math.floor((width - 26) / (12 * 0.54 * widthScale)));
@@ -934,6 +938,31 @@ export function formatTokenCount(n) {
 }
 
 /**
+ * Format compact usage telemetry for a `subagent_result` card header
+ * (e.g. "123k tok · 51 tools · 3m 47s").
+ */
+export function formatSubagentUsage(usage) {
+  if (!usage || typeof usage !== "object") return "";
+  const parts = [];
+  const tokens = Number(usage.tokens) || 0;
+  const toolUses = Number(usage.toolUses) || 0;
+  const durationMs = Number(usage.durationMs) || 0;
+  if (tokens > 0) parts.push(`${formatTokenCount(tokens)} tok`);
+  if (toolUses > 0) parts.push(`${toolUses} ${toolUses === 1 ? "tool" : "tools"}`);
+  if (durationMs > 0) {
+    const totalSec = Math.max(1, Math.round(durationMs / 1000));
+    if (totalSec < 60) {
+      parts.push(`${totalSec}s`);
+    } else {
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      parts.push(secs > 0 ? `${mins}m ${secs}s` : `${mins}m`);
+    }
+  }
+  return parts.join(" · ");
+}
+
+/**
  * Strip the single "\n" that TextareaState inserts at the cursor just before firing "submit".
  */
 export function stripSubmitNewline(now, before) {
@@ -978,6 +1007,21 @@ function isTableStart(lines, idx) {
   return header.includes("|") && TABLE_SEPARATOR_RE.test(sep);
 }
 
+function parseCodeFenceOpener(line) {
+  const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(String(line || ""));
+  if (!m) return null;
+  const fenceStr = m[1];
+  const fenceChar = fenceStr[0];
+  const fenceLen = fenceStr.length;
+  const rest = m[2] || "";
+  // CommonMark §4.5: backtick info strings cannot contain backticks (prevents inline ```foo``` from opening a fence)
+  if (fenceChar === "`" && rest.includes("`")) return null;
+  if (fenceChar === "~" && rest.includes(fenceStr)) return null;
+  const firstToken = rest.trim().split(/\s+/)[0] || "";
+  const lang = firstToken.replace(/[^a-zA-Z0-9_+-]/g, "");
+  return { fenceChar, fenceLen, lang };
+}
+
 /**
  * Single-pass O(n) Markdown block parser for Agent Chat replies (used for virtualized
  * height estimation and structured block inspection, including GFM tables).
@@ -995,15 +1039,13 @@ export function parseChatMarkdownBlocks(markdown) {
     }
 
     // Fenced code block
-    const fenceMatch = /^\s*(`{3,}|~{3,})\s*([a-zA-Z0-9_+-]*)/.exec(line);
-    if (fenceMatch) {
-      const fenceChar = fenceMatch[1][0];
-      const fenceLen = fenceMatch[1].length;
-      const lang = fenceMatch[2] || "";
+    const fence = parseCodeFenceOpener(line);
+    if (fence) {
+      const { fenceChar, fenceLen, lang } = fence;
       const codeLines = [];
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
       i += 1;
       while (i < lines.length) {
-        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
         if (closeRe.test(lines[i])) {
           i += 1;
           break;
@@ -1090,7 +1132,7 @@ export function parseChatMarkdownBlocks(markdown) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^\s*(`{3,}|~{3,})/.test(lines[i]) &&
+      !parseCodeFenceOpener(lines[i]) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
       !/^(\s*)(?:[-*+]|\d+\.)\s+/.test(lines[i]) &&
@@ -1102,6 +1144,9 @@ export function parseChatMarkdownBlocks(markdown) {
     }
     if (pLines.length > 0) {
       blocks.push({ kind: "paragraph", text: pLines.join("\n") });
+    } else if (i < lines.length) {
+      blocks.push({ kind: "paragraph", text: lines[i] });
+      i += 1;
     }
   }
 
@@ -1131,12 +1176,10 @@ export function segmentChatMarkdown(markdown) {
   while (i < lines.length) {
     const line = lines[i];
 
-    const fenceMatch = /^\s*(`{3,}|~{3,})\s*([a-zA-Z0-9_+-]*)/.exec(line);
-    if (fenceMatch) {
+    const fence = parseCodeFenceOpener(line);
+    if (fence) {
       flushMarkdown();
-      const fenceChar = fenceMatch[1][0];
-      const fenceLen = fenceMatch[1].length;
-      const lang = fenceMatch[2] || "";
+      const { fenceChar, fenceLen, lang } = fence;
       const codeLines = [];
       const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
       i += 1;
@@ -1202,7 +1245,15 @@ export function buildFencedCodeMarkdown(code, lang = "") {
 export function escapePlainTextForMarkdown(text) {
   const normalized = String(text ?? "").replace(/\r\n/g, "\n");
   if (!normalized) return "";
-  const escaped = normalized.replace(/[\\`*_{}\[\]()#+\-!|~><]/g, "\\$&");
+  const escaped = normalized
+    .replace(/[\\`*_{}\[\]()#+\-!|~><]/g, "\\$&")
+    // Prevent ordered list parsing (e.g. "1. item") inside plain-text blocks
+    .replace(/^([ \t]*\d+)\.(?=[ \t]|$)/gm, "$1\\.")
+    // Prevent 4-space / tab CommonMark indented code blocks (which show raw escape backslashes)
+    .replace(/^([ \t]+)/gm, (ws) => {
+      if (!ws.includes("\t") && ws.length < 4) return ws;
+      return ws.replace(/\t/g, "\u00A0\u00A0").replace(/ /g, "\u00A0");
+    });
   return escaped
     .split(/\n[ \t]*\n+/)
     .map((para) => para.replace(/\n/g, "  \n"))
@@ -1690,14 +1741,17 @@ export function extractFirstPromptFromTranscriptHead(rawHead, maxChars = 72) {
     if (!s || s[0] !== "{") continue;
     try {
       const obj = JSON.parse(s);
-      // Claude Code user entry
-      if (obj.type === "user" && obj.message) {
+      // Claude Code user entry (skip synthetic meta/compaction/notification envelopes)
+      if (obj.type === "user" && obj.message && !obj.isMeta && !obj.isCompactSummary && !obj.isVisibleInTranscriptOnly) {
         const content = obj.message.content;
         const text = typeof content === "string"
           ? content
           : Array.isArray(content)
             ? content.map((b) => (typeof b === "string" ? b : b?.text || "")).join(" ")
             : "";
+        if (/^\s*<(?:task-notification|teammate-message|local-command-caveat|command-name|local-command-stdout)\b/i.test(text)) {
+          continue;
+        }
         const cleaned = text.replace(/\s+/g, " ").trim();
         if (cleaned) {
           return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;

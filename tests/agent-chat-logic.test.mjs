@@ -26,6 +26,7 @@ import {
   extractToolFilePath,
   formatMessageWithAttachments,
   formatRelativeAge,
+  formatSubagentUsage,
   formatTokenCount,
   getModelPresetsForAgent,
   isSlashCommandMessage,
@@ -55,6 +56,7 @@ import {
   createParserState,
   feedTranscriptChunk,
   extractAgyUserRequest,
+  parseClaudeUserText,
   parseFallbackTerminalText,
 } from "../mods/agent-chat/transcript-parser.js";
 
@@ -1081,6 +1083,8 @@ test("regression: agent-chat renders inline selectable TextView.markdown while k
   assert.match(mainSrc, /on\("paste_other"/);
   assert.match(mainSrc, /handleComposerPasteOther/);
   assert.match(mainSrc, /powershell\.exe/);
+  assert.match(mainSrc, /item\.kind === "subagent_result"/);
+  assert.match(mainSrc, /formatSubagentUsage\(/);
 });
 
 test("buildScopedTextViewId and createTranscriptRefreshGate prevent stale TextView cache and dropped refresh races", () => {
@@ -1133,4 +1137,146 @@ test("buildScopedTextViewId and createTranscriptRefreshGate prevent stale TextVi
   assert.deepEqual(gate.finish(rOld.epoch), { rerun: false, forceLocate: false });
   // New epoch can start immediately
   assert.deepEqual(gate.tryStart(true), { epoch: 1, forceLocate: true });
+});
+
+test("regression: Claude Code <task-notification> and synthetic user envelopes parse into subagent_result/status instead of escaped user QUERY", () => {
+  const payload = [
+    "<task-notification>",
+    "<task-id>agent-42</task-id>",
+    "<tool-use-id>toolu_01abc</tool-use-id>",
+    "<status>completed</status>",
+    "<summary>Agent \"Explore ms-beneficiary\" completed</summary>",
+    "<result>",
+    "- `ContactHelper` is `@Component @RequiredArgsConstructor` (`:18-19`).",
+    "",
+    "## Key Learnings",
+    "1. In ms-beneficiary, `GET /beneficiary/b2b/contacts/{product}` returns `Page<BeneficiaryContactRecord>`.",
+    "2. Literal snippet mentioning `</result>` in prose stays intact.",
+    "</result>",
+    "<usage><subagent_tokens>123220</subagent_tokens><tool_uses>51</tool_uses><duration_ms>227138</duration_ms></usage>",
+    "</task-notification>",
+    "Full transcript available at: /tmp/claude/agent-42.output",
+  ].join("\n");
+
+  const st = createParserState("claude");
+  const lines = [
+    JSON.stringify({ type: "user", uuid: "u-human", message: { role: "user", content: "Inspect ms-beneficiary" } }),
+    JSON.stringify({ type: "user", uuid: "u-notif", message: { role: "user", content: payload } }),
+    JSON.stringify({ type: "user", uuid: "u-compact", isCompactSummary: true, message: { role: "user", content: "This session is being continued..." } }),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-tm",
+      message: {
+        role: "user",
+        content: `<teammate-message teammate_id="reviewer" summary="Found edge case">\n## Findings\n- Fix \`Foo\`\n</teammate-message>`,
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-tm-idle",
+      message: {
+        role: "user",
+        content: `<teammate-message teammate_id="reviewer">{"type":"idle_notification","from":"reviewer"}</teammate-message>`,
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-rem",
+      message: {
+        role: "user",
+        content: "<system-reminder>Internal hint</system-reminder>\nReal follow-up prompt",
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      uuid: "u-cmd",
+      message: {
+        role: "user",
+        content: "<local-command-caveat>Caveat</local-command-caveat><command-name>/model</command-name><command-args>opus</command-args>",
+      },
+    }),
+  ].join("\n") + "\n";
+
+  feedTranscriptChunk(st, lines);
+
+  const grouped = groupChatItems(st.items);
+  const stats = summarizeSessionUsage(st, grouped);
+  assert.equal(stats.userTurns, 2, "synthetic notifications/commands/compact summaries must not inflate userTurns");
+
+  assert.equal(st.items[0].kind, "user");
+  assert.equal(st.items[0].text, "Inspect ms-beneficiary");
+
+  const notif = st.items[1];
+  assert.equal(notif.kind, "subagent_result");
+  assert.equal(notif.sourceKind, "subagent");
+  assert.equal(notif.taskId, "agent-42");
+  assert.equal(notif.toolUseId, "toolu_01abc");
+  assert.equal(notif.status, "completed");
+  assert.equal(notif.summary, 'Agent "Explore ms-beneficiary" completed');
+  assert.equal(notif.markdown.includes("## Key Learnings"), true);
+  assert.equal(notif.markdown.includes("`Page<BeneficiaryContactRecord>`"), true);
+  assert.equal(notif.markdown.includes("Literal snippet mentioning `</result>`"), true);
+  assert.equal(notif.markdown.includes("</task-notification>"), false);
+  assert.equal(notif.markdown.includes("<usage>"), false);
+  assert.deepEqual(notif.usage, { tokens: 123220, toolUses: 51, durationMs: 227138 });
+  assert.equal(formatSubagentUsage(notif.usage), "123k tok · 51 tools · 3m 47s");
+
+  // Compaction summary -> status
+  assert.equal(st.items[2].kind, "status");
+  assert.equal(st.items[2].text, "Context compacted");
+
+  // Teammate markdown -> subagent_result (sourceKind=teammate)
+  assert.equal(st.items[3].kind, "subagent_result");
+  assert.equal(st.items[3].sourceKind, "teammate");
+  assert.equal(st.items[3].summary, "Found edge case");
+  assert.equal(st.items[3].markdown, "## Findings\n- Fix `Foo`");
+
+  // Teammate idle JSON -> compact status
+  assert.equal(st.items[4].kind, "status");
+  assert.match(st.items[4].text, /reviewer.*idle/i);
+
+  // Mixed system-reminder + real prompt -> preserves only real prompt
+  assert.equal(st.items[5].kind, "user");
+  assert.equal(st.items[5].text, "Real follow-up prompt");
+
+  // Local command envelope -> compact status
+  assert.equal(st.items[6].kind, "status");
+  assert.equal(st.items[6].text, "Command: /model opus");
+
+  // Inline mention of <task-notification> inside real user prose stays untouched as kind=user
+  const proseParsed = parseClaudeUserText("Why does <task-notification> appear in logs?");
+  assert.deepEqual(proseParsed, [{ kind: "user", text: "Why does <task-notification> appear in logs?" }]);
+
+  // Height estimator handles collapsed vs expanded subagent_result cleanly
+  const collapsedH = estimateChatRowHeight(notif, 720, new Set(), 14);
+  const expandedH = estimateChatRowHeight(notif, 720, new Set([notif.id]), 14);
+  assert.ok(collapsedH < expandedH, "expanded subagent_result must estimate taller than collapsed");
+
+  // Head title extractor skips synthetic notification records
+  const headTitle = extractFirstPromptFromTranscriptHead(
+    [
+      JSON.stringify({ type: "user", message: { content: payload } }),
+      JSON.stringify({ type: "user", message: { content: "Actual user title" } }),
+    ].join("\n"),
+  );
+  assert.equal(headTitle, "Actual user title");
+});
+
+test("regression: escapePlainTextForMarkdown escapes ordered lists and 4-space indents, and inline triple-backticks never swallow Markdown", () => {
+  // Ordered lists and 4-space indented lines stay literal plain text
+  const escaped = escapePlainTextForMarkdown("1. First\n2. Second\n    at Foo.bar(Foo.java:10)");
+  assert.equal(escaped.includes("1\\. First"), true);
+  assert.equal(escaped.includes("2\\. Second"), true);
+  assert.equal(escaped.includes("\u00A0\u00A0\u00A0\u00A0at Foo.bar\\(Foo.java:10\\)"), true);
+
+  // Inline ```foo``` at start of a line must not open an unclosed fenced code block
+  const md = "```inlineCode``` is a span.\n\n## Next Heading\n\n- bullet";
+  const segs = segmentChatMarkdown(md);
+  assert.equal(segs.length, 1);
+  assert.equal(segs[0].kind, "markdown");
+  assert.equal(segs[0].markdown.includes("## Next Heading"), true);
+
+  const blocks = parseChatMarkdownBlocks(md);
+  assert.equal(blocks.some((b) => b.kind === "heading" && b.text === "Next Heading"), true);
+  assert.equal(blocks.some((b) => b.kind === "code"), false);
 });

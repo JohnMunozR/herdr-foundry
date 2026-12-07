@@ -56,6 +56,7 @@ import {
   filterSlashCommands,
   formatMessageWithAttachments,
   formatRelativeAge,
+  formatSubagentUsage,
   formatTokenCount,
   getModelPresetsForAgent,
   groupChatItems,
@@ -809,12 +810,12 @@ export default class AgentChat extends View {
   getPreparedRow(item, rowId, scopeKey, widthBucket, fontSize) {
     if (!item || typeof item !== "object") return null;
     const isWindows = this.isWindows;
-    if (item.kind === "assistant") {
+    if (item.kind === "assistant" || item.kind === "subagent_result") {
       const md = String(item.markdown || "");
       const cached = this.preparedRowCache?.get(item);
       if (
         cached
-        && cached.kind === "assistant"
+        && cached.kind === item.kind
         && cached.md === md
         && cached.rowId === rowId
         && cached.scopeKey === scopeKey
@@ -871,7 +872,7 @@ export default class AgentChat extends View {
           : "";
         return { ...seg, mdText, scopedId };
       });
-      const entry = { kind: "assistant", md, rowId, scopeKey, widthBucket, fontSize, isWindows, segments };
+      const entry = { kind: item.kind, md, rowId, scopeKey, widthBucket, fontSize, isWindows, segments };
       this.preparedRowCache?.set(item, entry);
       return entry;
     }
@@ -1790,6 +1791,135 @@ export default class AgentChat extends View {
         );
     }
 
+    if (item.kind === "subagent_result") {
+      const hasBody = Boolean(item.markdown && item.markdown.trim());
+      const expanded = hasBody && this.isItemExpanded(item);
+      const copied = this.copiedId === item.id;
+      const prepared = expanded
+        ? this.getPreparedRow(item, resolvedRowId, scopeKey, widthBucket, chatFontSize)
+        : null;
+      const segments = prepared?.segments || [];
+      const isError = item.status === "failed" || item.status === "killed" || item.status === "error";
+      const badgeLabel = item.sourceKind === "teammate" ? "TEAMMATE" : "SUBAGENT";
+      const usageLabel = formatSubagentUsage(item.usage);
+
+      return v_flex()
+        .w_full()
+        .min_w(0)
+        .gap(6)
+        .py(2)
+        .child(
+          h_flex()
+            .id(`subagent-hdr-${resolvedRowId}`)
+            .w_full()
+            .min_h(32)
+            .px(11)
+            .py(5)
+            .gap(8)
+            .items_center()
+            .rounded(10)
+            .bg(p.surface)
+            .border_1()
+            .border_color(isError ? p.error : expanded ? p.borderStrong : p.borderHairline)
+            .when(hasBody, (el) =>
+              el
+                .cursor_pointer()
+                .hover((s) => s.bg(p.hover).border_color(isError ? p.error : p.borderStrong))
+                .on_click((_e, clickCx) => this.toggleItemExpanded(item.id, clickCx))
+            )
+            .when(hasBody, (el) =>
+              el.child(svg(expanded ? ICON.chevDown : ICON.chevRight).size(11).flex_none().text_color(p.inkMuted))
+            )
+            .child(
+              div()
+                .w(6)
+                .h(6)
+                .rounded_full()
+                .flex_none()
+                .bg(isError ? p.error : p.done)
+            )
+            .child(
+              div()
+                .font_family(fonts.mono)
+                .text_size(10)
+                .text_color(isError ? p.error : p.inkSecondary)
+                .flex_none()
+                .child(badgeLabel)
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .font_family(fonts.sans)
+                .text_size(11.5)
+                .text_color(p.inkPrimary)
+                .child(item.summary || `${badgeLabel} ${item.status || "completed"}`)
+            )
+            .when(Boolean(usageLabel), (el) =>
+              el.child(
+                div()
+                  .font_family(fonts.mono)
+                  .text_size(9.5)
+                  .text_color(p.inkMuted)
+                  .flex_none()
+                  .child(usageLabel)
+              )
+            )
+            .when(hasBody, (el) =>
+              el.child(
+                h_flex()
+                  .id(`subagent-copy-${resolvedRowId}`)
+                  .h(18)
+                  .px(7)
+                  .gap(4)
+                  .items_center()
+                  .flex_none()
+                  .rounded_full()
+                  .border_1()
+                  .border_color(copied ? p.accent : p.borderHairline)
+                  .bg(copied ? p.accentSoft : p.elevated)
+                  .cursor_pointer()
+                  .tooltip("Copy subagent result")
+                  .hover((s) => s.bg(p.hover).border_color(p.accent))
+                  .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                  .on_click((_e, cCx) => {
+                    cCx.stop_propagation();
+                    this.copyText(item.id, item.markdown || "", cCx);
+                  })
+                  .child(svg(ICON.copy).size(9.5).text_color(copied ? p.accent : p.inkMuted))
+                  .child(
+                    div()
+                      .font_family(fonts.mono)
+                      .text_size(9.5)
+                      .text_color(copied ? p.accent : p.inkSecondary)
+                      .child(copied ? "Copied" : "Copy")
+                  )
+              )
+            )
+        )
+        .when(expanded && segments.length > 0, (el) =>
+          el.child(
+            v_flex()
+              .w_full()
+              .min_w(0)
+              .px(12)
+              .py(10)
+              .gap(7)
+              .rounded(10)
+              .bg(p.surface)
+              .border_1()
+              .border_color(p.borderHairline)
+              .font_family(bodyFont)
+              .children(
+                segments.map((seg, segIdx) =>
+                  this.renderMarkdownSegment(seg, segIdx, resolvedRowId, renderCtx)
+                )
+              )
+          )
+        );
+    }
+
     if (item.kind === "thinking") {
       const expanded = this.isItemExpanded(item);
       const prepared = expanded
@@ -2538,6 +2668,11 @@ export default class AgentChat extends View {
     if (item.kind === "assistant" && item.markdown) {
       const selected = String(this.activeSelectionText || "").trim();
       this.copyText(itemKey, selected || item.markdown, cx);
+      return;
+    }
+    if (item.kind === "subagent_result" && (item.markdown || item.summary)) {
+      const selected = String(this.activeSelectionText || "").trim();
+      this.copyText(itemKey, selected || item.markdown || item.summary, cx);
       return;
     }
     if (item.kind === "user" && item.text) {

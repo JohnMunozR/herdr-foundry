@@ -3,6 +3,7 @@
 
 import {
   classifyToolCategory,
+  cleanInlineMarkdown,
   extractToolFilePath,
   stripAnsi,
   summarizeToolCall,
@@ -120,6 +121,318 @@ function extractToolResultText(content) {
     .join("\n");
 }
 
+function extractXmlTagInner(text, tagName, useLastClose = false) {
+  const openTag = `<${tagName}>`;
+  const closeTag = `</${tagName}>`;
+  const start = text.indexOf(openTag);
+  if (start === -1) return "";
+  const bodyStart = start + openTag.length;
+  const end = useLastClose ? text.lastIndexOf(closeTag) : text.indexOf(closeTag, bodyStart);
+  if (end === -1 || end < bodyStart) return "";
+  return text.slice(bodyStart, end).trim();
+}
+
+function stripXmlTagBlocks(text, tagName) {
+  const openTag = `<${tagName}>`;
+  const closeTag = `</${tagName}>`;
+  let out = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf(openTag, pos);
+    if (start === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    const end = text.indexOf(closeTag, start + openTag.length);
+    if (end === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, start);
+    pos = end + closeTag.length;
+  }
+  return out;
+}
+
+function parseUsageNumber(usageText, xmlTags = [], keyNames = []) {
+  if (!usageText) return 0;
+  for (const tag of xmlTags) {
+    const raw = extractXmlTagInner(usageText, tag);
+    if (raw) {
+      const n = Number(raw.replace(/,/g, ""));
+      if (Number.isFinite(n) && n > 0) return Math.round(n);
+    }
+  }
+  for (const key of keyNames) {
+    const re = new RegExp(`(?:^|[\\s,{])${key}\\s*[:=]\\s*(\\d[\\d,]*)`, "i");
+    const m = re.exec(usageText);
+    if (m) {
+      const n = Number(m[1].replace(/,/g, ""));
+      if (Number.isFinite(n) && n > 0) return Math.round(n);
+    }
+  }
+  return 0;
+}
+
+function deriveMarkdownFallbackSummary(markdown, fallback) {
+  const lines = String(markdown || "").replace(/\r\n/g, "\n").split("\n");
+  for (const line of lines) {
+    const cleaned = cleanInlineMarkdown(line.replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s*)/, "")).trim();
+    if (cleaned) {
+      return cleaned.length > 76 ? `${cleaned.slice(0, 75)}…` : cleaned;
+    }
+  }
+  return fallback;
+}
+
+function parseTaskNotificationBlock(inner) {
+  const taskId = extractXmlTagInner(inner, "task-id");
+  const toolUseId = extractXmlTagInner(inner, "tool-use-id");
+  const status = extractXmlTagInner(inner, "status") || "completed";
+  const summaryRaw = extractXmlTagInner(inner, "summary");
+
+  let result = extractXmlTagInner(inner, "result", true);
+  if (!result) {
+    const openIdx = inner.indexOf("<result>");
+    if (openIdx !== -1) {
+      const usageIdx = inner.indexOf("<usage>", openIdx + 8);
+      result = (usageIdx !== -1 ? inner.slice(openIdx + 8, usageIdx) : inner.slice(openIdx + 8)).trim();
+    }
+  }
+
+  const usageInner = extractXmlTagInner(inner, "usage", true);
+  const tokens = parseUsageNumber(usageInner, ["subagent_tokens", "total_tokens"], ["subagent_tokens", "total_tokens"]);
+  const toolUses = parseUsageNumber(usageInner, ["tool_uses"], ["tool_uses"]);
+  const durationMs = parseUsageNumber(usageInner, ["duration_ms"], ["duration_ms"]);
+  const hasUsage = tokens > 0 || toolUses > 0 || durationMs > 0;
+
+  const fallbackSummary = taskId ? `Task ${taskId} ${status}` : `Subagent ${status}`;
+  const summary = summaryRaw || deriveMarkdownFallbackSummary(result, fallbackSummary);
+
+  return {
+    kind: "subagent_result",
+    sourceKind: "subagent",
+    taskId,
+    toolUseId,
+    status,
+    summary,
+    markdown: result,
+    usage: hasUsage ? { tokens, toolUses, durationMs } : null,
+  };
+}
+
+function parseXmlAttr(attrText, name) {
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`);
+  const m = re.exec(String(attrText || ""));
+  return m ? (m[1] ?? m[2] ?? "").trim() : "";
+}
+
+function parseTeammateMessageBlock(attrText, bodyText) {
+  const teammateId = parseXmlAttr(attrText, "teammate_id");
+  const summaryAttr = parseXmlAttr(attrText, "summary");
+  const body = String(bodyText || "").trim();
+
+  if (body.startsWith("{") && body.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(body);
+      if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
+        const who = parsed.from || teammateId || "teammate";
+        if (parsed.type === "idle_notification") {
+          return { kind: "status", text: `Teammate "${who}" is idle` };
+        }
+        if (parsed.type === "shutdown_approved") {
+          return { kind: "status", text: `Teammate "${who}" shut down` };
+        }
+        if (parsed.type === "shutdown_request") {
+          return { kind: "status", text: `Shutdown requested for teammate "${who}"` };
+        }
+      }
+    } catch {}
+  }
+
+  const fallback = teammateId ? `Message from ${teammateId}` : "Teammate message";
+  return {
+    kind: "subagent_result",
+    sourceKind: "teammate",
+    taskId: teammateId,
+    toolUseId: "",
+    status: "completed",
+    summary: summaryAttr || deriveMarkdownFallbackSummary(body, fallback),
+    markdown: body,
+    usage: null,
+  };
+}
+
+/**
+ * Parse a Claude Code `type: "user"` text payload, separating genuine human prompts
+ * from synthetic system envelopes (`<task-notification>`, `<teammate-message>`,
+ * `<system-reminder>`, local slash commands, and bash envelopes).
+ */
+export function parseClaudeUserText(rawText) {
+  const input = String(rawText ?? "").replace(/\r\n/g, "\n").trim();
+  if (!input) return [];
+
+  const items = [];
+  let remaining = input;
+
+  // Strip pure system boilerplate envelopes first
+  if (remaining.includes("<system-reminder>")) {
+    remaining = stripXmlTagBlocks(remaining, "system-reminder");
+  }
+  if (remaining.includes("<local-command-caveat>")) {
+    remaining = stripXmlTagBlocks(remaining, "local-command-caveat");
+  }
+
+  // Extract <task-notification>...</task-notification> blocks (background subagents/tasks)
+  let extractedTaskNotifications = false;
+  if (remaining.includes("<task-notification>")) {
+    let next = "";
+    let pos = 0;
+    const openTag = "<task-notification>";
+    const closeTag = "</task-notification>";
+    while (pos < remaining.length) {
+      const start = remaining.indexOf(openTag, pos);
+      if (start === -1) {
+        next += remaining.slice(pos);
+        break;
+      }
+      // Require tag at line start with envelope subtags so prose mentions stay untouched
+      const lineStart = remaining.lastIndexOf("\n", start - 1) + 1;
+      const isLineStart = start === 0 || /^[ \t]*$/.test(remaining.slice(lineStart, start));
+      const end = remaining.indexOf(closeTag, start + openTag.length);
+      if (!isLineStart) {
+        next += remaining.slice(pos, start + openTag.length);
+        pos = start + openTag.length;
+        continue;
+      }
+      const inner =
+        end !== -1
+          ? remaining.slice(start + openTag.length, end)
+          : remaining.slice(start + openTag.length);
+      const looksLikeEnvelope =
+        inner.includes("<result>") ||
+        inner.includes("<status>") ||
+        inner.includes("<task-id>") ||
+        inner.includes("<summary>") ||
+        inner.includes("<usage>");
+      if (!looksLikeEnvelope) {
+        next += remaining.slice(pos, start + openTag.length);
+        pos = start + openTag.length;
+        continue;
+      }
+      next += remaining.slice(pos, start);
+      items.push(parseTaskNotificationBlock(inner));
+      extractedTaskNotifications = true;
+      pos = end !== -1 ? end + closeTag.length : remaining.length;
+    }
+    remaining = next;
+  }
+
+  if (extractedTaskNotifications) {
+    remaining = remaining
+      .replace(/^\s*Full transcript available at:.*$/gim, "")
+      .replace(/^\s*Read the output file to retrieve the result:.*$/gim, "")
+      .trim();
+  }
+
+  // Extract <teammate-message ...>...</teammate-message> blocks (Agent Teams)
+  if (remaining.includes("<teammate-message")) {
+    let next = "";
+    let pos = 0;
+    const openPrefix = "<teammate-message";
+    const closeTag = "</teammate-message>";
+    while (pos < remaining.length) {
+      const start = remaining.indexOf(openPrefix, pos);
+      if (start === -1) {
+        next += remaining.slice(pos);
+        break;
+      }
+      const tagEnd = remaining.indexOf(">", start + openPrefix.length);
+      const end = tagEnd !== -1 ? remaining.indexOf(closeTag, tagEnd + 1) : -1;
+      if (tagEnd === -1 || end === -1) {
+        next += remaining.slice(pos);
+        break;
+      }
+      next += remaining.slice(pos, start);
+      const attrText = remaining.slice(start + openPrefix.length, tagEnd);
+      const bodyText = remaining.slice(tagEnd + 1, end);
+      items.push(parseTeammateMessageBlock(attrText, bodyText));
+      pos = end + closeTag.length;
+    }
+    remaining = next;
+  }
+
+  // Local slash command envelopes (<command-name>, <command-message>, <command-args>)
+  if (remaining.includes("<command-name>")) {
+    const cmdName = extractXmlTagInner(remaining, "command-name");
+    const cmdArgs = extractXmlTagInner(remaining, "command-args");
+    if (cmdName) {
+      items.push({
+        kind: "status",
+        text: cmdArgs ? `Command: ${cmdName} ${cmdArgs}` : `Command: ${cmdName}`,
+      });
+      remaining = stripXmlTagBlocks(remaining, "command-name");
+      remaining = stripXmlTagBlocks(remaining, "command-message");
+      remaining = stripXmlTagBlocks(remaining, "command-args");
+    }
+  }
+
+  // Local command stdout/stderr envelopes
+  if (remaining.includes("<local-command-stdout>") || remaining.includes("<local-command-stderr>")) {
+    const stdout = stripAnsi(extractXmlTagInner(remaining, "local-command-stdout")).trim();
+    const stderr = stripAnsi(extractXmlTagInner(remaining, "local-command-stderr")).trim();
+    const combined = [stdout, stderr].filter(Boolean).join("\n").trim();
+    if (combined) {
+      items.push({ kind: "status", text: truncatePreview(combined, 240) });
+    }
+    remaining = stripXmlTagBlocks(remaining, "local-command-stdout");
+    remaining = stripXmlTagBlocks(remaining, "local-command-stderr");
+  }
+
+  // Interactive bash envelopes (<bash-input>, <bash-stdout>, <bash-stderr>)
+  if (
+    remaining.includes("<bash-input>") ||
+    remaining.includes("<bash-stdout>") ||
+    remaining.includes("<bash-stderr>")
+  ) {
+    const bashIn = extractXmlTagInner(remaining, "bash-input");
+    const bashOut = stripAnsi(extractXmlTagInner(remaining, "bash-stdout")).trim();
+    const bashErr = stripAnsi(extractXmlTagInner(remaining, "bash-stderr")).trim();
+    if (bashIn) {
+      items.push({ kind: "status", text: `$ ${truncatePreview(bashIn, 160)}` });
+    }
+    const output = [bashOut, bashErr].filter(Boolean).join("\n").trim();
+    if (output) {
+      items.push({ kind: "status", text: truncatePreview(output, 240) });
+    }
+    remaining = stripXmlTagBlocks(remaining, "bash-input");
+    remaining = stripXmlTagBlocks(remaining, "bash-stdout");
+    remaining = stripXmlTagBlocks(remaining, "bash-stderr");
+  }
+
+  const finalUserText = remaining.trim();
+  if (finalUserText) {
+    items.push({ kind: "user", text: finalUserText });
+  }
+  return items;
+}
+
+function emitClaudeUserItems(state, obj, rawText, ts) {
+  const parsed = parseClaudeUserText(rawText);
+  for (let i = 0; i < parsed.length; i += 1) {
+    const entry = parsed[i];
+    state.seq += 1;
+    const baseId = obj.uuid
+      ? (parsed.length === 1 ? obj.uuid : `${obj.uuid}-${i}-${state.seq}`)
+      : (entry.kind === "subagent_result" ? `sr-${state.seq}` : entry.kind === "status" ? `st-${state.seq}` : `u-${state.seq}`);
+    state.items.push({
+      ...entry,
+      id: baseId,
+      ts,
+    });
+  }
+}
+
 function feedClaudeObject(state, obj) {
   const ts = parseTimestamp(obj.timestamp);
   const msg = obj.message && typeof obj.message === "object" ? obj.message : null;
@@ -137,8 +450,8 @@ function feedClaudeObject(state, obj) {
 
   if (obj.type === "user" && msg) {
     const content = msg.content;
+    const userTexts = [];
     if (Array.isArray(content)) {
-      const userTexts = [];
       for (const block of content) {
         if (!block || typeof block !== "object") continue;
         if (block.type === "tool_result" && block.tool_use_id) {
@@ -152,23 +465,25 @@ function feedClaudeObject(state, obj) {
           userTexts.push(block.text.trim());
         }
       }
-      if (userTexts.length > 0 && !obj.isMeta) {
-        state.seq += 1;
-        state.items.push({
-          id: obj.uuid || `u-${state.seq}`,
-          kind: "user",
-          text: userTexts.join("\n\n"),
-          ts,
-        });
-      }
-    } else if (typeof content === "string" && content.trim() && !obj.isMeta) {
+    } else if (typeof content === "string" && content.trim()) {
+      userTexts.push(content.trim());
+    }
+
+    if (obj.isMeta) return;
+    if (obj.isCompactSummary) {
       state.seq += 1;
       state.items.push({
-        id: obj.uuid || `u-${state.seq}`,
-        kind: "user",
-        text: content.trim(),
+        id: obj.uuid || `cmp-${state.seq}`,
+        kind: "status",
+        text: "Context compacted",
         ts,
       });
+      return;
+    }
+    if (obj.isVisibleInTranscriptOnly) return;
+
+    if (userTexts.length > 0) {
+      emitClaudeUserItems(state, obj, userTexts.join("\n\n"), ts);
     }
     return;
   }
