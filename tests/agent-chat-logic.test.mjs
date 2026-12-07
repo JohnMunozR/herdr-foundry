@@ -1068,10 +1068,17 @@ test("regression: agent-chat renders inline selectable TextView.markdown while k
   assert.match(mainSrc, /const isExpandable = item\.kind === "tool_group";/);
   assert.match(mainSrc, /createTranscriptRefreshGate\(\)/);
   assert.match(mainSrc, /buildScopedTextViewId\(/);
+  assert.match(mainSrc, /preparedRowCache = new WeakMap\(\)/);
+  assert.match(mainSrc, /_onTextViewLinkClick/);
+  assert.match(mainSrc, /_onTextViewSelectionChange/);
+  // Per-row renderers must not invoke host settings/layoutOptions FFI inside loops
+  const renderRowSlice = mainSrc.slice(mainSrc.indexOf("  renderRow("), mainSrc.indexOf("  renderToolDetail("));
+  assert.equal(/getLayoutSettings\(\)/.test(renderRowSlice), false, "renderRow/renderItemBody must use hoisted renderCtx");
+  assert.equal(/settings\?\.\(\)/.test(renderRowSlice), false, "renderRow/renderItemBody must not call settings() per row");
 });
 
 test("buildScopedTextViewId and createTranscriptRefreshGate prevent stale TextView cache and dropped refresh races", () => {
-  // 1. Scoped TextView IDs stay stable for identical content+session, and bust on content or session change
+  // 1. Scoped TextView IDs stay stable for identical content+session, bust on content or session change, and stay O(1) on large inputs
   const idA1 = buildScopedTextViewId("chat-tv-md-ag-0-0", "tab1::/s1.jsonl", "Hello world");
   const idA1Repeat = buildScopedTextViewId("chat-tv-md-ag-0-0", "tab1::/s1.jsonl", "Hello world");
   const idA1Updated = buildScopedTextViewId("chat-tv-md-ag-0-0", "tab1::/s1.jsonl", "Hello world!");
@@ -1079,6 +1086,10 @@ test("buildScopedTextViewId and createTranscriptRefreshGate prevent stale TextVi
   assert.equal(idA1, idA1Repeat);
   assert.notEqual(idA1, idA1Updated);
   assert.notEqual(idA1, idOtherSession);
+  const largeBase = "x".repeat(60_000);
+  const largeId1 = buildScopedTextViewId("chat-tv-md-big-0", "tab1::/s1.jsonl", largeBase);
+  const largeId2 = buildScopedTextViewId("chat-tv-md-big-0", "tab1::/s1.jsonl", `${largeBase}!`);
+  assert.notEqual(largeId1, largeId2);
 
   // 2. Refresh gate coalesces overlapping same-agent refreshes instead of cancelling after byteOffset mutation
   const gate = createTranscriptRefreshGate();

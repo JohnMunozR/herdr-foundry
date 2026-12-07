@@ -3,7 +3,7 @@
 
 export const CHAT_VIEW_KEY = "foundry.chatView";
 export const MAX_PREVIEW_CHARS = 4000;
-export const DEFAULT_INITIAL_WINDOW = 60;
+export const DEFAULT_INITIAL_WINDOW = 24;
 
 const VIEWER_MODS = new Set(["files-search", "changes-review", "pr-review", "git-history"]);
 
@@ -1217,11 +1217,33 @@ export function escapePlainTextForMarkdown(text) {
 export function buildScopedTextViewId(baseId, scopeKey = "", content = "") {
   const scope = String(scopeKey || "");
   const body = String(content || "");
-  const input = `${scope}\0${body}`;
   let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
+  for (let i = 0; i < scope.length; i += 1) {
+    hash ^= scope.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
+  }
+  hash ^= 0;
+  hash = Math.imul(hash, 0x01000193);
+  if (body.length <= 512) {
+    for (let i = 0; i < body.length; i += 1) {
+      hash ^= body.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+  } else {
+    const midStart = Math.floor(body.length / 2) - 64;
+    const endStart = body.length - 192;
+    for (let i = 0; i < 192; i += 1) {
+      hash ^= body.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    for (let i = midStart; i < midStart + 128; i += 1) {
+      hash ^= body.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    for (let i = endStart; i < body.length; i += 1) {
+      hash ^= body.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
   }
   return `${baseId}::${body.length}:${(hash >>> 0).toString(36)}`;
 }

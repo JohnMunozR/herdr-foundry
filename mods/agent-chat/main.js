@@ -242,8 +242,12 @@ export default class AgentChat extends View {
     this.parserState = null;
     this.groupedItems = [];
     this.visibleRows = [];
-    this.segmentedMdCache = new WeakMap();
+    this.preparedRowCache = new WeakMap();
     this.activeSelectionText = "";
+    this._onTextViewLinkClick = (url, linkCx) => this.handleMarkdownLinkClick(url, linkCx);
+    this._onTextViewSelectionChange = (sel) => {
+      this.activeSelectionText = sel?.text || "";
+    };
     this.visibleLimit = DEFAULT_INITIAL_WINDOW;
     this.contentWidth = 720;
     this.scrollCheckTask = null;
@@ -816,17 +820,100 @@ export default class AgentChat extends View {
     }
   }
 
-  getSegmentedMarkdown(item) {
-    const md = String(item?.markdown || "");
-    if (!item || typeof item !== "object") return segmentChatMarkdown(md);
-    const cached = this.segmentedMdCache?.get(item);
-    if (cached && cached.md === md) return cached.segments;
-    const segments = segmentChatMarkdown(md);
-    this.segmentedMdCache?.set(item, { md, segments });
-    return segments;
+  getPreparedRow(item, rowId, scopeKey, widthBucket, fontSize) {
+    if (!item || typeof item !== "object") return null;
+    const isWindows = this.isWindows;
+    if (item.kind === "assistant") {
+      const md = String(item.markdown || "");
+      const cached = this.preparedRowCache?.get(item);
+      if (
+        cached
+        && cached.kind === "assistant"
+        && cached.md === md
+        && cached.rowId === rowId
+        && cached.scopeKey === scopeKey
+        && cached.widthBucket === widthBucket
+        && cached.fontSize === fontSize
+        && cached.isWindows === isWindows
+      ) {
+        return cached;
+      }
+      const rawSegments = segmentChatMarkdown(md);
+      const segments = rawSegments.map((seg, segIdx) => {
+        if (seg.kind === "code") {
+          const codeText = String(seg.code || "");
+          const fencedMd = codeText.length > 0 ? buildFencedCodeMarkdown(codeText, seg.lang) : "";
+          const scopedId = fencedMd
+            ? buildScopedTextViewId(`chat-tv-code-${rowId}-${segIdx}`, scopeKey, fencedMd)
+            : "";
+          return { ...seg, codeText, fencedMd, scopedId };
+        }
+        if (seg.kind === "table") {
+          const headers = Array.isArray(seg.headers) ? seg.headers : [];
+          const rows = Array.isArray(seg.rows) ? seg.rows : [];
+          const alignments = Array.isArray(seg.alignments) ? seg.alignments : [];
+          const { weights: colWeights } = computeTableColumnLayout(
+            headers,
+            rows,
+            widthBucket,
+            fontSize,
+            { isWindows },
+          );
+          const colCount = colWeights.length;
+          const headerIds = new Array(colCount);
+          for (let c = 0; c < colCount; c += 1) {
+            const raw = String(headers[c] || "");
+            headerIds[c] = raw.trim()
+              ? buildScopedTextViewId(`chat-tv-cell-${rowId}-${segIdx}-h-${c}`, scopeKey, raw)
+              : "";
+          }
+          const rowCellIds = rows.map((row, rIdx) => {
+            const ids = new Array(colCount);
+            for (let c = 0; c < colCount; c += 1) {
+              const raw = Array.isArray(row) ? String(row[c] || "") : "";
+              ids[c] = raw.trim()
+                ? buildScopedTextViewId(`chat-tv-cell-${rowId}-${segIdx}-${rIdx}-${c}`, scopeKey, raw)
+                : "";
+            }
+            return ids;
+          });
+          return { ...seg, headers, rows, alignments, colWeights, colCount, headerIds, rowCellIds };
+        }
+        const mdText = String(seg.markdown || "");
+        const scopedId = mdText.trim()
+          ? buildScopedTextViewId(`chat-tv-md-${rowId}-${segIdx}`, scopeKey, mdText)
+          : "";
+        return { ...seg, mdText, scopedId };
+      });
+      const entry = { kind: "assistant", md, rowId, scopeKey, widthBucket, fontSize, isWindows, segments };
+      this.preparedRowCache?.set(item, entry);
+      return entry;
+    }
+
+    if (item.kind === "user" || item.kind === "thinking") {
+      const rawText = String(item.text || "");
+      const cached = this.preparedRowCache?.get(item);
+      if (
+        cached
+        && cached.kind === item.kind
+        && cached.rawText === rawText
+        && cached.rowId === rowId
+        && cached.scopeKey === scopeKey
+      ) {
+        return cached;
+      }
+      const escaped = rawText.trim().length > 0 ? escapePlainTextForMarkdown(rawText) : "";
+      const prefix = item.kind === "user" ? `chat-tv-user-${rowId}` : `chat-tv-think-${rowId}`;
+      const scopedId = escaped ? buildScopedTextViewId(prefix, scopeKey, escaped) : "";
+      const entry = { kind: item.kind, rawText, rowId, scopeKey, escaped, scopedId };
+      this.preparedRowCache?.set(item, entry);
+      return entry;
+    }
+
+    return null;
   }
 
-  renderSelectableMarkdown(id, markdown, {
+  renderSelectableMarkdown(scopedId, markdown, {
     font = "",
     fontSize = 13.5,
     lineHeight = CHAT_BODY_LINE_HEIGHT_MULT,
@@ -834,9 +921,6 @@ export default class AgentChat extends View {
     align = "left",
     bold = false,
   } = {}) {
-    const mdStr = String(markdown || "");
-    const scopeKey = `${this.activeAgentKey || ""}::${this.sessionPath || ""}`;
-    const scopedId = buildScopedTextViewId(id, scopeKey, mdStr);
     return div()
       .w_full()
       .min_w(0)
@@ -848,15 +932,13 @@ export default class AgentChat extends View {
       .when(align === "center", (el) => el.text_center())
       .when(align === "right", (el) => el.text_right())
       .child(
-        TextView.markdown(scopedId, mdStr)
+        TextView.markdown(scopedId, String(markdown || ""))
           .selectable(true)
           .scrollable(false)
           .raw_html(false)
           .w_full()
-          .on_link_click((url, linkCx) => this.handleMarkdownLinkClick(url, linkCx))
-          .on_selection_change((sel) => {
-            this.activeSelectionText = sel?.text || "";
-          })
+          .on_link_click(this._onTextViewLinkClick)
+          .on_selection_change(this._onTextViewSelectionChange)
       );
   }
 
@@ -1495,14 +1577,13 @@ export default class AgentChat extends View {
     return { chatFont, uiFont: "", chatFontSize };
   }
 
-  renderRow(item, t, mono, cx, isLast = false, rowIndex = 0) {
+  renderRow(item, renderCtx, cx, isLast = false, rowIndex = 0) {
     if (!item) return div().w_full().flex_none();
-    const pad = this.columnPad();
-    const { chatFont, chatFontSize } = this.getLayoutSettings();
+    const { t, pad, chatFont, chatFontSize } = renderCtx;
     const enteredAt = item.id ? this.rowEnterTimes?.get(item.id) : null;
     const motion = enteredAt ? computeRowEnterMotion(enteredAt) : null;
     const rowId = item.id || `chat-row-${rowIndex}`;
-    const body = this.renderItemBody(item, t, mono, cx, chatFontSize, rowId);
+    const body = this.renderItemBody(item, renderCtx, cx, rowId);
     const isExpandable = item.kind === "tool_group";
     return div()
       .id(rowId)
@@ -1540,14 +1621,14 @@ export default class AgentChat extends View {
       .child(body);
   }
 
-  renderItemBody(item, t, mono, cx, chatFontSize = 14, rowId = null) {
-    const p = resolveEditorialPalette(t);
-    const fonts = resolveEditorialFonts(settings?.());
+  renderItemBody(item, renderCtx, cx, rowId = null) {
+    const { t, p, fonts, mono, chatFont, chatFontSize, widthBucket, scopeKey } = renderCtx;
     const resolvedRowId = rowId || item?.id || "row";
+    const bodyFont = chatFont || fonts.sans;
 
     if (item.kind === "user") {
       const titleSize = Math.max(20, Math.min(28, chatFontSize + 7));
-      const userText = String(item.text || "");
+      const prepared = this.getPreparedRow(item, resolvedRowId, scopeKey, widthBucket, chatFontSize);
       return v_flex()
         .w_full()
         .min_w(0)
@@ -1564,10 +1645,10 @@ export default class AgentChat extends View {
             .child("QUERY")
         )
         .child(
-          userText.trim().length > 0
+          prepared?.scopedId
             ? this.renderSelectableMarkdown(
-                `chat-tv-user-${resolvedRowId}`,
-                escapePlainTextForMarkdown(userText),
+                prepared.scopedId,
+                prepared.escaped,
                 {
                   font: fonts.serif,
                   fontSize: titleSize,
@@ -1581,9 +1662,8 @@ export default class AgentChat extends View {
 
     if (item.kind === "assistant") {
       const copied = this.copiedId === item.id;
-      const { chatFont } = this.getLayoutSettings();
-      const bodyFont = chatFont || fonts.sans;
-      const segments = this.getSegmentedMarkdown(item);
+      const prepared = this.getPreparedRow(item, resolvedRowId, scopeKey, widthBucket, chatFontSize);
+      const segments = prepared?.segments || [];
       const isLastRow = this.visibleRows?.[this.visibleRows.length - 1]?.id === item.id;
       const isStreaming = Boolean(
         isLastRow && (this.activeAgent?.status === "working" || this.sending)
@@ -1669,7 +1749,7 @@ export default class AgentChat extends View {
             .gap(7)
             .children(
               segments.map((seg, segIdx) =>
-                this.renderMarkdownSegment(seg, segIdx, resolvedRowId, t, mono, bodyFont, chatFontSize, fonts)
+                this.renderMarkdownSegment(seg, segIdx, resolvedRowId, renderCtx)
               )
             )
         );
@@ -1677,9 +1757,9 @@ export default class AgentChat extends View {
 
     if (item.kind === "thinking") {
       const expanded = this.isItemExpanded(item);
-      const { chatFont } = this.getLayoutSettings();
-      const bodyFont = chatFont || fonts.sans;
-      const thinkText = String(item.text || "");
+      const prepared = expanded
+        ? this.getPreparedRow(item, resolvedRowId, scopeKey, widthBucket, chatFontSize)
+        : null;
       return v_flex()
         .w_full()
         .gap(5)
@@ -1715,10 +1795,10 @@ export default class AgentChat extends View {
               .border_1()
               .border_color(p.borderHairline)
               .child(
-                thinkText.trim().length > 0
+                prepared?.scopedId
                   ? this.renderSelectableMarkdown(
-                      `chat-tv-think-${resolvedRowId}`,
-                      escapePlainTextForMarkdown(thinkText),
+                      prepared.scopedId,
+                      prepared.escaped,
                       {
                         font: bodyFont,
                         fontSize: 12,
@@ -2100,16 +2180,15 @@ export default class AgentChat extends View {
       .child(item.text || "");
   }
 
-  renderMarkdownSegment(seg, segIdx, rowId, t, mono, chatFont, fontSize, fonts = null) {
-    const p = resolveEditorialPalette(t);
-    const f = fonts || resolveEditorialFonts(settings?.());
-    const bodyFont = chatFont || f.sans;
-    const codeFont = f.mono || mono;
+  renderMarkdownSegment(seg, segIdx, rowId, renderCtx) {
+    const { t, p, fonts, mono, chatFont, chatFontSize: fontSize } = renderCtx;
+    const bodyFont = chatFont || fonts.sans;
+    const codeFont = fonts.mono || mono;
 
     if (seg.kind === "code") {
       const codeId = `code-${rowId}-${segIdx}`;
       const codeCopied = this.copiedId === codeId;
-      const codeText = String(seg.code || "");
+      const codeText = seg.codeText ?? String(seg.code || "");
       return v_flex()
         .w_full()
         .min_w(0)
@@ -2163,7 +2242,7 @@ export default class AgentChat extends View {
             )
         )
         .child(
-          codeText.length > 0
+          seg.scopedId
             ? div()
                 .w_full()
                 .min_w(0)
@@ -2171,8 +2250,8 @@ export default class AgentChat extends View {
                 .py(6)
                 .child(
                   this.renderSelectableMarkdown(
-                    `chat-tv-code-${rowId}-${segIdx}`,
-                    buildFencedCodeMarkdown(codeText, seg.lang),
+                    seg.scopedId,
+                    seg.fencedMd,
                     {
                       font: codeFont,
                       fontSize: Math.max(11, fontSize - 1.5),
@@ -2186,22 +2265,9 @@ export default class AgentChat extends View {
     }
 
     if (seg.kind === "table") {
-      const headers = Array.isArray(seg.headers) ? seg.headers : [];
-      const rows = Array.isArray(seg.rows) ? seg.rows : [];
-      const alignments = Array.isArray(seg.alignments) ? seg.alignments : [];
-      const effectiveWidth = computeEffectiveColumnWidth(this.contentWidth);
-      const { weights: colWeights } = computeTableColumnLayout(
-        headers,
-        rows,
-        effectiveWidth,
-        fontSize,
-        { isWindows: this.isWindows },
-      );
-      const colCount = colWeights.length;
-      const renderCell = (cellText, colIdx, isHeader, rowTag) => {
+      const { headers, rows, alignments, colWeights, colCount, headerIds, rowCellIds } = seg;
+      const renderCell = (cellText, cellId, colIdx, isHeader) => {
         const align = alignments[colIdx] || "left";
-        const rawCell = String(cellText || "");
-        const hasText = rawCell.trim().length > 0;
         return v_flex()
           .flex_basis(0)
           .flex_grow(colWeights[colIdx] || 1)
@@ -2213,10 +2279,10 @@ export default class AgentChat extends View {
           .overflow_hidden()
           .when(colIdx > 0, (el) => el.border_l(1).border_color(p.borderHairline))
           .child(
-            hasText
+            cellId
               ? this.renderSelectableMarkdown(
-                  `chat-tv-cell-${rowId}-${segIdx}-${rowTag}-${colIdx}`,
-                  rawCell,
+                  cellId,
+                  cellText,
                   {
                     font: bodyFont,
                     fontSize: isHeader ? Math.max(11, fontSize - 0.5) : fontSize,
@@ -2247,12 +2313,15 @@ export default class AgentChat extends View {
             .border_b(1)
             .border_color(p.borderHairline)
             .children(
-              Array.from({ length: colCount }, (_, cIdx) => renderCell(headers[cIdx] || "", cIdx, true, "h"))
+              Array.from({ length: colCount }, (_, cIdx) =>
+                renderCell(headers[cIdx] || "", headerIds[cIdx] || "", cIdx, true)
+              )
             )
         )
         .children(
-          rows.map((row, rIdx) =>
-            h_flex()
+          rows.map((row, rIdx) => {
+            const ids = rowCellIds[rIdx] || [];
+            return h_flex()
               .w_full()
               .min_w(0)
               .items_stretch()
@@ -2260,16 +2329,15 @@ export default class AgentChat extends View {
               .when(rIdx % 2 === 1, (el) => el.bg(p.elevated))
               .children(
                 Array.from({ length: colCount }, (_, cIdx) =>
-                  renderCell(Array.isArray(row) ? row[cIdx] || "" : "", cIdx, false, rIdx)
+                  renderCell(Array.isArray(row) ? row[cIdx] || "" : "", ids[cIdx] || "", cIdx, false)
                 )
-              )
-          )
+              );
+          })
         );
     }
 
-    const mdText = String(seg.markdown || "");
-    if (!mdText.trim()) return div().w_full();
-    return this.renderSelectableMarkdown(`chat-tv-md-${rowId}-${segIdx}`, mdText, {
+    if (!seg.scopedId) return div().w_full();
+    return this.renderSelectableMarkdown(seg.scopedId, seg.mdText, {
       font: bodyFont,
       fontSize,
       lineHeight: CHAT_BODY_LINE_HEIGHT_MULT,
@@ -3403,8 +3471,16 @@ export default class AgentChat extends View {
     this.wasVisible = true;
 
     const t = theme();
+    const sObj = settings?.();
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(sObj);
     const { chatFont, chatFontSize } = this.getLayoutSettings();
-    const mono = chatFont || settings()?.font_family || "monospace";
+    const mono = chatFont || sObj?.font_family || "monospace";
+    const pad = this.columnPad();
+    const effectiveWidth = computeEffectiveColumnWidth(this.contentWidth);
+    const widthBucket = Math.floor(effectiveWidth / 16) * 16;
+    const scopeKey = `${this.activeAgentKey || ""}::${this.sessionPath || ""}`;
+    const renderCtx = { t, p, fonts, mono, chatFont, chatFontSize, pad, widthBucket, scopeKey };
 
     try {
       const { activeTab, agent, pane, space } = this.resolveCurrentContext();
@@ -3558,7 +3634,7 @@ export default class AgentChat extends View {
                     .overflow_y_scroll()
                     .track_scroll(this.scrollHandle)
                     .children(
-                      this.visibleRows.map((row, i) => this.renderRow(row, t, mono, cx, i === lastIdx, i))
+                      this.visibleRows.map((row, i) => this.renderRow(row, renderCtx, cx, i === lastIdx, i))
                     )
                     .child(div().id("agent-chat-bottom-anchor").h(1).w_full().flex_none())
                 )
