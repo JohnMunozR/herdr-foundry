@@ -6,8 +6,7 @@ import {
   TextareaState,
   Textarea,
   Scrollbar,
-  v_virtual_list,
-  VirtualListScrollHandle,
+  ScrollHandle,
 } from "gpui-base";
 import {
   spaces,
@@ -46,7 +45,6 @@ import {
   describeWorkingActivity,
   ROW_ENTER_DURATION_MS,
   detectAgentKind,
-  estimateChatRowHeight,
   extractFirstPromptFromTranscriptHead,
   extractMarkdownLinks,
   extractSlashCommandTerminalOutput,
@@ -178,7 +176,7 @@ function toolCategoryIcon(category) {
 export default class AgentChat extends View {
   init(_props, cx) {
     this.logger = createModLogger("agent-chat");
-    this.scrollHandle = VirtualListScrollHandle.new();
+    this.scrollHandle = ScrollHandle.new();
     this.composer = TextareaState.new({
       placeholder: "Reply to agent… (Enter to send, Shift+Enter for newline, / for commands)",
       rows: 1,
@@ -242,10 +240,11 @@ export default class AgentChat extends View {
     this.parserState = null;
     this.groupedItems = [];
     this.visibleRows = [];
-    this.rowHeights = [];
-    this.heightCache = new WeakMap();
+    this.parsedBlocksCache = new WeakMap();
     this.visibleLimit = DEFAULT_INITIAL_WINDOW;
     this.contentWidth = 720;
+    this.scrollCheckTask = null;
+    this.lastWheelUpAt = 0;
     this.isWindows = false;
     try {
       this.isWindows = typeof window === "function" && window()?.platform === "windows";
@@ -301,6 +300,7 @@ export default class AgentChat extends View {
     try { this.watchDebounceTask?.cancel(); } catch {}
     try { this.pendingSwitchTask?.cancel(); } catch {}
     try { this.resizeTask?.cancel(); } catch {}
+    try { this.scrollCheckTask?.cancel(); } catch {}
     try { this.copiedResetTask?.cancel(); } catch {}
     this.cancelSlashCaptureTasks();
     this.stopWatcher();
@@ -414,6 +414,10 @@ export default class AgentChat extends View {
     if (isActive) {
       this.workingPulse = (this.workingPulse + 1) % 3;
     }
+    if (this.userScrolledUp && Date.now() - (this.lastWheelUpAt || 0) > 250 && this.isNearBottom()) {
+      this.userScrolledUp = false;
+      cx.notify();
+    }
     if (!isActive && this.pollCounter % Math.max(1, Math.round(IDLE_POLL_MS / WORKING_POLL_MS)) !== 0) {
       return;
     }
@@ -436,7 +440,6 @@ export default class AgentChat extends View {
       this.parserState = null;
       this.groupedItems = [];
       this.visibleRows = [];
-      this.rowHeights = [];
       this.blockedCard = null;
       this.slashOutputs = [];
       this.cancelSlashCaptureTasks();
@@ -713,7 +716,6 @@ export default class AgentChat extends View {
     entry.menuOptions = parsed.menuOptions;
     entry.beforeLines = beforeLines;
     if (changed) {
-      this.heightCache.delete(entry);
       this.rebuildVisibleRows();
       if (!this.userScrolledUp && this.visibleRows.length > 0) {
         this.scrollToBottom();
@@ -722,15 +724,35 @@ export default class AgentChat extends View {
     }
   }
 
+  isNearBottom() {
+    try {
+      const off = this.scrollHandle?.offset?.();
+      const vp = this.scrollHandle?.viewport_size?.();
+      const cs = this.scrollHandle?.content_size?.();
+      if (!off || !vp || !cs || cs.height <= 0 || vp.height <= 0) return true;
+      return off.y + vp.height >= cs.height - 28;
+    } catch {
+      return true;
+    }
+  }
+
   scrollToBottom() {
     if (!this.scrollHandle || this.visibleRows.length === 0) return;
     try {
-      if (typeof this.scrollHandle.scroll_to_bottom === "function") {
-        this.scrollHandle.scroll_to_bottom();
-      } else {
-        this.scrollHandle.scroll_to_item(this.visibleRows.length - 1);
-      }
+      // Reveal the 1px trailing bottom anchor (direct child index === visibleRows.length)
+      // so GPUI scrolls to the exact bottom edge after native layout.
+      this.scrollHandle.scroll_to_item(this.visibleRows.length);
     } catch {}
+  }
+
+  getParsedBlocks(item) {
+    const md = String(item?.markdown || "");
+    if (!item || typeof item !== "object") return parseChatMarkdownBlocks(md);
+    const cached = this.parsedBlocksCache?.get(item);
+    if (cached && cached.md === md) return cached.blocks;
+    const blocks = parseChatMarkdownBlocks(md);
+    this.parsedBlocksCache?.set(item, { md, blocks });
+    return blocks;
   }
 
   rebuildVisibleRows() {
@@ -764,41 +786,6 @@ export default class AgentChat extends View {
       }
     }
     this.latestToolGroupId = latestToolGroupId;
-    const { chatFontSize } = this.getLayoutSettings();
-    const isWindows = this.isWindows;
-    const widthBucket = Math.floor(Math.max(320, this.contentWidth || 720) / 16) * 16;
-    const heights = new Array(this.visibleRows.length);
-    const lastIdx = this.visibleRows.length - 1;
-    for (let i = 0; i < this.visibleRows.length; i += 1) {
-      const item = this.visibleRows[i];
-      const expanded = this.isItemExpanded(item);
-      const isLast = i === lastIdx;
-      const isCompactGroup = item?.kind === "tool_group" && !expanded && item.id !== latestToolGroupId && !(item.calls || []).some((c) => c.status === "running");
-      let cached = this.heightCache.get(item);
-      if (
-        !cached
-        || cached.w !== widthBucket
-        || cached.exp !== expanded
-        || cached.cmp !== isCompactGroup
-        || cached.fs !== chatFontSize
-        || cached.win !== isWindows
-        || cached.last !== isLast
-      ) {
-        const h = isCompactGroup
-          ? (40 + (isLast ? 16 : 0))
-          : estimateChatRowHeight(
-              item,
-              widthBucket,
-              expanded ? new Set([item.id]) : null,
-              chatFontSize,
-              { isWindows, isLast },
-            );
-        cached = { w: widthBucket, exp: expanded, cmp: isCompactGroup, fs: chatFontSize, win: isWindows, last: isLast, h };
-        this.heightCache.set(item, cached);
-      }
-      heights[i] = cached.h;
-    }
-    this.rowHeights = heights;
   }
 
   isItemExpanded(item) {
@@ -1403,21 +1390,23 @@ export default class AgentChat extends View {
     return { chatFont, uiFont: "", chatFontSize };
   }
 
-  renderRow(item, rowHeight, t, mono, cx, isLast = false) {
-    if (!item) return div().h(rowHeight).w_full();
+  renderRow(item, t, mono, cx, isLast = false, rowIndex = 0) {
+    if (!item) return div().w_full().flex_none();
     const pad = this.columnPad();
     const { chatFont, chatFontSize } = this.getLayoutSettings();
     const enteredAt = item.id ? this.rowEnterTimes?.get(item.id) : null;
     const motion = enteredAt ? computeRowEnterMotion(enteredAt) : null;
     const body = this.renderItemBody(item, t, mono, cx, chatFontSize);
+    const isExpandable = item.kind === "thinking" || item.kind === "tool_group";
+    const rowId = item.id || `chat-row-${rowIndex}`;
     return div()
-      .h(rowHeight)
+      .id(rowId)
       .w_full()
+      .flex_none()
       .pl(pad)
       .pr(pad)
       .pt(5)
-      .pb(isLast ? 20 : 5)
-      .overflow_hidden()
+      .pb(isLast ? 14 : 5)
       .when(Boolean(chatFont), (el) => el.font_family(chatFont))
       .text_size(chatFontSize)
       .line_height(CHAT_BODY_LINE_HEIGHT_MULT)
@@ -1425,6 +1414,10 @@ export default class AgentChat extends View {
       .when(Boolean(motion && !motion.done), (el) =>
         el.opacity(motion.opacity).pt(5 + motion.offsetY),
       )
+      .when(isExpandable, (el) =>
+        el.on_click((_e, clickCx) => this.toggleItemExpanded(item.id, clickCx)),
+      )
+      .on_mouse_down("right", (e, rCx) => this.handleRowSecondaryClick(rowId, e, rCx))
       .child(body);
   }
 
@@ -1463,7 +1456,7 @@ export default class AgentChat extends View {
       const copied = this.copiedId === item.id;
       const { chatFont } = this.getLayoutSettings();
       const bodyFont = chatFont || fonts.sans;
-      const blocks = parseChatMarkdownBlocks(item.markdown || "");
+      const blocks = this.getParsedBlocks(item);
       const isLastRow = this.visibleRows?.[this.visibleRows.length - 1]?.id === item.id;
       const isStreaming = Boolean(
         isLastRow && (this.activeAgent?.status === "working" || this.sending)
@@ -2037,10 +2030,19 @@ export default class AgentChat extends View {
             } else if (tok.kind === "strike") {
               span = span.line_through().text_color(p.inkMuted);
             } else if (tok.kind === "link") {
-              // Note: v_virtual_list item renderers forbid event handlers (on_click throws in GPUI)
               span = span
                 .underline()
-                .text_color(p.accent);
+                .text_color(p.accent)
+                .when(Boolean(tok.url), (el) =>
+                  el
+                    .id(`chat-md-link-${(this._linkSeq = (this._linkSeq || 0) + 1)}`)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                    .on_click((_e, lCx) => {
+                      lCx.stop_propagation();
+                      this.handleMarkdownLinkClick(tok.url, lCx);
+                    })
+                );
             } else {
               span = span.text_color(textColor);
               if (bold) span = span.font_semibold();
@@ -2356,14 +2358,6 @@ export default class AgentChat extends View {
             .child(call.outputPreview)
         )
       );
-  }
-
-  handleRowClick(key, cx) {
-    const item = (this.visibleRows || []).find((r) => r?.id === key);
-    if (!item) return;
-    if (item.kind === "thinking" || item.kind === "tool_group") {
-      this.toggleItemExpanded(item.id, cx);
-    }
   }
 
   renderLatestLinksBar(t) {
@@ -3396,6 +3390,7 @@ export default class AgentChat extends View {
   }
 
   render(cx) {
+    this._linkSeq = 0;
     // Zero per-frame allocations when #main-chat is hidden behind #main-terminal
     if (!isMainChatVisible()) {
       this.wasVisible = false;
@@ -3484,7 +3479,7 @@ export default class AgentChat extends View {
                   .cursor_pointer()
                   .hover((s) => s.bg(t.hover))
                   .on_click((_e, cx) => {
-                    this.visibleLimit += 200;
+                    this.visibleLimit += DEFAULT_INITIAL_WINDOW;
                     this.rebuildVisibleRows();
                     cx.notify();
                   })
@@ -3505,9 +3500,21 @@ export default class AgentChat extends View {
             .w_full()
             .relative()
             .on_scroll_wheel((e, cx) => {
-              if (e?.delta?.y > 0 && !this.userScrolledUp) {
-                this.userScrolledUp = true;
-                cx.notify();
+              if (e?.delta?.y > 0) {
+                this.lastWheelUpAt = Date.now();
+                if (!this.userScrolledUp) {
+                  this.userScrolledUp = true;
+                  cx.notify();
+                }
+              } else if (e?.delta?.y < 0 && this.userScrolledUp) {
+                try { this.scrollCheckTask?.cancel(); } catch {}
+                this.scrollCheckTask = cx.timer.after(32, (c) => {
+                  this.scrollCheckTask = null;
+                  if (this.userScrolledUp && this.isNearBottom()) {
+                    this.userScrolledUp = false;
+                    c.notify();
+                  }
+                });
               }
             })
             .on_size_change((size, cx) => {
@@ -3539,33 +3546,22 @@ export default class AgentChat extends View {
                 })
               );
             })
-            .when(this.visibleRows.length > 0, (el) =>
-              el
+            .when(this.visibleRows.length > 0, (el) => {
+              const lastIdx = this.visibleRows.length - 1;
+              return el
                 .child(
-                  v_virtual_list(
-                    "agent-chat-list",
-                    this.visibleRows.length,
-                    this.rowHeights,
-                    (index) => this.visibleRows[index]?.id || `chat-row-${index}`,
-                    (range) => {
-                      if (range.end >= this.visibleRows.length && this.userScrolledUp) {
-                        this.userScrolledUp = false;
-                      }
-                      const lastIdx = this.visibleRows.length - 1;
-                      const out = [];
-                      for (let i = range.start; i < range.end; i += 1) {
-                        out.push(this.renderRow(this.visibleRows[i], this.rowHeights[i] || 44, t, mono, cx, i === lastIdx));
-                      }
-                      return out;
-                    },
-                  )
+                  v_flex()
+                    .id("agent-chat-list")
                     .size_full()
+                    .overflow_y_scroll()
                     .track_scroll(this.scrollHandle)
-                    .on_item_click((key, cx) => this.handleRowClick(key, cx))
-                    .on_item_secondary_click((key, e, cx) => this.handleRowSecondaryClick(key, e, cx))
+                    .children(
+                      this.visibleRows.map((row, i) => this.renderRow(row, t, mono, cx, i === lastIdx, i))
+                    )
+                    .child(div().id("agent-chat-bottom-anchor").h(1).w_full().flex_none())
                 )
-                .child(Scrollbar.vertical("agent-chat-list").absolute().inset_0())
-            )
+                .child(Scrollbar.vertical("agent-chat-list").absolute().inset_0());
+            })
             .when(this.userScrolledUp && this.visibleRows.length > 0, (el) =>
               el.child(
                 h_flex()

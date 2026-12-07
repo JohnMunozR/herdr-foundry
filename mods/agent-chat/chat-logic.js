@@ -3,7 +3,7 @@
 
 export const CHAT_VIEW_KEY = "foundry.chatView";
 export const MAX_PREVIEW_CHARS = 4000;
-export const DEFAULT_INITIAL_WINDOW = 200;
+export const DEFAULT_INITIAL_WINDOW = 60;
 
 const VIEWER_MODS = new Set(["files-search", "changes-review", "pr-review", "git-history"]);
 
@@ -686,13 +686,13 @@ function estimateInlineWrappedHeight(text, availWidthPx, fontSize, {
 } = {}) {
   const safeW = Math.max(24, Number(availWidthPx) || 240);
   const fs = Math.max(10, Number(fontSize) || 13.5);
-  const widthScale = isWindows ? 1.12 : 1.04;
-  const effectiveLineMult = lineMult || (isWindows ? 1.62 : 1.52);
+  const widthScale = isWindows ? 1.06 : 1.02;
+  const effectiveLineMult = lineMult || (isWindows ? 1.54 : 1.50);
   const baseLineH = Math.ceil(fs * effectiveLineMult);
-  const pillExtraH = isWindows ? 7 : 5;
+  const pillExtraH = isWindows ? 2 : 1;
   const codeFs = Math.max(10.5, fs - 1.5);
-  const codeCharW = codeFs * 0.64 * widthScale;
-  const codeLineH = Math.ceil(codeFs * (isWindows ? 1.48 : 1.40));
+  const codeCharW = codeFs * 0.62 * widthScale;
+  const codeLineH = Math.ceil(codeFs * (isWindows ? 1.40 : 1.36));
   const codePillChromeW = 16; // px(5)*2 + mx(1)*2 + border_1*2 + 2px rounding
   const maxCodeChars = Math.max(6, Math.floor((safeW - codePillChromeW) / Math.max(4, codeCharW)));
 
@@ -774,13 +774,13 @@ function estimateInlineWrappedHeight(text, availWidthPx, fontSize, {
 
 function estimateAssistantMarkdownHeight(md, width, fontSize, { isWindows = false } = {}) {
   const blocks = parseChatMarkdownBlocks(md);
-  const widthScale = isWindows ? 1.12 : 1.04;
-  const lineH = Math.ceil(fontSize * (isWindows ? 1.62 : 1.52));
+  const widthScale = isWindows ? 1.06 : 1.02;
+  const lineH = Math.ceil(fontSize * (isWindows ? 1.54 : 1.50));
   const codeFs = Math.max(11, fontSize - 1.5);
-  const monoChars = Math.max(24, Math.floor((width - 28) / (codeFs * 0.64 * widthScale)));
-  const codeLineH = Math.ceil(codeFs * (isWindows ? 1.58 : 1.48));
+  const monoChars = Math.max(24, Math.floor((width - 28) / (codeFs * 0.62 * widthScale)));
+  const codeLineH = Math.ceil(codeFs * (isWindows ? 1.50 : 1.45));
   // Answer header + body pt(4)/pb(6)/gap(10) + row py(5)*2
-  const baseChrome = 54;
+  const baseChrome = 48;
   let contentH = 0;
   for (let i = 0; i < blocks.length; i += 1) {
     const b = blocks[i];
@@ -847,8 +847,8 @@ function estimateAssistantMarkdownHeight(md, width, fontSize, { isWindows = fals
       contentH += est.height;
     }
   }
-  const tailPad = isWindows ? 24 : 16;
-  const safetyHeadroom = Math.min(56, Math.ceil(contentH * (isWindows ? 0.06 : 0.03)));
+  const tailPad = isWindows ? 12 : 10;
+  const safetyHeadroom = Math.min(20, Math.ceil(contentH * (isWindows ? 0.03 : 0.015)));
   return Math.max(68, Math.ceil(baseChrome + contentH + tailPad + safetyHeadroom));
 }
 

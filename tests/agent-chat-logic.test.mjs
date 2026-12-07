@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 
 import {
   resolveMainStackTarget,
@@ -808,9 +810,9 @@ test("estimateChatRowHeight prevents Windows bottom clipping on wrapped tables, 
     { isWindows: true, isLast: true },
   );
 
-  // Must allocate enough height to render the full table + both bullet lists without clipping (old estimator gave ~405px)
+  // Must allocate enough height to render the full table + both bullet lists without clipping or excess void
   assert.ok(hLinux >= 500, `expected Linux height (${hLinux}) >= 500px`);
-  assert.ok(hWindows > hLinux + 30, `expected Windows height (${hWindows}) > Linux (${hLinux}) + 30px`);
+  assert.ok(hWindows > hLinux && hWindows <= hLinux + 60, `expected tight Windows headroom (${hWindows} vs Linux ${hLinux})`);
   assert.equal(hWindowsLast, hWindows + 16);
   assert.ok(hWindowsNarrow > hWindowsLast, `expected narrow viewport (${hWindowsNarrow}) > standard (${hWindowsLast})`);
 
@@ -911,4 +913,14 @@ test("computeTableColumnLayout & splitCodePillLines prevent table column overlap
     isLast: true,
   });
   assert.ok(hWin >= 440, `expected generous height for 4-col wrapped table, got ${hWin}px`);
+});
+
+test("regression: agent-chat feed uses native GPUI ScrollHandle auto-height layout (no clipping and no empty void)", () => {
+  const mainSrc = fs.readFileSync(path.resolve("mods/agent-chat/main.js"), "utf8");
+  assert.equal(/\bv_virtual_list\s*\(/.test(mainSrc), false, "agent-chat must not use fixed-height v_virtual_list");
+  assert.match(mainSrc, /ScrollHandle\.new\(\)/);
+  assert.match(mainSrc, /\.id\("agent-chat-list"\)[\s\S]*?\.overflow_y_scroll\(\)[\s\S]*?\.track_scroll\(this\.scrollHandle\)/);
+  assert.match(mainSrc, /id\("agent-chat-bottom-anchor"\)/);
+  assert.match(mainSrc, /scroll_to_item\(this\.visibleRows\.length\)/);
+  assert.equal(/renderReaderOverlay/.test(mainSrc), false, "reader overlay must stay removed");
 });
