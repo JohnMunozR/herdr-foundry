@@ -1210,6 +1210,84 @@ export function escapePlainTextForMarkdown(text) {
 }
 
 /**
+ * Build a deterministic TextView element ID scoped to both session/agent and content
+ * revision (FNV-1a 32-bit hash + length) so unchanged messages retain GPUI cache &
+ * active selection while updated content or switched tabs always re-render cleanly.
+ */
+export function buildScopedTextViewId(baseId, scopeKey = "", content = "") {
+  const scope = String(scopeKey || "");
+  const body = String(content || "");
+  const input = `${scope}\0${body}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${baseId}::${body.length}:${(hash >>> 0).toString(36)}`;
+}
+
+/**
+ * Pure serialized/coalesced refresh state machine for transcript polling & file watching.
+ * Prevents concurrent same-agent refreshes from cancelling after mutating byteOffset.
+ */
+export function createTranscriptRefreshGate() {
+  const state = {
+    epoch: 0,
+    inFlight: false,
+    queued: false,
+    queuedForceLocate: false,
+    transcriptRev: 0,
+    visibleRev: 0,
+  };
+  return {
+    bumpEpoch() {
+      state.epoch += 1;
+      state.inFlight = false;
+      state.queued = false;
+      state.queuedForceLocate = false;
+      state.transcriptRev = 0;
+      state.visibleRev = 0;
+      return state.epoch;
+    },
+    tryStart(forceLocate = false) {
+      if (state.inFlight) {
+        state.queued = true;
+        state.queuedForceLocate = state.queuedForceLocate || Boolean(forceLocate);
+        return null;
+      }
+      state.inFlight = true;
+      return { epoch: state.epoch, forceLocate: Boolean(forceLocate) };
+    },
+    isCurrentEpoch(epoch) {
+      return epoch === state.epoch;
+    },
+    markTranscriptMutated() {
+      state.transcriptRev += 1;
+      return state.transcriptRev;
+    },
+    markVisibleSynced() {
+      state.visibleRev = state.transcriptRev;
+    },
+    needsVisibleSync() {
+      return state.visibleRev !== state.transcriptRev;
+    },
+    finish(epoch) {
+      if (epoch !== state.epoch) {
+        return { rerun: false, forceLocate: false };
+      }
+      state.inFlight = false;
+      if (state.queued) {
+        const fl = state.queuedForceLocate;
+        state.queued = false;
+        state.queuedForceLocate = false;
+        return { rerun: true, forceLocate: fl };
+      }
+      return { rerun: false, forceLocate: false };
+    },
+  };
+}
+
+/**
  * Tokenize inline Markdown formatting into styled spans for native GPUI rendering.
  * Supports `inline code`, [links](url), ***bold italic***, **bold**, ~~strike~~, and *italic*.
  */

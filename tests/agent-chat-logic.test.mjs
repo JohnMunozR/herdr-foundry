@@ -7,11 +7,13 @@ import {
   resolveMainStackTarget,
   toggleTabChatMode,
   buildFencedCodeMarkdown,
+  buildScopedTextViewId,
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  createTranscriptRefreshGate,
   describeWorkingActivity,
   detectAgentKind,
   escapePlainTextForMarkdown,
@@ -1064,4 +1066,54 @@ test("regression: agent-chat renders inline selectable TextView.markdown while k
   // Reasoning header carries its own click toggle rather than wrapping the selectable body
   assert.match(mainSrc, /\.id\(`thinking-hdr-\$\{resolvedRowId\}`\)[\s\S]*?\.on_click\(/);
   assert.match(mainSrc, /const isExpandable = item\.kind === "tool_group";/);
+  assert.match(mainSrc, /createTranscriptRefreshGate\(\)/);
+  assert.match(mainSrc, /buildScopedTextViewId\(/);
+});
+
+test("buildScopedTextViewId and createTranscriptRefreshGate prevent stale TextView cache and dropped refresh races", () => {
+  // 1. Scoped TextView IDs stay stable for identical content+session, and bust on content or session change
+  const idA1 = buildScopedTextViewId("chat-tv-md-ag-0-0", "tab1::/s1.jsonl", "Hello world");
+  const idA1Repeat = buildScopedTextViewId("chat-tv-md-ag-0-0", "tab1::/s1.jsonl", "Hello world");
+  const idA1Updated = buildScopedTextViewId("chat-tv-md-ag-0-0", "tab1::/s1.jsonl", "Hello world!");
+  const idOtherSession = buildScopedTextViewId("chat-tv-md-ag-0-0", "tab2::/s2.jsonl", "Hello world");
+  assert.equal(idA1, idA1Repeat);
+  assert.notEqual(idA1, idA1Updated);
+  assert.notEqual(idA1, idOtherSession);
+
+  // 2. Refresh gate coalesces overlapping same-agent refreshes instead of cancelling after byteOffset mutation
+  const gate = createTranscriptRefreshGate();
+  const r1 = gate.tryStart(false);
+  assert.deepEqual(r1, { epoch: 0, forceLocate: false });
+  assert.equal(gate.isCurrentEpoch(r1.epoch), true);
+
+  // Overlapping refresh #2 while #1 is in flight queues with OR-merged forceLocate
+  assert.equal(gate.tryStart(true), null);
+  assert.equal(gate.tryStart(false), null);
+
+  // Refresh #1 mutates transcript and tracks dirty visible sync
+  gate.markTranscriptMutated();
+  assert.equal(gate.needsVisibleSync(), true);
+  gate.markVisibleSynced();
+  assert.equal(gate.needsVisibleSync(), false);
+
+  // Finishing #1 requests one coalesced rerun with forceLocate=true
+  const next1 = gate.finish(r1.epoch);
+  assert.deepEqual(next1, { rerun: true, forceLocate: true });
+
+  // Coalesced rerun #2 runs and finishes cleanly with no further rerun
+  const r2 = gate.tryStart(next1.forceLocate);
+  assert.deepEqual(r2, { epoch: 0, forceLocate: true });
+  assert.deepEqual(gate.finish(r2.epoch), { rerun: false, forceLocate: false });
+
+  // 3. Agent switch bumps epoch, invalidating in-flight work without corrupting new epoch
+  const rOld = gate.tryStart(false);
+  assert.ok(rOld);
+  assert.equal(gate.tryStart(true), null);
+  const newEpoch = gate.bumpEpoch();
+  assert.equal(newEpoch, 1);
+  assert.equal(gate.isCurrentEpoch(rOld.epoch), false);
+  assert.equal(gate.isCurrentEpoch(newEpoch), true);
+  assert.deepEqual(gate.finish(rOld.epoch), { rerun: false, forceLocate: false });
+  // New epoch can start immediately
+  assert.deepEqual(gate.tryStart(true), { epoch: 1, forceLocate: true });
 });

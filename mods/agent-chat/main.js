@@ -38,11 +38,13 @@ import {
   agentDisplayName,
   basenameOf,
   buildFencedCodeMarkdown,
+  buildScopedTextViewId,
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  createTranscriptRefreshGate,
   describeWorkingActivity,
   ROW_ENTER_DURATION_MS,
   detectAgentKind,
@@ -279,13 +281,19 @@ export default class AgentChat extends View {
     this.copiedId = null;
     this.userScrolledUp = false;
     this.pendingScrollToBottom = false;
+    this.autoScrollUntil = 0;
+    this.lastRowMeasuredH = 0;
+    this.breathTickCounter = 0;
+    this.lastFallbackRaw = "";
 
-    this.requestSeq = 0;
+    this.refreshGate = createTranscriptRefreshGate();
     this.watcher = null;
     this.watchedDir = null;
     this.watchDebounceTask = null;
     this.pendingSwitchTask = null;
     this.resizeTask = null;
+    this.scrollFollowUpTask = null;
+    this.refreshFollowUpTask = null;
     this.copiedResetTask = null;
     this.pollCounter = 0;
     this.wasVisible = false;
@@ -302,6 +310,8 @@ export default class AgentChat extends View {
     try { this.pendingSwitchTask?.cancel(); } catch {}
     try { this.resizeTask?.cancel(); } catch {}
     try { this.scrollCheckTask?.cancel(); } catch {}
+    try { this.scrollFollowUpTask?.cancel(); } catch {}
+    try { this.refreshFollowUpTask?.cancel(); } catch {}
     try { this.copiedResetTask?.cancel(); } catch {}
     this.cancelSlashCaptureTasks();
     this.stopWatcher();
@@ -394,6 +404,10 @@ export default class AgentChat extends View {
       this.sending ||
       now < this.awaitingReplyUntil;
     if (!isThinking && !hasEnteringRows) return;
+    if (!hasEnteringRows) {
+      this.breathTickCounter = (this.breathTickCounter + 1) % 3;
+      if (this.breathTickCounter !== 0) return;
+    }
     if (isThinking) {
       // Time-based phase (1.8s smooth breathing cycle) immune to timer jitter
       const CYCLE_MS = 1800;
@@ -432,7 +446,12 @@ export default class AgentChat extends View {
     this.activeAgent = agent;
     this.activeTabId = tabId;
     this.activeSpaceFolder = spaceFolder || "";
+    this.refreshGate.bumpEpoch();
     try { this.pendingSwitchTask?.cancel(); } catch {}
+    try { this.scrollFollowUpTask?.cancel(); } catch {}
+    try { this.refreshFollowUpTask?.cancel(); } catch {}
+    this.scrollFollowUpTask = null;
+    this.refreshFollowUpTask = null;
     this.pendingSwitchTask = cx.timer.after(0, (cx) => {
       this.pendingSwitchTask = null;
       this.sessionPath = null;
@@ -442,6 +461,9 @@ export default class AgentChat extends View {
       this.groupedItems = [];
       this.visibleRows = [];
       this.activeSelectionText = "";
+      this.autoScrollUntil = 0;
+      this.lastRowMeasuredH = 0;
+      this.lastFallbackRaw = "";
       this.blockedCard = null;
       this.slashOutputs = [];
       this.cancelSlashCaptureTasks();
@@ -464,21 +486,24 @@ export default class AgentChat extends View {
 
   async refreshTranscript(cx, { forceLocate = false } = {}) {
     if (!isMainChatVisible()) return;
-    const { agent, pane, space } = this.resolveCurrentContext();
-    if (!agent?.address) return;
-    const prevStatus = this.activeAgent?.status || null;
-    this.activeAgent = agent;
-    const seq = ++this.requestSeq;
-    const kind = detectAgentKind(agent);
-    const cwd = pane?.cwd || space?.folder || "";
-    let needsRender = prevStatus !== (agent.status || null);
+    const runToken = this.refreshGate.tryStart(forceLocate);
+    if (!runToken) return;
+    const { epoch, forceLocate: effectiveForceLocate } = runToken;
 
     try {
+      const { agent, pane, space } = this.resolveCurrentContext();
+      if (!agent?.address) return;
+      const prevStatus = this.activeAgent?.status || null;
+      this.activeAgent = agent;
+      const kind = detectAgentKind(agent);
+      const cwd = pane?.cwd || space?.folder || "";
+      let needsRender = prevStatus !== (agent.status || null);
+
       // 1. Update blocked approval/question card when agent is waiting
       const prevCardSig = this.blockedCard ? JSON.stringify(this.blockedCard) : "";
       if (agent.status === "blocked") {
         const card = await this.inspectBlockedCard(agent.address, kind);
-        if (seq !== this.requestSeq) return;
+        if (!this.refreshGate.isCurrentEpoch(epoch)) return;
         this.blockedCard = card;
       } else {
         this.blockedCard = null;
@@ -486,21 +511,22 @@ export default class AgentChat extends View {
       const nextCardSig = this.blockedCard ? JSON.stringify(this.blockedCard) : "";
       if (nextCardSig !== prevCardSig) needsRender = true;
 
-      // 2. Locate session JSONL transcript if needed (or periodically for agy /new & /resume)
+      // 2. Locate session JSONL transcript if needed (or periodically for agy & claude session switches)
       const now = Date.now();
       const shouldRelocate =
-        forceLocate ||
+        effectiveForceLocate ||
         !this.sessionPath ||
-        (kind === "agy" && now - this.lastLocateAt > RELOCATE_COOLDOWN_MS);
+        ((kind === "agy" || kind === "claude") && now - this.lastLocateAt > RELOCATE_COOLDOWN_MS);
 
       if (shouldRelocate && (kind === "claude" || kind === "agy")) {
         this.lastLocateAt = now;
         const located = await this.locateSession(agent.address, kind, cwd);
-        if (seq !== this.requestSeq) return;
+        if (!this.refreshGate.isCurrentEpoch(epoch)) return;
         if (located?.path && located.path !== this.sessionPath) {
           this.sessionPath = located.path;
           this.sessionSource = located.source;
           this.parserState = createParserState(kind);
+          this.refreshGate.markTranscriptMutated();
           this.ensureWatcher(dirnameOf(located.path), cx);
           needsRender = true;
         }
@@ -508,41 +534,60 @@ export default class AgentChat extends View {
 
       // 3. Incrementally read transcript file if located
       if (this.sessionPath) {
-        const changed = await this.readIncrementalTranscript(this.sessionPath, kind);
-        if (seq !== this.requestSeq) return;
-        if (changed || this.groupedItems.length === 0) {
+        const changed = await this.readIncrementalTranscript(this.sessionPath, kind, epoch);
+        if (!this.refreshGate.isCurrentEpoch(epoch)) return;
+        const needsSync = this.refreshGate.needsVisibleSync();
+        if (changed || needsSync || this.groupedItems.length === 0) {
           this.rebuildVisibleRows();
-          if (changed) needsRender = true;
+          this.refreshGate.markVisibleSynced();
+          if (changed || needsSync) needsRender = true;
         }
       } else if (kind === "claude" || kind === "agy") {
         // Brand-new Claude Code or Antigravity session with no transcript written yet:
         // show the clean empty ready state rather than dumping terminal startup/banner noise.
         if (this.groupedItems.length > 0) {
           this.groupedItems = [];
+          this.refreshGate.markTranscriptMutated();
           this.rebuildVisibleRows();
+          this.refreshGate.markVisibleSynced();
           needsRender = true;
         }
       } else {
         // Fallback for non-JSONL agents only: read terminal scrollback snapshot via hc read
         const res = await hc(["read", "--lines", "160", agent.address]);
-        if (seq !== this.requestSeq) return;
+        if (!this.refreshGate.isCurrentEpoch(epoch)) return;
         const raw = typeof res === "string" ? res : res?.stdout || "";
-        const items = parseFallbackTerminalText(raw);
-        this.groupedItems = items;
-        this.rebuildVisibleRows();
-        needsRender = true;
+        if (raw !== this.lastFallbackRaw || this.groupedItems.length === 0) {
+          this.lastFallbackRaw = raw;
+          const items = parseFallbackTerminalText(raw);
+          this.groupedItems = items;
+          this.refreshGate.markTranscriptMutated();
+          this.rebuildVisibleRows();
+          this.refreshGate.markVisibleSynced();
+          if (!this.userScrolledUp) this.pendingScrollToBottom = true;
+          needsRender = true;
+        }
       }
 
       if (this.pendingScrollToBottom && !this.userScrolledUp && this.visibleRows.length > 0) {
         this.pendingScrollToBottom = false;
         needsRender = true;
-        this.scrollToBottom();
+        this.scrollToBottom(cx);
       }
       if (needsRender) {
         cx.notify();
       }
     } catch (err) {
       this.logger?.error?.("refresh-transcript", err);
+    } finally {
+      const next = this.refreshGate.finish(epoch);
+      if (next.rerun && isMainChatVisible()) {
+        try { this.refreshFollowUpTask?.cancel(); } catch {}
+        this.refreshFollowUpTask = cx.timer.after(16, (c) => {
+          this.refreshFollowUpTask = null;
+          this.refreshTranscript(c, { forceLocate: next.forceLocate });
+        });
+      }
     }
   }
 
@@ -607,13 +652,14 @@ export default class AgentChat extends View {
     return null;
   }
 
-  async readIncrementalTranscript(filePath, kind) {
+  async readIncrementalTranscript(filePath, kind, epoch) {
     let full = "";
     try {
       full = await fs.readFile(filePath, "utf8");
     } catch {
       return false;
     }
+    if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
     if (typeof full !== "string") return false;
     if (!this.parserState || full.length < this.parserState.byteOffset) {
       this.parserState = createParserState(kind);
@@ -625,11 +671,21 @@ export default class AgentChat extends View {
     if (!chunk) return false;
 
     const prevCount = this.parserState.items.length;
+    const prevLast = prevCount > 0 ? this.parserState.items[prevCount - 1] : null;
+    const prevLastSig = prevLast
+      ? `${prevLast.id || ""}:${String(prevLast.markdown || "").length}:${String(prevLast.text || "").length}`
+      : "";
     feedTranscriptChunk(this.parserState, chunk);
     this.groupedItems = groupChatItems(this.parserState.items);
-    if (this.parserState.items.length > prevCount) {
-      const lastItem = this.parserState.items[this.parserState.items.length - 1];
-      if (lastItem?.kind === "assistant") {
+    this.refreshGate.markTranscriptMutated();
+
+    const nextCount = this.parserState.items.length;
+    const nextLast = nextCount > 0 ? this.parserState.items[nextCount - 1] : null;
+    const nextLastSig = nextLast
+      ? `${nextLast.id || ""}:${String(nextLast.markdown || "").length}:${String(nextLast.text || "").length}`
+      : "";
+    if (nextCount > prevCount || nextLastSig !== prevLastSig) {
+      if (nextLast?.kind === "assistant") {
         this.awaitingReplyUntil = 0;
       }
       if (!this.userScrolledUp) {
@@ -720,7 +776,7 @@ export default class AgentChat extends View {
     if (changed) {
       this.rebuildVisibleRows();
       if (!this.userScrolledUp && this.visibleRows.length > 0) {
-        this.scrollToBottom();
+        this.scrollToBottom(cx);
       }
       cx.notify();
     }
@@ -738,13 +794,26 @@ export default class AgentChat extends View {
     }
   }
 
-  scrollToBottom() {
+  scrollToBottom(cx = null) {
     if (!this.scrollHandle || this.visibleRows.length === 0) return;
+    this.autoScrollUntil = Date.now() + 900;
     try {
       // Reveal the 1px trailing bottom anchor (direct child index === visibleRows.length)
       // so GPUI scrolls to the exact bottom edge after native layout.
       this.scrollHandle.scroll_to_item(this.visibleRows.length);
     } catch {}
+    if (cx && typeof cx.timer?.after === "function") {
+      try { this.scrollFollowUpTask?.cancel(); } catch {}
+      this.scrollFollowUpTask = cx.timer.after(60, (c) => {
+        this.scrollFollowUpTask = null;
+        if (!this.userScrolledUp && this.visibleRows.length > 0) {
+          try {
+            this.scrollHandle.scroll_to_item(this.visibleRows.length);
+          } catch {}
+          c.notify();
+        }
+      });
+    }
   }
 
   getSegmentedMarkdown(item) {
@@ -765,6 +834,9 @@ export default class AgentChat extends View {
     align = "left",
     bold = false,
   } = {}) {
+    const mdStr = String(markdown || "");
+    const scopeKey = `${this.activeAgentKey || ""}::${this.sessionPath || ""}`;
+    const scopedId = buildScopedTextViewId(id, scopeKey, mdStr);
     return div()
       .w_full()
       .min_w(0)
@@ -776,7 +848,7 @@ export default class AgentChat extends View {
       .when(align === "center", (el) => el.text_center())
       .when(align === "right", (el) => el.text_right())
       .child(
-        TextView.markdown(id, String(markdown || ""))
+        TextView.markdown(scopedId, mdStr)
           .selectable(true)
           .scrollable(false)
           .raw_html(false)
@@ -1449,6 +1521,20 @@ export default class AgentChat extends View {
       )
       .when(isExpandable, (el) =>
         el.on_click((_e, clickCx) => this.toggleItemExpanded(item.id, clickCx)),
+      )
+      .when(isLast, (el) =>
+        el.on_size_change((size, sCx) => {
+          const h = Math.round(size?.height || 0);
+          if (h > 0 && Math.abs(h - this.lastRowMeasuredH) >= 4) {
+            this.lastRowMeasuredH = h;
+            if (!this.userScrolledUp && Date.now() < this.autoScrollUntil && this.visibleRows.length > 0) {
+              try {
+                this.scrollHandle.scroll_to_item(this.visibleRows.length);
+              } catch {}
+              sCx.notify();
+            }
+          }
+        }),
       )
       .on_mouse_down("right", (e, rCx) => this.handleRowSecondaryClick(rowId, e, rCx))
       .child(body);
@@ -3499,7 +3585,7 @@ export default class AgentChat extends View {
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
                     this.userScrolledUp = false;
-                    this.scrollToBottom();
+                    this.scrollToBottom(cx);
                     cx.notify();
                   })
                   .child(svg(ICON.arrowDown).size(12).text_color(t.foreground))
