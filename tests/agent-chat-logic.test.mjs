@@ -6,7 +6,9 @@ import {
   toggleTabChatMode,
   computeBreathingDotFrame,
   computeComposerHeight,
+  computeEffectiveColumnWidth,
   computeRowEnterMotion,
+  computeTableColumnLayout,
   describeWorkingActivity,
   detectAgentKind,
   groupChatItems,
@@ -28,6 +30,7 @@ import {
   parseInlineMarkdown,
   parseClipboardFileUris,
   removeAttachedPath,
+  splitCodePillLines,
   stripSubmitNewline,
   summarizeSessionUsage,
 } from "../mods/agent-chat/chat-logic.js";
@@ -731,4 +734,181 @@ test("parseChatMarkdownBlocks parses GFM tables and multi-question transcripts p
   assert.equal(qItem.questions[1].options[0].selected, true);
   assert.equal(qItem.questions[1].options[1].selected, true);
   assert.equal(qItem.question.prompt, "First?");
+});
+
+test("estimateChatRowHeight prevents Windows bottom clipping on wrapped tables, inline code pills, and narrow viewports", () => {
+  // Effective column width accounts for columnPad() (min 24px each side, max 740px inner column)
+  assert.equal(computeEffectiveColumnWidth(1200), 740);
+  assert.equal(computeEffectiveColumnWidth(788), 740);
+  assert.equal(computeEffectiveColumnWidth(740), 692);
+  assert.equal(computeEffectiveColumnWidth(720), 672);
+  assert.equal(computeEffectiveColumnWidth(600), 552);
+
+  // Wrapped table cell height scales well above single-line table rows
+  const shortTableMd = [
+    "| Type | Handler | Note |",
+    "| --- | --- | --- |",
+    "| BREB | `BrebHandler` | No |",
+    "| P2P | `P2pHandler` | No |",
+  ].join("\n");
+  const wrappedTableMd = [
+    "| Type | Handler | Note |",
+    "| --- | --- | --- |",
+    "| BREB | `BrebCreationHandler` | Sí: `name` / `last_name` del titular Bre-B, `reference_name` = `beneficiaryName` truncado a 20 |",
+    "| BANK_TRANSFER, BANK_ROUTING, SWIFT | `BankingCreationHandler` | No |",
+    "| P2P | `P2pCreationHandler` | No |",
+  ].join("\n");
+  const hShortTable = estimateChatRowHeight({ id: "t-short", kind: "assistant", markdown: shortTableMd }, 740, null, 13.5);
+  const hWrappedTable = estimateChatRowHeight({ id: "t-wrap", kind: "assistant", markdown: wrappedTableMd }, 740, null, 13.5);
+  // Extra row + multi-line wrapping in BREB & BANK_TRANSFER cells must add substantial height (>= 90px)
+  assert.ok(hWrappedTable >= hShortTable + 90, `expected wrapped table (${hWrappedTable}) >= short (${hShortTable}) + 90`);
+
+  // Full screenshot reproduction: GFM table + paragraphs + bullet lists with long inline code pills
+  const fullResponseMd = [
+    wrappedTableMd,
+    "",
+    "Del lado de business-api no hay que tocar nada",
+    "",
+    "- La respuesta del iuse no cambia de forma y business-api solo usa `beneficiaryId`, `routeId` y `customerId`.",
+    "- Su propio registro de la transacción guarda el nombre que envió el integrador (`ApiTransactionMapper.resolveBeneficiaryName`), sin leer el contacto.",
+    "- Consecuencia visible: en BREB, el nombre en el historial de business-api (integrador) puede diferir del nombre del contacto en `ms-beneficiary` (titular real).",
+    "",
+    "Límites de esta validación",
+    "",
+    "- Revisé el checkout local de `ms-business-api`, que está en una rama del 4 de noviembre (`nmunoz/prod/BMB-4263-...`), no en `master` actual.",
+    "- La prueba funcional que corrimos fue directa contra el iuse, no de punta a punta pasando por business-api.",
+  ].join("\n");
+
+  const hLinux = estimateChatRowHeight(
+    { id: "win-repro", kind: "assistant", markdown: fullResponseMd },
+    740,
+    null,
+    13.5,
+    { isWindows: false, isLast: false },
+  );
+  const hWindows = estimateChatRowHeight(
+    { id: "win-repro", kind: "assistant", markdown: fullResponseMd },
+    740,
+    null,
+    13.5,
+    { isWindows: true, isLast: false },
+  );
+  const hWindowsLast = estimateChatRowHeight(
+    { id: "win-repro", kind: "assistant", markdown: fullResponseMd },
+    740,
+    null,
+    13.5,
+    { isWindows: true, isLast: true },
+  );
+  const hWindowsNarrow = estimateChatRowHeight(
+    { id: "win-repro", kind: "assistant", markdown: fullResponseMd },
+    620,
+    null,
+    13.5,
+    { isWindows: true, isLast: true },
+  );
+
+  // Must allocate enough height to render the full table + both bullet lists without clipping (old estimator gave ~405px)
+  assert.ok(hLinux >= 500, `expected Linux height (${hLinux}) >= 500px`);
+  assert.ok(hWindows > hLinux + 30, `expected Windows height (${hWindows}) > Linux (${hLinux}) + 30px`);
+  assert.equal(hWindowsLast, hWindows + 16);
+  assert.ok(hWindowsNarrow > hWindowsLast, `expected narrow viewport (${hWindowsNarrow}) > standard (${hWindowsLast})`);
+
+  // Inline code pills reserve more height than equivalent plain text without pills
+  const pillListMd = [
+    "- Uses `ApiTransactionMapper.resolveBeneficiaryName` and `ms-business-api` with `beneficiaryId`, `routeId`, `customerId`.",
+    "- Verified against `nmunoz/prod/BMB-4263-long-branch-name` instead of `master`.",
+  ].join("\n");
+  const plainListMd = pillListMd.replace(/`/g, "");
+  const hPills = estimateChatRowHeight({ id: "p1", kind: "assistant", markdown: pillListMd }, 720, null, 13.5, { isWindows: true });
+  const hPlain = estimateChatRowHeight({ id: "p2", kind: "assistant", markdown: plainListMd }, 720, null, 13.5, { isWindows: true });
+  assert.ok(hPills > hPlain, `expected inline code pills (${hPills}) > plain text (${hPlain})`);
+
+  // Multi-question row height scales with all questions in item.questions
+  const singleQ = estimateChatRowHeight({
+    id: "q1",
+    kind: "question",
+    questions: [{ prompt: "First?", options: [{ index: 1, label: "A" }, { index: 2, label: "B" }] }],
+  }, 720, null, 13.5, { isWindows: true });
+  const multiQ = estimateChatRowHeight({
+    id: "q2",
+    kind: "question",
+    questions: [
+      { prompt: "First?", options: [{ index: 1, label: "A" }, { index: 2, label: "B" }] },
+      { prompt: "Second?", options: [{ index: 1, label: "X" }, { index: 2, label: "Y" }] },
+    ],
+  }, 720, null, 13.5, { isWindows: true });
+  assert.ok(multiQ > singleQ + 50, `expected multi-question (${multiQ}) > single (${singleQ}) + 50`);
+});
+
+test("computeTableColumnLayout & splitCodePillLines prevent table column overlap and hidden code text", () => {
+  // Short inline code stays single-line
+  assert.deepEqual(splitCodePillLines("@ErrorResponses", 24), ["@ErrorResponses"]);
+
+  // UPPER_SNAKE_CASE splits cleanly after underscores without dropping characters
+  const snakeLines = splitCodePillLines("REQUEST_PARAMETER_NOT_VALID", 20);
+  assert.ok(snakeLines.length === 2, `expected 2 lines, got ${JSON.stringify(snakeLines)}`);
+  assert.equal(snakeLines.join(""), "REQUEST_PARAMETER_NOT_VALID");
+  assert.ok(snakeLines.every((l) => l.length <= 20));
+  assert.ok(snakeLines[0].endsWith("_"), `expected underscore break, got ${JSON.stringify(snakeLines)}`);
+
+  // CamelCase Java identifiers split cleanly on camelCase boundary
+  const camelLines = splitCodePillLines("PurposeTransactionReplacementController", 24);
+  assert.ok(camelLines.length >= 2);
+  assert.equal(camelLines.join(""), "PurposeTransactionReplacementController");
+  assert.ok(camelLines.every((l) => l.length <= 24));
+  assert.ok(/^[A-Z]/.test(camelLines[1]), `expected camelCase boundary, got ${JSON.stringify(camelLines)}`);
+
+  // Delimiter-free strings hard-split cleanly at maxChars
+  const hardLines = splitCodePillLines("aaaaaaaaaaaaaaaaaaaaaaaaaaaa", 10);
+  assert.deepEqual(hardLines, ["aaaaaaaaaa", "aaaaaaaaaa", "aaaaaaaa"]);
+
+  // Reproduce the 4-column PR review table (#, Hallazgo, Válido, Cambio propuesto)
+  const headers = ["#", "Hallazgo", "Válido", "Cambio propuesto"];
+  const rows = [
+    [
+      "1",
+      "Falta `@ErrorResponses` para el 400 por `purposeId` repetido",
+      "Sí",
+      "Declararlo en `PurposeTransactionReplacementController` con `REQUEST_PARAMETER_NOT_VALID` / `BUSINESS_SERVICE`. 25 de las 66 interfaces del repo ya lo usan.",
+    ],
+    ["2", "`log.warn` justo antes del `throw`", "Sí", "Quitar el warn; el manejador global ya registra la excepción."],
+    [
+      "3",
+      "El reemplazo exitoso no deja log",
+      "Sí",
+      "Agregar un `log.info` con la transacción y los ids de propósito, sin montos. Lo habíamos visto en las pruebas funcionales.",
+    ],
+    [
+      "4",
+      "Faltan logs START/END en el controller",
+      "Sí, con un matiz",
+      "Agregarlos con `@Slf4j`. En el repo solo 1 de 27 controllers los tiene, pero es el lineamiento y Product Gateway ya los lleva.",
+    ],
+  ];
+
+  const tableW = computeEffectiveColumnWidth(740); // 692px
+  const layout = computeTableColumnLayout(headers, rows, tableW, 13.5, { isWindows: true });
+  assert.equal(layout.widths.length, 4);
+  assert.equal(layout.widths.reduce((a, b) => a + b, 0), tableW - 2);
+  // '#' column stays compact instead of hogging 25% (~172px)
+  assert.ok(layout.widths[0] <= 60, `expected compact '#' col, got ${layout.widths[0]}px`);
+  // 'Válido' stays narrower than 'Hallazgo' and 'Cambio propuesto'
+  assert.ok(layout.widths[2] < layout.widths[1], `expected Válido (${layout.widths[2]}) < Hallazgo (${layout.widths[1]})`);
+  // 'Cambio propuesto' receives the widest allocation (>= 260px)
+  assert.ok(layout.widths[3] >= 260, `expected wide Cambio propuesto col, got ${layout.widths[3]}px`);
+
+  // Height estimation for this full 4-column table stays safely above actual wrapped height
+  const tableMd = [
+    "### ms-transaction (PR 95351) — 4 hallazgos",
+    "",
+    `| ${headers.join(" | ")} |`,
+    "| --- | --- | --- | --- |",
+    ...rows.map((r) => `| ${r.join(" | ")} |`),
+  ].join("\n");
+  const hWin = estimateChatRowHeight({ id: "pr-table", kind: "assistant", markdown: tableMd }, 740, null, 13.5, {
+    isWindows: true,
+    isLast: true,
+  });
+  assert.ok(hWin >= 440, `expected generous height for 4-col wrapped table, got ${hWin}px`);
 });

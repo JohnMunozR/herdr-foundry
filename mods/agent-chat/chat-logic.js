@@ -308,117 +308,548 @@ export function groupChatItems(rawItems) {
   return out;
 }
 
+export const CHAT_BODY_LINE_HEIGHT_MULT = 1.5;
+
+/**
+ * Compute the actual inner column width (px) available to chat row content,
+ * mirroring `columnPad()` in `mods/agent-chat/main.js`.
+ */
+export function computeEffectiveColumnWidth(contentWidth = 720) {
+  const w = Math.max(320, Number(contentWidth) || 740);
+  const pad = Math.max(24, Math.floor((w - 740) / 2));
+  return Math.max(220, Math.min(740, w - pad * 2));
+}
+
 /**
  * Deterministic height estimator for v_virtual_list rows.
+ * Optional 5th argument `options` accepts `{ isWindows?: boolean, isLast?: boolean }`
+ * (or a bare boolean for `isWindows`).
  */
-export function estimateChatRowHeight(item, contentWidth = 720, expandedIds = null, fontSize = 14) {
-  const width = Math.max(260, Math.min(740, Number(contentWidth) || 720));
+export function estimateChatRowHeight(item, contentWidth = 720, expandedIds = null, fontSize = 14, options = null) {
+  const isWindows = typeof options === "boolean" ? options : Boolean(options?.isWindows);
+  const isLast = Boolean(options && typeof options === "object" && options.isLast);
+  const width = computeEffectiveColumnWidth(contentWidth);
   const fs = Math.max(11, Number(fontSize) || 14);
-  const charsPerLine = Math.max(32, Math.floor((width - 24) / (fs * 0.5)));
+  const widthScale = isWindows ? 1.12 : 1.04;
+  const charsPerLine = Math.max(28, Math.floor((width - 24) / (fs * 0.54 * widthScale)));
   const isExpanded = Boolean(expandedIds && item?.id && expandedIds.has(item.id));
+  const lastPad = isLast ? 16 : 0;
 
-  if (!item) return 40;
+  if (!item) return 40 + lastPad;
 
   switch (item.kind) {
     case "user": {
       const titleSize = Math.max(20, Math.min(28, fs + 7));
-      const titleChars = Math.max(24, Math.floor((width - 20) / (titleSize * 0.46)));
-      const lines = countWrappedLines(item.text || "", titleChars);
-      return Math.max(78, 52 + lines * Math.round(titleSize * 1.35));
+      const titleChars = Math.max(18, Math.floor((width - 8) / (titleSize * 0.52 * widthScale)));
+      const lines = countWordWrappedLines(item.text || "", titleChars);
+      const titleLineH = Math.ceil(titleSize * (isWindows ? 1.48 : 1.38));
+      return Math.max(78, 52 + lines * titleLineH) + lastPad;
     }
     case "assistant": {
-      return estimateAssistantMarkdownHeight(String(item.markdown || ""), width, fs);
+      return estimateAssistantMarkdownHeight(String(item.markdown || ""), width, fs, { isWindows }) + lastPad;
     }
     case "thinking": {
-      if (!isExpanded) return 32;
-      const lines = Math.min(28, countWrappedLines(item.text || "", charsPerLine));
-      return 44 + lines * 18;
+      if (!isExpanded) return 36 + lastPad;
+      const thinkChars = Math.max(24, Math.floor((width - 26) / (12 * 0.54 * widthScale)));
+      const lines = Math.min(28, countWordWrappedLines(item.text || "", thinkChars));
+      const thinkLineH = isWindows ? 20 : 18;
+      return 50 + lines * thinkLineH + lastPad;
     }
     case "tool_group": {
       const calls = Array.isArray(item.calls) ? item.calls : [];
       if (!isExpanded) {
-        return calls.length > 0 ? 100 : 44;
+        return (calls.length > 0 ? 104 : 46) + lastPad;
       }
-      let h = 106;
+      const detailLineH = isWindows ? 18 : 16;
+      let h = 110;
       for (const c of calls) {
-        const inLines = Math.min(8, countWrappedLines(c.inputPreview || "", charsPerLine));
+        const inLines = Math.min(8, countWordWrappedLines(c.inputPreview || "", charsPerLine));
         const outLines = c.outputPreview
-          ? Math.min(8, countWrappedLines(c.outputPreview, charsPerLine))
+          ? Math.min(8, countWordWrappedLines(c.outputPreview, charsPerLine))
           : 0;
-        h += 42 + inLines * 16 + (outLines ? 18 + outLines * 16 : 0);
+        h += 44 + inLines * detailLineH + (outLines ? 20 + outLines * detailLineH : 0);
       }
-      return h;
+      return h + lastPad;
     }
     case "question": {
-      const opts = Array.isArray(item.question?.options) ? item.question.options.length : 0;
-      return 74 + opts * 28;
+      const questions =
+        Array.isArray(item.questions) && item.questions.length > 0
+          ? item.questions
+          : item.question
+            ? [item.question]
+            : [];
+      if (questions.length === 0) return 74 + lastPad;
+      const optLineH = isWindows ? 22 : 20;
+      const optChars = Math.max(24, Math.floor((width - 32) / (12 * 0.55 * widthScale)));
+      const promptChars = Math.max(20, Math.floor((width - 32) / (15 * 0.54 * widthScale)));
+      let h = 38 + Math.max(0, questions.length - 1) * 10;
+      for (const q of questions) {
+        const promptLines = countWordWrappedLines(q?.prompt || "Question", promptChars);
+        h += promptLines * (isWindows ? 24 : 22) + 8;
+        const opts = Array.isArray(q?.options) ? q.options : [];
+        for (const opt of opts) {
+          const optLines = countWordWrappedLines(`${opt?.index || ""}. ${opt?.label || ""}`, optChars);
+          h += optLines * optLineH + 5;
+        }
+        if (q?.customAnswer) {
+          h += countWordWrappedLines(String(q.customAnswer), optChars) * optLineH + 5;
+        }
+      }
+      return Math.max(78, h) + lastPad;
     }
     case "slash_output": {
+      const monoChars = Math.max(24, Math.floor((width - 28) / (11.5 * 0.64 * widthScale)));
       const outLines = item.output
-        ? Math.min(48, String(item.output).split("\n").length)
+        ? Math.min(48, countWrappedLines(String(item.output), monoChars))
         : 1;
       const optRows = item.isInteractiveMenu && Array.isArray(item.menuOptions) && item.menuOptions.length > 0
-        ? Math.ceil(item.menuOptions.length / 2) * 34 + 40
+        ? Math.ceil(item.menuOptions.length / 2) * 34 + 44
         : item.isInteractiveMenu
-          ? 38
+          ? 40
           : 0;
-      return Math.max(82, 58 + outLines * 17 + optRows);
+      return Math.max(84, 62 + outLines * (isWindows ? 19 : 17) + optRows) + lastPad;
     }
     case "status":
     default:
-      return 34;
+      return 36 + lastPad;
   }
 }
 
 function countWrappedLines(text, charsPerLine) {
+  const safeCols = Math.max(1, charsPerLine);
   const raw = String(text || "").split("\n");
   let total = 0;
   for (const line of raw) {
-    total += Math.max(1, Math.ceil(line.length / charsPerLine));
+    total += Math.max(1, Math.ceil(line.length / safeCols));
   }
   return Math.max(1, total);
 }
 
-function estimateAssistantMarkdownHeight(md, width, fontSize) {
+function countWordWrappedLines(text, charsPerLine) {
+  const safeCols = Math.max(1, charsPerLine);
+  const raw = String(text || "").split("\n");
+  let total = 0;
+  for (const line of raw) {
+    if (!line) {
+      total += 1;
+      continue;
+    }
+    const pieces = line.match(/\S+\s*|\s+/g) || [line];
+    let col = 0;
+    let lines = 1;
+    for (let i = 0; i < pieces.length; i += 1) {
+      const len = pieces[i].length;
+      if (col > 0 && col + len > safeCols) {
+        lines += 1;
+        col = 0;
+      }
+      if (len > safeCols) {
+        const wraps = Math.ceil(len / safeCols);
+        lines += wraps - 1;
+        col = len - (wraps - 1) * safeCols;
+      } else {
+        col += len;
+      }
+    }
+    total += lines;
+  }
+  return Math.max(1, total);
+}
+
+function measureTextPx(str, charW) {
+  let w = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      w += charW * 1.24;
+    } else if (
+      code === 105 || code === 108 || code === 116 || code === 102 || code === 114
+      || code === 46 || code === 44 || code === 58 || code === 59 || code === 32
+    ) {
+      w += charW * 0.65;
+    } else if (code === 109 || code === 119 || code > 0x2e80) {
+      w += charW * 1.35;
+    } else {
+      w += charW;
+    }
+  }
+  return w;
+}
+
+/**
+ * Split an overlong inline code identifier or unbroken token into readable lines
+ * of at most `maxChars` characters, preferring natural boundaries (`.`, `/`, `_`,
+ * `-`, `:`, `,`, whitespace, then camelCase) before hard-breaking.
+ */
+export function splitCodePillLines(text, maxChars) {
+  const raw = String(text || "");
+  const limit = Math.floor(Number(maxChars) || 0);
+  if (!raw || limit <= 0 || raw.length <= limit) return [raw];
+  const minBreakOffset = Math.max(2, Math.floor(limit * 0.4));
+  const lines = [];
+  let pos = 0;
+  while (pos < raw.length) {
+    const remaining = raw.length - pos;
+    if (remaining <= limit) {
+      lines.push(raw.slice(pos));
+      break;
+    }
+    const maxEnd = pos + limit;
+    let splitAt = -1;
+    // 1. Prefer delimiter boundary (keep delimiter at end of current line)
+    for (let i = maxEnd - 1; i >= pos + minBreakOffset; i -= 1) {
+      const ch = raw[i];
+      if (ch === "_" || ch === "-" || ch === "/" || ch === "." || ch === ":" || ch === "," || ch === " ") {
+        splitAt = i + 1;
+        break;
+      }
+    }
+    // 2. Fallback to camelCase boundary ([a-z0-9] followed by [A-Z])
+    if (splitAt < 0) {
+      for (let i = maxEnd - 1; i >= pos + minBreakOffset; i -= 1) {
+        const prev = raw.charCodeAt(i - 1);
+        const curr = raw.charCodeAt(i);
+        const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+        const currUpper = curr >= 65 && curr <= 90;
+        if (prevLowerOrDigit && currUpper) {
+          splitAt = i;
+          break;
+        }
+      }
+    }
+    if (splitAt <= pos) splitAt = maxEnd;
+    lines.push(raw.slice(pos, splitAt));
+    pos = splitAt;
+  }
+  return lines.length > 0 ? lines : [raw];
+}
+
+function measureInlineSingleLineMetrics(text, charW, codeCharW) {
+  const tokens = parseInlineMarkdown(String(text || ""));
+  let totalW = 0;
+  let maxUnbrokenW = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.kind === "code") {
+      const w = tok.text.length * codeCharW + 16;
+      totalW += w;
+      if (w > maxUnbrokenW) maxUnbrokenW = w;
+    } else {
+      const pieces = tok.text.match(/\S+\s*|\s+/g) || [tok.text];
+      for (let j = 0; j < pieces.length; j += 1) {
+        const w = measureTextPx(pieces[j], charW);
+        totalW += w;
+        const trimmed = pieces[j].trim();
+        if (trimmed) {
+          const uw = measureTextPx(trimmed, charW);
+          if (uw > maxUnbrokenW) maxUnbrokenW = uw;
+        }
+      }
+    }
+  }
+  return { totalW, maxUnbrokenW };
+}
+
+/**
+ * Compute proportional GFM table column widths and flex-grow weights so compact
+ * columns (`#`, `Válido`, `Status`) stay tight while prose/code columns get room.
+ * Shared by both `renderMarkdownBlock` and `estimateAssistantMarkdownHeight`.
+ */
+export function computeTableColumnLayout(headers = [], rows = [], tableWidth = 680, fontSize = 13.5, { isWindows = false } = {}) {
+  const safeHeaders = Array.isArray(headers) ? headers : [];
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const colCount = Math.max(
+    1,
+    safeHeaders.length,
+    ...safeRows.map((r) => (Array.isArray(r) ? r.length : 0)),
+  );
+  const totalW = Math.max(160, Math.floor((Number(tableWidth) || 680) - 2));
+  if (colCount === 1) {
+    return { widths: [totalW], weights: [1] };
+  }
+
+  const fs = Math.max(10, Number(fontSize) || 13.5);
+  const widthScale = isWindows ? 1.12 : 1.04;
+  const charW = fs * 0.56 * widthScale;
+  const headerCharW = Math.max(11, fs - 0.5) * 0.60 * widthScale;
+  const codeCharW = Math.max(10.5, fs - 1.5) * 0.64 * widthScale;
+  const cellChrome = 24; // px(10)*2 + border_l(1) + 3px breathing room
+  const maxColShare = colCount === 2 ? 0.72 : 0.58;
+
+  const minW = new Array(colCount);
+  const desiredW = new Array(colCount);
+
+  for (let c = 0; c < colCount; c += 1) {
+    const hMetrics = measureInlineSingleLineMetrics(safeHeaders[c] || "", headerCharW, codeCharW);
+    const headerW = hMetrics.totalW + cellChrome;
+    let maxCellW = headerW;
+    let sumCellW = 0;
+    let cellCount = 0;
+    let longestUnbrokenW = hMetrics.maxUnbrokenW + cellChrome;
+
+    for (let r = 0; r < safeRows.length; r += 1) {
+      const row = Array.isArray(safeRows[r]) ? safeRows[r] : [];
+      const cellText = String(row[c] || "").trim();
+      if (!cellText) continue;
+      const m = measureInlineSingleLineMetrics(cellText, charW, codeCharW);
+      const cw = m.totalW + cellChrome;
+      if (cw > maxCellW) maxCellW = cw;
+      const uw = m.maxUnbrokenW + cellChrome;
+      if (uw > longestUnbrokenW) longestUnbrokenW = uw;
+      sumCellW += cw;
+      cellCount += 1;
+    }
+
+    const avgCellW = cellCount > 0 ? sumCellW / cellCount : headerW;
+    const cappedUnbroken = Math.min(longestUnbrokenW, totalW * 0.44);
+    const equalW = Math.floor(totalW / colCount);
+    minW[c] = Math.max(38, Math.min(Math.ceil(headerW), equalW, 110));
+    const naturalNeed = Math.max(headerW, Math.min(maxCellW, Math.max(avgCellW * 1.45, cappedUnbroken)));
+    desiredW[c] = Math.max(minW[c], Math.min(Math.ceil(naturalNeed), Math.floor(totalW * maxColShare)));
+  }
+
+  const widths = new Array(colCount);
+  const sumDesired = desiredW.reduce((a, b) => a + b, 0);
+
+  if (sumDesired <= totalW) {
+    // Expand surplus proportionally to desired width so wide columns absorb spare space
+    const extra = totalW - sumDesired;
+    const denom = Math.max(1, sumDesired);
+    for (let c = 0; c < colCount; c += 1) {
+      widths[c] = desiredW[c] + (extra * desiredW[c]) / denom;
+    }
+  } else {
+    const sumMin = minW.reduce((a, b) => a + b, 0);
+    if (sumMin >= totalW) {
+      for (let c = 0; c < colCount; c += 1) {
+        widths[c] = (totalW * minW[c]) / Math.max(1, sumMin);
+      }
+    } else {
+      // Water-filling: keep compact columns near desiredW and flow remaining width to wide columns
+      const locked = new Array(colCount).fill(false);
+      let remBudget = totalW - sumMin;
+      for (let c = 0; c < colCount; c += 1) widths[c] = minW[c];
+
+      for (let pass = 0; pass < colCount && remBudget > 0.5; pass += 1) {
+        let sumWant = 0;
+        for (let c = 0; c < colCount; c += 1) {
+          if (!locked[c]) sumWant += Math.max(0, desiredW[c] - widths[c]);
+        }
+        if (sumWant <= 0.5) break;
+        let cappedAny = false;
+        for (let c = 0; c < colCount; c += 1) {
+          if (locked[c]) continue;
+          const want = Math.max(0, desiredW[c] - widths[c]);
+          const share = (remBudget * want) / sumWant;
+          if (share >= want) {
+            widths[c] = desiredW[c];
+            remBudget -= want;
+            locked[c] = true;
+            cappedAny = true;
+          }
+        }
+        if (!cappedAny) {
+          for (let c = 0; c < colCount; c += 1) {
+            if (locked[c]) continue;
+            const want = Math.max(0, desiredW[c] - widths[c]);
+            widths[c] += (remBudget * want) / sumWant;
+          }
+          remBudget = 0;
+          break;
+        }
+      }
+    }
+  }
+
+  // Round to positive integer px while preserving sum === totalW
+  const rounded = widths.map((w) => Math.max(32, Math.round(w)));
+  const diff = totalW - rounded.reduce((a, b) => a + b, 0);
+  if (diff !== 0) {
+    let widestIdx = 0;
+    for (let c = 1; c < colCount; c += 1) {
+      if (rounded[c] > rounded[widestIdx]) widestIdx = c;
+    }
+    rounded[widestIdx] = Math.max(32, rounded[widestIdx] + diff);
+  }
+  return { widths: rounded, weights: rounded };
+}
+
+/**
+ * Single-pass O(n) inline flex-wrap height estimator matching `renderInlineMarkdown` in `main.js`.
+ * Accounts for word-boundary wrapping, indivisible inline code pills (padding + border + mono width),
+ * multi-line soft-wrapped overlong code pills, soft newline `gap(2)`, and Windows DirectWrite metrics.
+ */
+function estimateInlineWrappedHeight(text, availWidthPx, fontSize, {
+  isWindows = false,
+  bold = false,
+  lineMult = null,
+} = {}) {
+  const safeW = Math.max(24, Number(availWidthPx) || 240);
+  const fs = Math.max(10, Number(fontSize) || 13.5);
+  const widthScale = isWindows ? 1.12 : 1.04;
+  const effectiveLineMult = lineMult || (isWindows ? 1.62 : 1.52);
+  const baseLineH = Math.ceil(fs * effectiveLineMult);
+  const pillExtraH = isWindows ? 7 : 5;
+  const codeFs = Math.max(10.5, fs - 1.5);
+  const codeCharW = codeFs * 0.64 * widthScale;
+  const codeLineH = Math.ceil(codeFs * (isWindows ? 1.48 : 1.40));
+  const codePillChromeW = 16; // px(5)*2 + mx(1)*2 + border_1*2 + 2px rounding
+  const maxCodeChars = Math.max(6, Math.floor((safeW - codePillChromeW) / Math.max(4, codeCharW)));
+
+  const rawLines = String(text || "").split("\n");
+  let totalH = 0;
+  let totalLines = 0;
+
+  for (let li = 0; li < rawLines.length; li += 1) {
+    if (li > 0) totalH += 2; // v_flex().gap(2) between soft lines
+    const lineText = rawLines[li];
+    const tokens = parseInlineMarkdown(lineText);
+    if (tokens.length === 0) {
+      totalH += baseLineH;
+      totalLines += 1;
+      continue;
+    }
+
+    let curX = 0;
+    let lineHasCode = false;
+    let lineExtraStackH = 0;
+    let rawH = 0;
+    let linesInRaw = 1;
+
+    const flushLine = () => {
+      rawH += baseLineH + (lineHasCode ? pillExtraH : 0) + lineExtraStackH;
+      curX = 0;
+      lineHasCode = false;
+      lineExtraStackH = 0;
+      linesInRaw += 1;
+    };
+
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      const tok = tokens[ti];
+      if (tok.kind === "code") {
+        const pillLines = splitCodePillLines(tok.text, maxCodeChars);
+        if (pillLines.length > 1) {
+          if (curX > 0) flushLine();
+          lineHasCode = true;
+          lineExtraStackH = Math.max(lineExtraStackH, (pillLines.length - 1) * codeLineH);
+          curX = safeW;
+          continue;
+        }
+        const pillW = tok.text.length * codeCharW + codePillChromeW;
+        if (curX > 0 && curX + pillW > safeW) {
+          flushLine();
+        }
+        curX += Math.min(safeW, pillW);
+        lineHasCode = true;
+        continue;
+      }
+
+      const isBoldTok = bold || tok.kind === "bold" || tok.kind === "bold_italic";
+      const charW = fs * (isBoldTok ? 0.58 : 0.54) * widthScale;
+      const pieces = tok.text.match(/\S+\s*|\s+/g) || [tok.text];
+      for (let pi = 0; pi < pieces.length; pi += 1) {
+        const pieceW = measureTextPx(pieces[pi], charW);
+        if (curX > 0 && curX + pieceW > safeW) {
+          flushLine();
+        }
+        if (pieceW > safeW) {
+          const wraps = Math.ceil(pieceW / safeW);
+          for (let wIdx = 1; wIdx < wraps; wIdx += 1) {
+            flushLine();
+          }
+          curX = pieceW - (wraps - 1) * safeW;
+        } else {
+          curX += pieceW;
+        }
+      }
+    }
+
+    rawH += baseLineH + (lineHasCode ? pillExtraH : 0) + lineExtraStackH;
+    totalH += rawH;
+    totalLines += linesInRaw;
+  }
+
+  return { lines: Math.max(1, totalLines), height: Math.max(baseLineH, totalH) };
+}
+
+function estimateAssistantMarkdownHeight(md, width, fontSize, { isWindows = false } = {}) {
   const blocks = parseChatMarkdownBlocks(md);
-  const lineH = Math.round(fontSize * 1.48);
-  const charsPerLine = Math.max(36, Math.floor((width - 16) / (fontSize * 0.48)));
-  const monoChars = Math.max(32, Math.floor((width - 36) / Math.max(6.5, (fontSize - 1.5) * 0.6)));
-  // Answer header (28px Nodo Antena) + top/bottom padding + row py(5)*2
-  let h = 54;
+  const widthScale = isWindows ? 1.12 : 1.04;
+  const lineH = Math.ceil(fontSize * (isWindows ? 1.62 : 1.52));
+  const codeFs = Math.max(11, fontSize - 1.5);
+  const monoChars = Math.max(24, Math.floor((width - 28) / (codeFs * 0.64 * widthScale)));
+  const codeLineH = Math.ceil(codeFs * (isWindows ? 1.58 : 1.48));
+  // Answer header + body pt(4)/pb(6)/gap(10) + row py(5)*2
+  const baseChrome = 54;
+  let contentH = 0;
   for (let i = 0; i < blocks.length; i += 1) {
     const b = blocks[i];
-    if (i > 0) h += 7; // v_flex().gap(7)
+    if (i > 0) contentH += 7; // v_flex().gap(7)
     if (b.kind === "heading") {
       const sz = b.level === 1 ? fontSize + 5 : b.level === 2 ? fontSize + 3 : fontSize + 1;
-      const hChars = Math.max(24, Math.floor((width - 16) / (sz * 0.5)));
-      const lines = countWrappedLines(cleanInlineMarkdown(b.text), hChars);
-      h += 6 + lines * Math.round(sz * 1.35);
+      const est = estimateInlineWrappedHeight(b.text, width, sz, {
+        isWindows,
+        bold: true,
+        lineMult: isWindows ? 1.48 : 1.38,
+      });
+      contentH += 6 + est.height;
     } else if (b.kind === "code") {
       const codeLines = countWrappedLines(b.code || "", monoChars);
-      h += (b.lang ? 24 : 0) + 20 + codeLines * Math.round((fontSize - 1.5) * 1.45);
+      contentH += (b.lang ? 26 : 0) + 22 + codeLines * codeLineH;
     } else if (b.kind === "list") {
       for (let j = 0; j < (b.items || []).length; j += 1) {
         const li = b.items[j];
-        if (j > 0) h += 3;
-        const liChars = Math.max(24, charsPerLine - 4 - (li.indent || 0) * 3);
-        const lines = countWrappedLines(cleanInlineMarkdown(li.text), liChars);
-        h += lines * lineH;
+        if (j > 0) contentH += 3;
+        const indentPx = (li.indent || 0) * 14;
+        const markerW = Math.max(18, Math.ceil(String(li.marker || "•").length * fontSize * 0.65) + 8);
+        const liWidth = Math.max(110, width - indentPx - markerW);
+        const est = estimateInlineWrappedHeight(li.text, liWidth, fontSize, { isWindows });
+        contentH += est.height;
       }
     } else if (b.kind === "quote") {
-      const lines = countWrappedLines(cleanInlineMarkdown(b.text), Math.max(24, charsPerLine - 4));
-      h += 6 + lines * lineH;
+      const est = estimateInlineWrappedHeight(b.text, Math.max(110, width - 14), fontSize, { isWindows });
+      contentH += 6 + est.height;
     } else if (b.kind === "table") {
-      const rowCount = 1 + (b.rows ? b.rows.length : 0);
-      h += 16 + rowCount * Math.max(28, lineH + 10);
+      const headers = Array.isArray(b.headers) ? b.headers : [];
+      const rows = Array.isArray(b.rows) ? b.rows : [];
+      const { widths: colWidths } = computeTableColumnLayout(headers, rows, width, fontSize, { isWindows });
+      const colCount = colWidths.length;
+      const headerFs = Math.max(11, fontSize - 0.5);
+      const headerMinH = Math.ceil(headerFs * (isWindows ? 1.62 : 1.52));
+      let tableH = 2; // outer border_1 top + bottom
+
+      let headerRowContentH = headerMinH;
+      for (let c = 0; c < colCount; c += 1) {
+        const colInnerW = Math.max(24, colWidths[c] - 21);
+        const cellEst = estimateInlineWrappedHeight(headers[c] || "", colInnerW, headerFs, {
+          isWindows,
+          bold: true,
+        });
+        if (cellEst.height > headerRowContentH) headerRowContentH = cellEst.height;
+      }
+      tableH += 15 + headerRowContentH; // py(7)*2 + border_b(1)
+
+      for (let r = 0; r < rows.length; r += 1) {
+        const row = Array.isArray(rows[r]) ? rows[r] : [];
+        let rowContentH = lineH;
+        for (let c = 0; c < colCount; c += 1) {
+          const colInnerW = Math.max(24, colWidths[c] - 21);
+          const cellEst = estimateInlineWrappedHeight(row[c] || "", colInnerW, fontSize, { isWindows });
+          if (cellEst.height > rowContentH) rowContentH = cellEst.height;
+        }
+        tableH += 12 + (r > 0 ? 1 : 0) + rowContentH; // py(6)*2 + border_t(1)
+      }
+      contentH += tableH + 6;
     } else if (b.kind === "hr") {
-      h += 9;
+      contentH += 9;
     } else {
-      const lines = countWrappedLines(cleanInlineMarkdown(b.text || ""), charsPerLine);
-      h += lines * lineH;
+      const est = estimateInlineWrappedHeight(b.text || "", width, fontSize, { isWindows });
+      contentH += est.height;
     }
   }
-  return Math.max(68, Math.ceil(h + 14));
+  const tailPad = isWindows ? 24 : 16;
+  const safetyHeadroom = Math.min(56, Math.ceil(contentH * (isWindows ? 0.06 : 0.03)));
+  return Math.max(68, Math.ceil(baseChrome + contentH + tailPad + safetyHeadroom));
 }
 
 /**
