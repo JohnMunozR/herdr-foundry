@@ -30,7 +30,14 @@ import {
   window as herdrWindow,
   appHome,
 } from "herdr";
-import { resolveEditorialPalette, resolveEditorialFonts } from "./editorial-ui.js";
+import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  resolveEditorialFonts,
+  withHexAlpha,
+} from "./editorial-ui.js";
 import {
   LOG_FIELD_SEP,
   LOG_RECORD_SEP,
@@ -171,19 +178,6 @@ function getParentDir(p) {
   return parent;
 }
 
-function hexWithAlpha(color, alphaHex) {
-  if (!color || typeof color !== "string") return color;
-  if (color.startsWith("#")) {
-    const hex = color.slice(1);
-    if (hex.length === 6) return `#${hex}${alphaHex}`;
-    if (hex.length === 8) return `#${hex.slice(0, 6)}${alphaHex}`;
-    if (hex.length === 3) {
-      return `#${hex[0]}${hex[0]}${hex[1]}${hex[1]}${hex[2]}${hex[2]}${alphaHex}`;
-    }
-  }
-  return color;
-}
-
 let cachedThemeBundleSig = "";
 let cachedThemeBundle = null;
 
@@ -191,10 +185,8 @@ function getThemeColorsSignature(t, sColors, lColors) {
   return [
     t?.is_dark, t?.appearance, t?.background, t?.foreground, t?.border, t?.chrome, t?.raised,
     t?.hover, t?.selected, t?.dim, t?.muted, t?.accent, t?.done, t?.working, t?.blocked,
-    t?.ansi1, t?.ansi2, t?.ansi3, t?.ansi4, t?.ansi5, t?.ansi6,
-    t?.ansi10, t?.ansi11, t?.ansi12, t?.ansi13, t?.ansi14,
     sColors?.diff_add, sColors?.added, sColors?.addition, sColors?.diff_del, sColors?.diff_remove, sColors?.removed, sColors?.deletion,
-    sColors?.accent, sColors?.ansi1, sColors?.ansi2, sColors?.ansi3, sColors?.ansi4, sColors?.ansi5, sColors?.ansi6,
+    sColors?.accent,
     lColors?.diff_add, lColors?.added, lColors?.addition, lColors?.diff_del, lColors?.diff_remove, lColors?.removed, lColors?.deletion,
     lColors?.accent,
   ].join("|");
@@ -207,25 +199,27 @@ function getThemeBundle(t) {
   if (cachedThemeBundle && sig === cachedThemeBundleSig) {
     return cachedThemeBundle;
   }
-  const colors = {
-    ...(t || {}),
-    ...(sColors || {}),
-    ...(lColors || {}),
-  };
-  const add = colors.diff_add || colors.added || colors.addition || colors.ansi2 || colors.done || colors.accent || colors.foreground;
-  const del = colors.diff_del || colors.diff_remove || colors.removed || colors.deletion || colors.ansi1 || colors.blocked || colors.foreground;
+  const p = resolveEditorialPalette(t);
   const dt = {
-    add,
-    del,
-    addBg: hexWithAlpha(add, "22"),
-    delBg: hexWithAlpha(del, "22"),
-    addHover: hexWithAlpha(add, "35"),
-    delHover: hexWithAlpha(del, "35"),
+    add: p.diffAddFg,
+    del: p.diffDelFg,
+    addEdge: p.instrumentGreen,
+    delEdge: p.signalRed,
+    addBg: p.diffAddBg,
+    delBg: p.diffDelBg,
+    addHover: withHexAlpha(p.instrumentGreen, p.isDark ? "33" : "24"),
+    delHover: withHexAlpha(p.signalRed, p.isDark ? "33" : "24"),
   };
 
+  // Disciplined Four Voices lane rails (matte ink + Signal Red + Instrument Green)
   const candidates = [
-    colors.accent, colors.ansi4, colors.ansi2, colors.ansi5, colors.ansi3, colors.ansi6,
-    colors.ansi1, colors.ansi12, colors.ansi10, colors.ansi13, colors.ansi14, colors.ansi11,
+    p.signalRed,
+    p.instrumentGreen,
+    p.inkPrimary,
+    p.inkSecondary,
+    p.signalRedInk,
+    p.instrumentGreenInk,
+    p.inkMuted,
   ];
   const lanePalette = [];
   for (const col of candidates) {
@@ -234,7 +228,7 @@ function getThemeBundle(t) {
     }
   }
   if (lanePalette.length === 0) {
-    for (const fb of [t?.accent, t?.foreground, t?.muted]) {
+    for (const fb of [p.signalRed, p.inkPrimary, p.inkMuted]) {
       if (typeof fb === "string" && fb.trim() && !lanePalette.includes(fb)) {
         lanePalette.push(fb);
       }
@@ -243,17 +237,17 @@ function getThemeBundle(t) {
 
   const syntaxPalette = getDiffSyntaxPalette(t);
   const waveBrushes = {
-    centerDividerCol: hexWithAlpha(t?.border, "18"),
+    centerDividerCol: withHexAlpha(p.line, "55"),
     modFill: Background.linear_gradient(90, dt.delBg, dt.addBg),
-    modEdge: Background.linear_gradient(90, hexWithAlpha(dt.del, "28"), hexWithAlpha(dt.add, "28")),
-    addFill: Background.linear_gradient(90, hexWithAlpha(dt.add, "0c"), dt.addBg),
-    addEdge: hexWithAlpha(dt.add, "28"),
-    delFill: Background.linear_gradient(90, dt.delBg, hexWithAlpha(dt.del, "0c")),
-    delEdge: hexWithAlpha(dt.del, "28"),
+    modEdge: Background.linear_gradient(90, withHexAlpha(p.signalRed, "33"), withHexAlpha(p.instrumentGreen, "33")),
+    addFill: Background.linear_gradient(90, withHexAlpha(p.instrumentGreen, "0c"), dt.addBg),
+    addEdge: withHexAlpha(p.instrumentGreen, "33"),
+    delFill: Background.linear_gradient(90, dt.delBg, withHexAlpha(p.signalRed, "0c")),
+    delEdge: withHexAlpha(p.signalRed, "33"),
   };
 
   cachedThemeBundleSig = sig;
-  cachedThemeBundle = { dt, lanePalette, syntaxPalette, waveBrushes };
+  cachedThemeBundle = { p, dt, lanePalette, syntaxPalette, waveBrushes };
   return cachedThemeBundle;
 }
 
@@ -595,43 +589,39 @@ function buildFileDescriptor(repo, commit, file) {
   };
 }
 
-function parseStatusColor(status, t, dt) {
-  if (status === "A") return dt.add;
-  if (status === "D") return dt.del;
-  if (status === "R" || status === "C") return t.ansi4 || t.accent || t.muted;
-  return t.blocked || t.ansi3 || t.foreground;
+function parseStatusColor(status, p) {
+  if (status === "A") return p.instrumentGreenInk;
+  if (status === "D") return p.signalRedInk;
+  if (status === "R" || status === "C") return p.inkSecondary;
+  return p.inkPrimary;
 }
 
-function buildRefBadgeColors(ref, t) {
-  const accent = t.accent || t.foreground;
+function buildRefBadgeColors(ref, p) {
   if (ref.kind === "head") {
     return {
-      bg: hexWithAlpha(accent, "28"),
-      border: hexWithAlpha(accent, "88"),
-      text: accent,
+      bg: p.signalRedSoft,
+      border: p.signalRedLine,
+      text: p.signalRedInk,
     };
   }
   if (ref.kind === "local") {
-    const c = ref.isHeadBranch ? accent : (t.ansi2 || t.done || accent);
     return {
-      bg: hexWithAlpha(c, "22"),
-      border: hexWithAlpha(c, "66"),
-      text: c,
+      bg: p.instrumentGreenSoft,
+      border: p.instrumentGreenLine,
+      text: p.instrumentGreenInk,
     };
   }
   if (ref.kind === "remote") {
-    const c = t.ansi6 || t.ansi4 || t.muted;
     return {
-      bg: hexWithAlpha(c, "1e"),
-      border: hexWithAlpha(c, "55"),
-      text: c,
+      bg: p.recessed,
+      border: p.lineStrong,
+      text: p.inkSecondary,
     };
   }
-  const tagColor = t.ansi3 || t.working || t.muted;
   return {
-    bg: hexWithAlpha(tagColor, "20"),
-    border: hexWithAlpha(tagColor, "60"),
-    text: tagColor,
+    bg: p.canvas,
+    border: p.line,
+    text: p.inkPrimary,
   };
 }
 
@@ -2597,7 +2587,7 @@ export default class GitHistory extends View {
     return fillWidth ? el.flex_1().min_w(0).overflow_hidden() : el.flex_none().whitespace_nowrap();
   }
 
-  renderWaveSideItem(item, side, t, dt, syntaxPalette, wrapCols, hunkCols) {
+  renderWaveSideItem(item, side, p, dt, syntaxPalette, wrapCols, hunkCols) {
     if (item.type === "hunk") {
       const effectiveHunkCols = item.wrapCols || hunkCols || 72;
       let headerLines = ["\u00a0"];
@@ -2620,17 +2610,16 @@ export default class GitHistory extends View {
         .py(2)
         .justify_center()
         .overflow_hidden()
-        .bg(t.raised)
-        .border_t(1)
-        .border_b(1)
-        .border_color(t.border)
+        .bg(p.canvas)
+        .border_y(1)
+        .border_color(p.line)
         .children(
           headerLines.map((lineText) =>
             div()
               .w_full()
               .min_w(0)
               .text_size(11)
-              .text_color(t.dim)
+              .text_color(p.inkMuted)
               .whitespace_nowrap()
               .child(lineText)
           )
@@ -2638,13 +2627,13 @@ export default class GitHistory extends View {
     }
 
     if (item.type === "spacer") {
-      const seamCol = item.markerKind === "add" ? dt.add : item.markerKind === "del" ? dt.del : null;
+      const seamCol = item.markerKind === "add" ? dt.addEdge : item.markerKind === "del" ? dt.delEdge : null;
       let spacer = div()
         .w_full()
         .h(item.height)
         .flex_none()
         .relative()
-        .bg(t.background);
+        .bg(p.surface);
       if (item.markerOffsetY != null && seamCol) {
         spacer = spacer.child(
           div()
@@ -2653,7 +2642,7 @@ export default class GitHistory extends View {
             .right_0()
             .top(Math.max(0, item.markerOffsetY))
             .h(1)
-            .bg(hexWithAlpha(seamCol, "28"))
+            .bg(withHexAlpha(seamCol, "33"))
         );
       }
       return spacer;
@@ -2664,6 +2653,7 @@ export default class GitHistory extends View {
     const isAdd = kind === "add";
     const isDel = kind === "del";
     const diffColor = isAdd ? dt.add : isDel ? dt.del : null;
+    const edgeColor = isAdd ? dt.addEdge : isDel ? dt.delEdge : null;
     const rowBg = isAdd ? dt.addBg : isDel ? dt.delBg : null;
     const gutterSign = isAdd ? "+" : isDel ? "-" : " ";
     const segments = this.getWrappedCodeData(
@@ -2671,7 +2661,7 @@ export default class GitHistory extends View {
       cell?.tokens,
       cell?.text || "",
       syntaxPalette,
-      diffColor || t.foreground,
+      diffColor || p.inkPrimary,
       wrapCols
     );
 
@@ -2685,7 +2675,7 @@ export default class GitHistory extends View {
         .pr(side === "right" ? 14 : 10);
       if (attachOuterDecor) {
         if (side === "left") {
-          rowEl = rowEl.border_l(2).border_color(diffColor || t.background);
+          rowEl = rowEl.border_l(2).border_color(edgeColor || p.surface);
         } else {
           rowEl = rowEl.pl(4);
         }
@@ -2697,7 +2687,7 @@ export default class GitHistory extends View {
             .w(36)
             .flex_none()
             .text_right()
-            .text_color(diffColor || t.dim)
+            .text_color(diffColor || p.inkMuted)
             .child(isFirstSeg && cell?.lineNo != null ? String(cell.lineNo) : "\u00a0")
         )
         .child(
@@ -2706,7 +2696,7 @@ export default class GitHistory extends View {
             .flex_none()
             .text_center()
             .font_semibold()
-            .text_color(diffColor || t.dim)
+            .text_color(diffColor || p.inkMuted)
             .child(isFirstSeg ? gutterSign : "\u00a0")
         )
         .child(this.renderSegmentData(segData, true));
@@ -2722,7 +2712,7 @@ export default class GitHistory extends View {
       .flex_none()
       .overflow_hidden();
     if (side === "left") {
-      wrapper = wrapper.border_l(2).border_color(diffColor || t.background);
+      wrapper = wrapper.border_l(2).border_color(edgeColor || p.surface);
     } else {
       wrapper = wrapper.pl(4);
     }
@@ -2736,7 +2726,7 @@ export default class GitHistory extends View {
     return wrapper.children(subRows);
   }
 
-  renderWaveGutterBlock(item, t, waveBrushes) {
+  renderWaveGutterBlock(item, p, waveBrushes) {
     const W = DIFF_WAVE_GUTTER_WIDTH;
     const midX = W * 0.5;
     const centerLineX = Math.floor(W / 2);
@@ -2746,10 +2736,9 @@ export default class GitHistory extends View {
         .w(W)
         .h(item?.height || DIFF_HUNK_HEIGHT)
         .flex_none()
-        .bg(t.raised)
-        .border_t(1)
-        .border_b(1)
-        .border_color(t.border);
+        .bg(p.canvas)
+        .border_y(1)
+        .border_color(p.line);
     }
 
     if (item.type === "ctx") {
@@ -2758,7 +2747,7 @@ export default class GitHistory extends View {
         .h(item.height)
         .flex_none()
         .relative()
-        .bg(t.background)
+        .bg(p.surface)
         .child(div().absolute().left(centerLineX).top_0().bottom_0().w(1).bg(waveBrushes.centerDividerCol));
     }
 
@@ -2819,7 +2808,7 @@ export default class GitHistory extends View {
       .flex_none()
       .relative()
       .overflow_hidden()
-      .bg(t.background)
+      .bg(p.surface)
       .child(window.paint_path(cachedPaths.fillPath, fillBg).absolute().inset_0());
     if (cachedPaths.strokePath) {
       waveEl = waveEl.child(window.paint_path(cachedPaths.strokePath, edgeBg).absolute().inset_0());
@@ -2827,9 +2816,9 @@ export default class GitHistory extends View {
     return waveEl;
   }
 
-  renderSbsSideSlice(items, side, t, dt, syntaxPalette, wrapCols, hunkCols) {
+  renderSbsSideSlice(items, side, p, dt, syntaxPalette, wrapCols, hunkCols) {
     if (!items || items.length === 0) {
-      return div().flex_1().min_w(0).h_full().bg(t.background);
+      return div().flex_1().min_w(0).h_full().bg(p.surface);
     }
     if (items.length === 1) {
       return div()
@@ -2837,11 +2826,11 @@ export default class GitHistory extends View {
         .min_w(0)
         .h_full()
         .overflow_hidden()
-        .child(this.renderWaveSideItem(items[0], side, t, dt, syntaxPalette, wrapCols, hunkCols));
+        .child(this.renderWaveSideItem(items[0], side, p, dt, syntaxPalette, wrapCols, hunkCols));
     }
     const children = new Array(items.length);
     for (let i = 0; i < items.length; i++) {
-      children[i] = this.renderWaveSideItem(items[i], side, t, dt, syntaxPalette, wrapCols, hunkCols);
+      children[i] = this.renderWaveSideItem(items[i], side, p, dt, syntaxPalette, wrapCols, hunkCols);
     }
     return v_flex()
       .flex_1()
@@ -2851,15 +2840,15 @@ export default class GitHistory extends View {
       .children(children);
   }
 
-  renderSbsBlock(block, t, dt, syntaxPalette, waveBrushes, wrapMetrics) {
+  renderSbsBlock(block, p, dt, syntaxPalette, waveBrushes, wrapMetrics) {
     return h_flex()
       .w_full()
       .h(block.height)
       .min_w(0)
       .items_start()
-      .child(this.renderSbsSideSlice(block.leftItems, "left", t, dt, syntaxPalette, wrapMetrics.leftCols, wrapMetrics.hunkCols))
-      .child(this.renderWaveGutterBlock(block.gutter, t, waveBrushes))
-      .child(this.renderSbsSideSlice(block.rightItems, "right", t, dt, syntaxPalette, wrapMetrics.rightCols, wrapMetrics.hunkCols));
+      .child(this.renderSbsSideSlice(block.leftItems, "left", p, dt, syntaxPalette, wrapMetrics.leftCols, wrapMetrics.hunkCols))
+      .child(this.renderWaveGutterBlock(block.gutter, p, waveBrushes))
+      .child(this.renderSbsSideSlice(block.rightItems, "right", p, dt, syntaxPalette, wrapMetrics.rightCols, wrapMetrics.hunkCols));
   }
 
   renderUnifiedPaneContent() {
@@ -2867,8 +2856,9 @@ export default class GitHistory extends View {
       return div().size_full();
     }
     const t = theme();
-    const { dt, syntaxPalette } = getThemeBundle(t);
-    const mono = settings()?.font_family ?? "JetBrains Mono";
+    const { p, dt, syntaxPalette } = getThemeBundle(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const mono = fonts.mono;
     const { uniCols, uniHunkCols } = this.getUnifiedWrapMetrics();
     const ext = this.loadedFileExt || "";
     return div()
@@ -2890,7 +2880,7 @@ export default class GitHistory extends View {
               rows.push(
                 this.renderUnifiedRow(
                   this.uniRows[i],
-                  t,
+                  p,
                   dt,
                   syntaxPalette,
                   ext,
@@ -2909,7 +2899,7 @@ export default class GitHistory extends View {
       .child(Scrollbar.vertical("git-diff-unified-y").viewport_from_layout().absolute().inset_0());
   }
 
-  renderUnifiedRow(row, t, dt, syntaxPalette, ext, uniCols, uniHunkCols, expectedH) {
+  renderUnifiedRow(row, p, dt, syntaxPalette, ext, uniCols, uniHunkCols, expectedH) {
     if (row.kind === "hunk" || row.kind === "@") {
       const rawHeader = row.header ?? row.text ?? "";
       const hCols = uniHunkCols || 72;
@@ -2930,17 +2920,16 @@ export default class GitHistory extends View {
         .py(2)
         .justify_center()
         .overflow_hidden()
-        .bg(t.raised)
-        .border_t(1)
-        .border_b(1)
-        .border_color(t.border)
+        .bg(p.canvas)
+        .border_y(1)
+        .border_color(p.line)
         .children(
           cached.lines.map((lineText) =>
             div()
               .w_full()
               .min_w(0)
               .text_size(11)
-              .text_color(t.dim)
+              .text_color(p.inkMuted)
               .whitespace_nowrap()
               .child(lineText)
           )
@@ -2951,6 +2940,7 @@ export default class GitHistory extends View {
     const isAdd = row.kind === "add" || row.kind === "+";
     const isDel = row.kind === "del" || row.kind === "-";
     const diffColor = isAdd ? dt.add : isDel ? dt.del : null;
+    const edgeColor = isAdd ? dt.addEdge : isDel ? dt.delEdge : null;
     const rowBg = isAdd ? dt.addBg : isDel ? dt.delBg : null;
     const gutterSign = isAdd ? "+" : isDel ? "-" : " ";
     const oldNo = row.oldLineNo !== undefined ? row.oldLineNo : (isAdd ? null : (row.lineNo ?? row.number ?? null));
@@ -2960,7 +2950,7 @@ export default class GitHistory extends View {
       row.tokens,
       row.text || "",
       syntaxPalette,
-      diffColor || t.foreground,
+      diffColor || p.inkPrimary,
       uniCols
     );
 
@@ -2973,7 +2963,7 @@ export default class GitHistory extends View {
         .gap(6)
         .pr(14);
       if (attachOuterDecor) {
-        rowEl = rowEl.border_l(2).border_color(diffColor || t.background);
+        rowEl = rowEl.border_l(2).border_color(edgeColor || p.surface);
         if (rowBg) rowEl = rowEl.bg(rowBg);
       }
       return rowEl
@@ -2982,7 +2972,7 @@ export default class GitHistory extends View {
             .w(34)
             .flex_none()
             .text_right()
-            .text_color(isDel ? dt.del : t.dim)
+            .text_color(isDel ? dt.del : p.inkMuted)
             .child(isFirstSeg && oldNo != null ? String(oldNo) : "\u00a0")
         )
         .child(
@@ -2990,7 +2980,7 @@ export default class GitHistory extends View {
             .w(34)
             .flex_none()
             .text_right()
-            .text_color(isAdd ? dt.add : t.dim)
+            .text_color(isAdd ? dt.add : p.inkMuted)
             .child(isFirstSeg && newNo != null ? String(newNo) : "\u00a0")
         )
         .child(
@@ -2999,7 +2989,7 @@ export default class GitHistory extends View {
             .flex_none()
             .text_center()
             .font_semibold()
-            .text_color(diffColor || t.dim)
+            .text_color(diffColor || p.inkMuted)
             .child(isFirstSeg ? gutterSign : "\u00a0")
         )
         .child(this.renderSegmentData(segData, true));
@@ -3016,7 +3006,7 @@ export default class GitHistory extends View {
       .flex_none()
       .overflow_hidden()
       .border_l(2)
-      .border_color(diffColor || t.background);
+      .border_color(edgeColor || p.surface);
     if (rowBg) {
       wrapper = wrapper.bg(rowBg);
     }
@@ -3029,8 +3019,9 @@ export default class GitHistory extends View {
 
   renderViewer(cx) {
     const t = theme();
-    const { dt, syntaxPalette, waveBrushes } = getThemeBundle(t);
-    const mono = settings()?.font_family ?? "JetBrains Mono";
+    const { p, dt, syntaxPalette, waveBrushes } = getThemeBundle(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const mono = fonts.mono;
 
     const ctx = this.getSessionContext();
     const diff = readActiveDiff(ctx.spaceId);
@@ -3073,8 +3064,9 @@ export default class GitHistory extends View {
       .rounded(0)
       .overflow_hidden()
       .relative()
-      .bg(t.background)
-      .text_color(t.foreground)
+      .font_family(fonts.sans)
+      .bg(p.surface)
+      .text_color(p.inkPrimary)
       .text_size(12.5)
       .track_focus(this.handle)
       .on_size_change((size, cx) => {
@@ -3099,15 +3091,15 @@ export default class GitHistory extends View {
       .child(
         (compactViewer ? v_flex() : h_flex().flex_wrap())
           .id("git-diff-toolbar")
-          .min_h(34)
+          .min_h(36)
           .flex_none()
           .px(10)
           .py(5)
           .gap(6)
           .when(!compactViewer, (b) => b.items_center().justify_between())
           .border_b(1)
-          .border_color(t.border)
-          .bg(t.chrome)
+          .border_color(p.line)
+          .bg(p.canvas)
           .child(
             h_flex()
               .when(!compactViewer, (b) => b.flex_1().min_w(180))
@@ -3120,13 +3112,13 @@ export default class GitHistory extends View {
                     .flex_none()
                     .px(5)
                     .py(0.5)
-                    .rounded(4)
-                    .bg(t.raised)
+                    .rounded(RADIUS_XS)
+                    .bg(p.recessed)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(p.line)
                     .text_size(10)
                     .font_medium()
-                    .text_color(t.muted)
+                    .text_color(p.inkSecondary)
                     .child(diff.repoName)
                 )
               )
@@ -3136,13 +3128,13 @@ export default class GitHistory extends View {
                     .flex_none()
                     .px(5)
                     .py(0.5)
-                    .rounded(4)
-                    .bg(t.raised)
+                    .rounded(RADIUS_XS)
+                    .bg(p.recessed)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(p.line)
                     .font_family(mono)
                     .text_size(10)
-                    .text_color(t.accent || t.foreground)
+                    .text_color(p.signalRedInk)
                     .child(shortHash)
                 )
               )
@@ -3153,9 +3145,10 @@ export default class GitHistory extends View {
                       .flex_none()
                       .w(14)
                       .text_center()
+                      .font_family(mono)
                       .text_size(11)
                       .font_semibold()
-                      .text_color(parseStatusColor(openFile.status, t, dt))
+                      .text_color(parseStatusColor(openFile.status, p))
                       .child(openFile.status || "M")
                   )
                   .when(Boolean(fileIcon), (el) =>
@@ -3166,9 +3159,10 @@ export default class GitHistory extends View {
                       .flex_1()
                       .min_w(0)
                       .truncate()
+                      .font_family(mono)
                       .text_size(12)
                       .font_medium()
-                      .text_color(t.foreground)
+                      .text_color(p.inkPrimary)
                       .child(openFile.displayPath || openFile.path || "")
                   )
                   .when(openFile.binary, (el) =>
@@ -3177,24 +3171,25 @@ export default class GitHistory extends View {
                         .flex_none()
                         .px(4)
                         .py(0.5)
-                        .rounded(3)
-                        .bg(t.raised)
+                        .rounded(RADIUS_XS)
+                        .bg(p.recessed)
                         .border_1()
-                        .border_color(t.border)
+                        .border_color(p.line)
+                        .font_family(mono)
                         .text_size(9.5)
-                        .text_color(t.muted)
-                        .child("BIN")
+                        .text_color(p.inkMuted)
+                        .child("Bin")
                     )
                   )
                   .when(!openFile.binary && (openFile.added || 0) > 0, (el) =>
-                    el.child(div().flex_none().text_size(10.5).text_color(dt.add).child(`+${openFile.added}`))
+                    el.child(div().flex_none().font_family(mono).text_size(10.5).text_color(dt.add).child(`+${openFile.added}`))
                   )
                   .when(!openFile.binary && (openFile.deleted || 0) > 0, (el) =>
-                    el.child(div().flex_none().text_size(10.5).text_color(dt.del).child(`−${openFile.deleted}`))
+                    el.child(div().flex_none().font_family(mono).text_size(10.5).text_color(dt.del).child(`−${openFile.deleted}`))
                   )
               )
               .when(!openFile, (b) =>
-                b.child(div().text_size(12).text_color(t.muted).child("Git Commit Comparison"))
+                b.child(div().text_size(12).text_color(p.inkMuted).child("Git Commit Comparison"))
               )
           )
           .child(
@@ -3212,52 +3207,55 @@ export default class GitHistory extends View {
                     .child(
                       h_flex()
                         .id("git-diff-prev")
-                        .h(22)
-                        .w(22)
+                        .h(24)
+                        .w(24)
                         .items_center()
                         .justify_center()
-                        .rounded(4)
+                        .rounded(RADIUS_SM)
                         .border_1()
-                        .border_color(t.border)
-                        .bg(t.raised)
+                        .border_color(p.lineStrong)
+                        .bg(p.surface)
                         .text_size(11)
-                        .text_color(canStep ? t.foreground : t.dim)
-                        .when(canStep, (p) =>
-                          p
+                        .text_color(canStep ? p.inkPrimary : p.inkMuted)
+                        .when(!canStep, (btn) => btn.opacity(0.4))
+                        .when(canStep, (btn) =>
+                          btn
                             .cursor_pointer()
-                            .hover((s) => s.bg(t.hover))
+                            .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                             .on_click((_e, cx) => this.stepViewerFile(-1, cx))
                         )
                         .tooltip("Previous file in commit")
                         .child("←")
                     )
-                    .when(fileIdx >= 0, (p) =>
-                      p.child(
+                    .when(fileIdx >= 0, (el) =>
+                      el.child(
                         div()
                           .flex_none()
                           .px(3)
+                          .font_family(mono)
                           .text_size(10.5)
-                          .text_color(t.muted)
+                          .text_color(p.inkMuted)
                           .child(`${fileIdx + 1}/${files.length}`)
                       )
                     )
                     .child(
                       h_flex()
                         .id("git-diff-next")
-                        .h(22)
-                        .w(22)
+                        .h(24)
+                        .w(24)
                         .items_center()
                         .justify_center()
-                        .rounded(4)
+                        .rounded(RADIUS_SM)
                         .border_1()
-                        .border_color(t.border)
-                        .bg(t.raised)
+                        .border_color(p.lineStrong)
+                        .bg(p.surface)
                         .text_size(11)
-                        .text_color(canStep ? t.foreground : t.dim)
-                        .when(canStep, (p) =>
-                          p
+                        .text_color(canStep ? p.inkPrimary : p.inkMuted)
+                        .when(!canStep, (btn) => btn.opacity(0.4))
+                        .when(canStep, (btn) =>
+                          btn
                             .cursor_pointer()
-                            .hover((s) => s.bg(t.hover))
+                            .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                             .on_click((_e, cx) => this.stepViewerFile(1, cx))
                         )
                         .tooltip("Next file in commit")
@@ -3269,17 +3267,18 @@ export default class GitHistory extends View {
                 b.child(
                   h_flex()
                     .id("git-diff-expand")
-                    .h(22)
-                    .px(7)
+                    .h(24)
+                    .px(8)
                     .items_center()
-                    .rounded(4)
+                    .rounded(RADIUS_SM)
                     .border_1()
-                    .border_color(isExpanded ? (t.accent || t.border) : t.border)
-                    .bg(isExpanded ? t.selected : t.raised)
+                    .border_color(isExpanded ? p.lineInk : p.lineStrong)
+                    .bg(isExpanded ? p.recessed : p.surface)
                     .text_size(11)
-                    .text_color(isExpanded ? t.foreground : t.muted)
+                    .font_medium()
+                    .text_color(isExpanded ? p.inkPrimary : p.inkSecondary)
                     .cursor_pointer()
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
                     .tooltip(isExpanded ? "Show standard 3-line diff context" : "Expand full file context")
                     .on_click((_e, cx) => this.toggleViewerExpand(diff, openFile, cx))
                     .child(isExpanded ? "Collapse" : "Expand")
@@ -3287,44 +3286,45 @@ export default class GitHistory extends View {
               )
               .child(
                 h_flex()
-                  .h(22)
-                  .rounded(4)
+                  .p(2)
+                  .gap(2)
+                  .rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(t.border)
-                  .bg(t.raised)
-                  .overflow_hidden()
+                  .border_color(p.line)
+                  .bg(p.recessed)
                   .items_center()
                   .child(
                     h_flex()
                       .id("git-mode-sbs")
-                      .h_full()
-                      .px(7)
+                      .h(20)
+                      .px(8)
+                      .rounded(RADIUS_XS)
                       .items_center()
                       .cursor_pointer()
                       .text_size(11)
                       .when(!isMarkdownActive && this.diffMode === "side-by-side", (el) =>
-                        el.bg(t.selected).text_color(t.foreground).font_medium()
+                        el.bg(p.surface).border_1().border_color(p.line).text_color(p.inkPrimary).font_semibold()
                       )
                       .when(isMarkdownActive || this.diffMode !== "side-by-side", (el) =>
-                        el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                        el.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary))
                       )
                       .on_click((_e, cx) => this.setViewerDiffMode("side-by-side", diff, cx))
-                      .child("Side-by-Side")
+                      .child("Side-by-side")
                   )
-                  .child(div().w(1).h_full().bg(t.border))
                   .child(
                     h_flex()
                       .id("git-mode-unified")
-                      .h_full()
-                      .px(7)
+                      .h(20)
+                      .px(8)
+                      .rounded(RADIUS_XS)
                       .items_center()
                       .cursor_pointer()
                       .text_size(11)
                       .when(!isMarkdownActive && this.diffMode === "unified", (el) =>
-                        el.bg(t.selected).text_color(t.foreground).font_medium()
+                        el.bg(p.surface).border_1().border_color(p.line).text_color(p.inkPrimary).font_semibold()
                       )
                       .when(isMarkdownActive || this.diffMode !== "unified", (el) =>
-                        el.text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
+                        el.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary))
                       )
                       .on_click((_e, cx) => this.setViewerDiffMode("unified", diff, cx))
                       .child("Unified")
@@ -3336,8 +3336,8 @@ export default class GitHistory extends View {
                     id: "git-markdown-toggle",
                     active: isMarkdownActive,
                     compact: compactViewer,
-                    height: 22,
-                    rounded: 4,
+                    height: 24,
+                    rounded: RADIUS_SM,
                     icon: "mods/git-history/icons/file-types/markdown.svg",
                     tooltip: isMarkdownActive ? "Back to commit diff view" : "Render formatted Markdown snapshot",
                     t,
@@ -3348,18 +3348,18 @@ export default class GitHistory extends View {
               .child(
                 h_flex()
                   .id("git-diff-refresh")
-                  .h(22)
-                  .w(22)
+                  .h(24)
+                  .w(24)
                   .items_center()
                   .justify_center()
-                  .rounded(4)
+                  .rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(t.border)
-                  .bg(t.raised)
+                  .border_color(p.lineStrong)
+                  .bg(p.surface)
                   .text_size(11.5)
-                  .text_color(t.muted)
+                  .text_color(p.inkSecondary)
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
                   .tooltip(isMarkdownActive ? "Reload Markdown preview & diff" : "Reload diff")
                   .on_click((_e, cx) => this.loadViewerDiffNow(diff, cx, { preserveLocalDiffMode: true, forceReload: true }))
                   .child("↻")
@@ -3374,33 +3374,33 @@ export default class GitHistory extends View {
             .flex_none()
             .px(10)
             .py(4)
-            .gap(6)
+            .gap(8)
             .items_center()
             .border_b(1)
-            .border_color(t.border)
-            .bg(t.chrome)
+            .border_color(p.line)
+            .bg(p.canvas)
             .text_size(11)
             .child(
               div()
                 .flex_1()
                 .min_w(0)
                 .truncate()
-                .text_color(t.foreground)
+                .text_color(p.inkPrimary)
                 .child(diff.commitSubject || "(no commit message)")
             )
             .when(Boolean(diff?.commitAuthor), (b) =>
-              b.child(div().flex_none().text_color(t.muted).child(diff.commitAuthor))
+              b.child(div().flex_none().text_color(p.inkSecondary).child(diff.commitAuthor))
             )
             .when(Boolean(relTime), (b) =>
-              b.child(div().flex_none().text_color(t.dim).child(relTime))
+              b.child(div().flex_none().text_color(p.inkMuted).child(relTime))
             )
             .child(
               div()
                 .flex_none()
                 .font_family(mono)
                 .text_size(10.5)
-                .text_color(t.dim)
-                .child(parents.length > 0 ? `parent ${parents.map((p) => p.slice(0, 7)).join(" ")}` : "root commit")
+                .text_color(p.inkMuted)
+                .child(parents.length > 0 ? `parent ${parents.map((ph) => ph.slice(0, 7)).join(" ")}` : "root commit")
             )
         )
       )
@@ -3411,9 +3411,10 @@ export default class GitHistory extends View {
             .px(12)
             .py(6)
             .border_b(1)
-            .border_color(t.border)
+            .border_color(p.signalRedLine)
+            .bg(p.signalRedSoft)
             .text_size(11)
-            .text_color(dt.del)
+            .text_color(p.signalRedInk)
             .child(this.viewerError)
         )
       )
@@ -3424,10 +3425,10 @@ export default class GitHistory extends View {
             .px(12)
             .py(4)
             .border_b(1)
-            .border_color(t.border)
-            .bg(t.raised)
+            .border_color(p.line)
+            .bg(p.canvas)
             .text_size(11)
-            .text_color(t.dim)
+            .text_color(p.inkMuted)
             .child(`Diff output truncated (${this.diffTotalLines} total lines shown up to limit)`)
         )
       )
@@ -3442,7 +3443,7 @@ export default class GitHistory extends View {
             .child(
               div()
                 .text_size(12)
-                .text_color(t.dim)
+                .text_color(p.inkMuted)
                 .child(
                   diff?.commitHash && files.length === 0
                     ? "No file changes in this commit"
@@ -3473,7 +3474,7 @@ export default class GitHistory extends View {
             .min_h(0)
             .items_center()
             .justify_center()
-            .child(div().text_size(12).text_color(t.dim).child("Loading diff…"))
+            .child(div().text_size(12).text_color(p.inkMuted).child("Loading diff…"))
         )
       )
       .when(Boolean(openFile) && !isMarkdownActive && !this.viewerLoading && (this.isBinaryDiff || openFile.binary), (el) =>
@@ -3485,11 +3486,11 @@ export default class GitHistory extends View {
             .justify_center()
             .gap(8)
             .when(Boolean(fileIcon), (b) => b.child(svg(fileIcon.path).size(28).text_color(fileIcon.color)))
-            .child(div().text_size(12.5).font_medium().text_color(t.foreground).child(openFile.displayPath || openFile.path))
+            .child(div().text_size(12.5).font_medium().text_color(p.inkPrimary).child(openFile.displayPath || openFile.path))
             .child(
               div()
                 .text_size(11.5)
-                .text_color(t.dim)
+                .text_color(p.inkMuted)
                 .child(`Binary file (${openFile.status || "M"}) — no text diff available`)
             )
         )
@@ -3508,23 +3509,24 @@ export default class GitHistory extends View {
               : paginateDiffRows(this.sbsRows, this.sbsPage, DEFAULT_SBS_PAGE_ROWS);
           const pageRows = sbsPageInfo.rows;
           return el
-            .when(sbsPageInfo.totalPages > 1, (p) =>
-              p.child(
+            .when(sbsPageInfo.totalPages > 1, (pg) =>
+              pg.child(
                 h_flex()
                   .id("git-diff-sbs-pager")
-                  .h(26)
+                  .h(28)
                   .flex_none()
                   .px(10)
                   .gap(8)
                   .items_center()
                   .justify_between()
                   .border_b(1)
-                  .border_color(t.border)
-                  .bg(t.chrome)
+                  .border_color(p.line)
+                  .bg(p.canvas)
                   .text_size(11)
                   .child(
                     div()
-                      .text_color(t.muted)
+                      .font_family(mono)
+                      .text_color(p.inkSecondary)
                       .child(`Rows ${sbsPageInfo.startRow}–${sbsPageInfo.endRow} of ${sbsPageInfo.totalRows} (page ${sbsPageInfo.pageIndex + 1}/${sbsPageInfo.totalPages})`)
                   )
                   .child(
@@ -3534,19 +3536,20 @@ export default class GitHistory extends View {
                       .child(
                         h_flex()
                           .id("git-diff-page-prev")
-                          .h(20)
+                          .h(22)
                           .px(7)
                           .items_center()
-                          .rounded(4)
+                          .rounded(RADIUS_SM)
                           .border_1()
-                          .border_color(t.border)
-                          .bg(t.raised)
+                          .border_color(p.lineStrong)
+                          .bg(p.surface)
                           .text_size(10.5)
-                          .text_color(sbsPageInfo.hasPrev ? t.foreground : t.dim)
+                          .text_color(sbsPageInfo.hasPrev ? p.inkPrimary : p.inkMuted)
+                          .when(!sbsPageInfo.hasPrev, (btn) => btn.opacity(0.4))
                           .when(sbsPageInfo.hasPrev, (btn) =>
                             btn
                               .cursor_pointer()
-                              .hover((s) => s.bg(t.hover))
+                              .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                               .on_click((_e, cx) => this.setSbsPage(sbsPageInfo.pageIndex - 1, cx))
                           )
                           .child(`← Prev ${DEFAULT_SBS_PAGE_ROWS}`)
@@ -3554,19 +3557,20 @@ export default class GitHistory extends View {
                       .child(
                         h_flex()
                           .id("git-diff-page-next")
-                          .h(20)
+                          .h(22)
                           .px(7)
                           .items_center()
-                          .rounded(4)
+                          .rounded(RADIUS_SM)
                           .border_1()
-                          .border_color(t.border)
-                          .bg(t.raised)
+                          .border_color(p.lineStrong)
+                          .bg(p.surface)
                           .text_size(10.5)
-                          .text_color(sbsPageInfo.hasNext ? t.foreground : t.dim)
+                          .text_color(sbsPageInfo.hasNext ? p.inkPrimary : p.inkMuted)
+                          .when(!sbsPageInfo.hasNext, (btn) => btn.opacity(0.4))
                           .when(sbsPageInfo.hasNext, (btn) =>
                             btn
                               .cursor_pointer()
-                              .hover((s) => s.bg(t.hover))
+                              .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                               .on_click((_e, cx) => this.setSbsPage(sbsPageInfo.pageIndex + 1, cx))
                           )
                           .child(`Next ${DEFAULT_SBS_PAGE_ROWS} →`)
@@ -3577,11 +3581,11 @@ export default class GitHistory extends View {
             .child(
               h_flex()
                 .id("git-diff-col-headers")
-                .h(24)
+                .h(26)
                 .flex_none()
                 .border_b(1)
-                .border_color(t.border)
-                .bg(t.chrome)
+                .border_color(p.line)
+                .bg(p.canvas)
                 .text_size(11)
                 .child(
                   h_flex()
@@ -3590,7 +3594,7 @@ export default class GitHistory extends View {
                     .px(10)
                     .items_center()
                     .on_size_change((size, cx) => this.updateDiffViewportWidth("left", size, cx))
-                    .child(div().truncate().font_medium().text_color(t.muted).child(`Before (${beforeLabel})`))
+                    .child(div().truncate().font_medium().text_color(p.inkSecondary).child(`Before (${beforeLabel})`))
                 )
                 .child(
                   h_flex()
@@ -3599,7 +3603,7 @@ export default class GitHistory extends View {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .child(svg("mods/git-history/icons/git-compare.svg").size(11).text_color(t.dim))
+                    .child(svg("mods/git-history/icons/git-compare.svg").size(11).text_color(p.inkMuted))
                 )
                 .child(
                   h_flex()
@@ -3608,7 +3612,7 @@ export default class GitHistory extends View {
                     .px(10)
                     .items_center()
                     .on_size_change((size, cx) => this.updateDiffViewportWidth("right", size, cx))
-                    .child(div().truncate().font_medium().text_color(t.muted).child(`After (${shortHash || "commit"})`))
+                    .child(div().truncate().font_medium().text_color(p.inkSecondary).child(`After (${shortHash || "commit"})`))
                 )
             )
             .child(
@@ -3634,7 +3638,7 @@ export default class GitHistory extends View {
                             out.push(
                               this.renderSbsBlock(
                                 blocksData.blocks[i],
-                                t,
+                                p,
                                 dt,
                                 syntaxPalette,
                                 waveBrushes,
@@ -3659,7 +3663,7 @@ export default class GitHistory extends View {
                       .child(
                         div()
                           .text_size(12)
-                          .text_color(t.dim)
+                          .text_color(p.inkMuted)
                           .child(
                             openFile.status === "R"
                               ? `Renamed with no content changes (${openFile.oldPath} → ${openFile.path})`
@@ -3706,7 +3710,7 @@ export default class GitHistory extends View {
                     .child(
                       div()
                         .text_size(12)
-                        .text_color(t.dim)
+                        .text_color(p.inkMuted)
                         .child(
                           openFile.status === "R"
                             ? `Renamed with no content changes (${openFile.oldPath} → ${openFile.path})`
@@ -3723,9 +3727,9 @@ export default class GitHistory extends View {
   // ==========================================
   // DOCKED PANEL MODE (#git)
   // ==========================================
-  renderGraphCanvas(commit, rowLayout, graphWidth, lanePalette, t, isSelected) {
+  renderGraphCanvas(commit, rowLayout, graphWidth, lanePalette, p, isSelected) {
     const laneX = (lane) => LANE_PAD_LEFT + lane * LANE_WIDTH;
-    const rowBg = isSelected ? t.selected : t.chrome;
+    const rowBg = isSelected ? p.recessed : p.canvas;
     const paths = [];
 
     if (rowLayout) {
@@ -3782,13 +3786,13 @@ export default class GitHistory extends View {
 
       for (let i = 0; i < cached.entries.length; i++) {
         const entry = cached.entries[i];
-        const col = laneColor(entry.colorIndex, lanePalette) || t.foreground;
+        const col = laneColor(entry.colorIndex, lanePalette) || p.inkPrimary;
         paths.push(window.paint_path(entry.path, col).absolute().inset_0());
       }
     }
 
     const nodeLane = rowLayout?.lane ?? 0;
-    const nodeColor = laneColor(rowLayout?.colorIndex ?? 0, lanePalette) || t.foreground;
+    const nodeColor = laneColor(rowLayout?.colorIndex ?? 0, lanePalette) || p.inkPrimary;
     const nodeX = laneX(nodeLane);
     const isHead = (commit.refs || []).some((r) => r.kind === "head" || r.isHeadBranch);
     const isMerge = Boolean(rowLayout?.isMerge);
@@ -3803,7 +3807,7 @@ export default class GitHistory extends View {
       .h(dotSize)
       .rounded_full();
     if (isHead) {
-      nodeDot = nodeDot.bg(nodeColor).border(2).border_color(t.foreground);
+      nodeDot = nodeDot.bg(p.signalRed).border(2).border_color(p.inkPrimary);
     } else if (isMerge) {
       nodeDot = nodeDot.bg(rowBg).border(2).border_color(nodeColor);
     } else {
@@ -3821,7 +3825,7 @@ export default class GitHistory extends View {
       .child(nodeDot);
   }
 
-  renderCommitRow(commit, rowLayout, graphWidth, lanePalette, t, mono, isSelected, isCompact) {
+  renderCommitRow(commit, rowLayout, graphWidth, lanePalette, p, mono, isSelected, isCompact) {
     const refs = Array.isArray(commit.refs) ? commit.refs : [];
     const shownRefs = refs.slice(0, 2);
     const extraRefs = refs.length - shownRefs.length;
@@ -3835,9 +3839,9 @@ export default class GitHistory extends View {
       .gap(6)
       .items_center()
       .cursor_pointer()
-      .bg(isSelected ? t.selected : t.chrome)
-      .hover((s) => s.bg(isSelected ? t.selected : t.hover))
-      .child(this.renderGraphCanvas(commit, rowLayout, graphWidth, lanePalette, t, isSelected))
+      .bg(isSelected ? p.recessed : p.canvas)
+      .hover((s) => s.bg(p.recessed))
+      .child(this.renderGraphCanvas(commit, rowLayout, graphWidth, lanePalette, p, isSelected))
       .when(shownRefs.length > 0, (el) =>
         el.child(
           h_flex()
@@ -3846,17 +3850,18 @@ export default class GitHistory extends View {
             .items_center()
             .children(
               shownRefs.map((ref) => {
-                const rc = buildRefBadgeColors(ref, t);
+                const rc = buildRefBadgeColors(ref, p);
                 return div()
                   .flex_none()
                   .max_w(88)
                   .truncate()
                   .px(5)
                   .py(0.5)
-                  .rounded(4)
+                  .rounded(RADIUS_XS)
                   .bg(rc.bg)
                   .border_1()
                   .border_color(rc.border)
+                  .font_family(mono)
                   .text_size(9.5)
                   .font_medium()
                   .text_color(rc.text)
@@ -3869,12 +3874,13 @@ export default class GitHistory extends View {
                   .flex_none()
                   .px(4)
                   .py(0.5)
-                  .rounded(4)
-                  .bg(t.raised)
+                  .rounded(RADIUS_XS)
+                  .bg(p.recessed)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(p.line)
+                  .font_family(mono)
                   .text_size(9)
-                  .text_color(t.muted)
+                  .text_color(p.inkSecondary)
                   .child(`+${extraRefs}`)
               )
             )
@@ -3887,7 +3893,7 @@ export default class GitHistory extends View {
           .truncate()
           .text_size(11.5)
           .font_medium()
-          .text_color(t.foreground)
+          .text_color(p.inkPrimary)
           .child(commit.subject || "(no message)")
       )
       .child(
@@ -3896,16 +3902,16 @@ export default class GitHistory extends View {
           .gap(5)
           .items_center()
           .text_size(10)
-          .text_color(t.dim)
+          .text_color(p.inkMuted)
           .when(!isCompact && Boolean(commit.author), (b) =>
             b.child(div().max_w(72).truncate().child(commit.author))
           )
           .when(Boolean(relTime), (b) => b.child(div().flex_none().child(relTime)))
-          .child(div().flex_none().font_family(mono).text_color(isSelected ? t.muted : t.dim).child(commit.shortHash))
+          .child(div().flex_none().font_family(mono).text_color(isSelected ? p.inkSecondary : p.inkMuted).child(commit.shortHash))
       );
   }
 
-  renderCommitFileRow(file, idx, commit, t, dt, isSelected) {
+  renderCommitFileRow(file, idx, commit, t, p, dt, mono, isSelected) {
     const fileIcon = resolveGitFileIcon(file.path || file.displayPath, t);
     const label = file.displayPath || (file.oldPath ? `${file.oldPath} → ${file.path}` : file.path);
     return h_flex()
@@ -3916,16 +3922,17 @@ export default class GitHistory extends View {
       .gap(6)
       .items_center()
       .cursor_pointer()
-      .bg(isSelected ? t.selected : t.chrome)
-      .hover((s) => s.bg(isSelected ? t.selected : t.hover))
+      .bg(isSelected ? p.recessed : p.canvas)
+      .hover((s) => s.bg(p.recessed))
       .child(
         div()
           .w(13)
           .flex_none()
           .text_center()
+          .font_family(mono)
           .text_size(10.5)
           .font_semibold()
-          .text_color(parseStatusColor(file.status, t, dt))
+          .text_color(parseStatusColor(file.status, p))
           .child(file.status || "M")
       )
       .child(svg(fileIcon.path).size(13).flex_none().text_color(fileIcon.color))
@@ -3935,7 +3942,7 @@ export default class GitHistory extends View {
           .min_w(0)
           .truncate()
           .text_size(11.5)
-          .text_color(t.foreground)
+          .text_color(p.inkPrimary)
           .child(label)
       )
       .when(file.binary, (b) =>
@@ -3944,20 +3951,21 @@ export default class GitHistory extends View {
             .flex_none()
             .px(4)
             .py(0.5)
-            .rounded(3)
-            .bg(t.raised)
+            .rounded(RADIUS_XS)
+            .bg(p.recessed)
             .border_1()
-            .border_color(t.border)
+            .border_color(p.line)
+            .font_family(mono)
             .text_size(9)
-            .text_color(t.muted)
-            .child("BIN")
+            .text_color(p.inkMuted)
+            .child("Bin")
         )
       )
       .when(!file.binary && (file.added || 0) > 0, (b) =>
-        b.child(div().flex_none().text_size(10.5).text_color(dt.add).child(`+${file.added}`))
+        b.child(div().flex_none().font_family(mono).text_size(10.5).text_color(dt.add).child(`+${file.added}`))
       )
       .when(!file.binary && (file.deleted || 0) > 0, (b) =>
-        b.child(div().flex_none().text_size(10.5).text_color(dt.del).child(`−${file.deleted}`))
+        b.child(div().flex_none().font_family(mono).text_size(10.5).text_color(dt.del).child(`−${file.deleted}`))
       );
   }
 
@@ -3973,6 +3981,7 @@ export default class GitHistory extends View {
       return this._cachedRepoMenu.items;
     }
 
+    const p = resolveEditorialPalette(t);
     const items =
       this.repos.length === 0
         ? [{ type: "empty", id: "git-repo-empty", label: "No repositories found" }]
@@ -3984,7 +3993,7 @@ export default class GitHistory extends View {
             subline: r.branch || undefined,
             height: r.branch ? 42 : 31,
             selected: normPathStr(r.root) === selectedRoot,
-            dotColor: r.isDirty ? (t.working || t.accent || t.foreground) : (t.done || t.ansi2 || t.muted),
+            dotColor: r.isDirty ? p.signalRed : p.instrumentGreen,
             badge: (r.dirtyCount || 0) > 0 ? String(r.dirtyCount) : undefined,
             onSelect: (_e, cx) => this.selectRepo(r, cx),
           }));
@@ -4014,6 +4023,7 @@ export default class GitHistory extends View {
       this._cachedBranchState = { branches: this.branches, localBranches, remoteBranches };
     }
     const { localBranches, remoteBranches } = this._cachedBranchState;
+    const p = resolveEditorialPalette(t);
 
     const items = [
       {
@@ -4035,9 +4045,9 @@ export default class GitHistory extends View {
         items.push({
           type: "option",
           id: `git-branch-local-${br.name}`,
-          dotColor: br.isCurrent ? (t.accent || t.foreground) : undefined,
+          dotColor: br.isCurrent ? p.signalRed : undefined,
           label: br.name,
-          labelColor: br.isCurrent ? (t.accent || t.foreground) : t.foreground,
+          labelColor: br.isCurrent ? p.signalRedInk : p.inkPrimary,
           fontMedium: this.selectedBranch === br.name,
           rightText: br.shortHash,
           rightMono: true,
@@ -4055,7 +4065,7 @@ export default class GitHistory extends View {
           type: "option",
           id: `git-branch-remote-${br.name}`,
           label: br.name,
-          labelColor: t.muted,
+          labelColor: p.inkSecondary,
           fontMedium: this.selectedBranch === br.name,
           rightText: br.shortHash,
           rightMono: true,
@@ -4133,8 +4143,9 @@ export default class GitHistory extends View {
     }
 
     const t = theme();
-    const { dt, lanePalette } = getThemeBundle(t);
-    const mono = settings()?.font_family ?? "JetBrains Mono";
+    const { p, dt, lanePalette } = getThemeBundle(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const mono = fonts.mono;
     const isCompact = (this.panelWidth || 420) < 380;
 
     if (!this._cachedFilterState || this._cachedFilterState.commits !== this.commits || this._cachedFilterState.query !== this.searchQuery) {
@@ -4163,8 +4174,6 @@ export default class GitHistory extends View {
     const activeRepo = this.selectedRepo;
     const branchDisplay = this.selectedBranch === "__all__" ? "All Branches" : this.selectedBranch;
 
-    const p = resolveEditorialPalette(t);
-    const fonts = resolveEditorialFonts(settings?.());
     return v_flex()
       .id("git-history")
       .size_full()
@@ -4172,9 +4181,9 @@ export default class GitHistory extends View {
       .rounded(0)
       .overflow_hidden()
       .relative()
-      .bg(p.surface)
+      .bg(p.canvas)
       .border_l(1)
-      .border_color(p.borderHairline)
+      .border_color(p.line)
       .font_family(fonts.sans)
       .text_color(p.inkPrimary)
       .text_size(12.5)
@@ -4202,12 +4211,12 @@ export default class GitHistory extends View {
           .id("git-header")
           .h(44)
           .flex_none()
-          .px(14)
+          .px(12)
           .gap(8)
           .items_center()
           .justify_between()
           .border_b(1)
-          .border_color(p.borderHairline)
+          .border_color(p.line)
           .bg(p.canvas)
           .child(
             h_flex()
@@ -4215,16 +4224,16 @@ export default class GitHistory extends View {
               .min_w(0)
               .gap(7)
               .items_center()
-              .child(div().font_family(fonts.serif).text_size(17).text_color(p.inkPrimary).child("Git"))
-              .child(svg("mods/git-history/icons/git-branch.svg").size(12.5).flex_none().text_color(p.accent))
+              .child(div().font_family(fonts.sans).text_size(15).font_semibold().text_color(p.inkPrimary).child("Git"))
+              .child(svg("mods/git-history/icons/git-branch.svg").size(12.5).flex_none().text_color(p.inkSecondary))
               .child(
                 renderDropdownTrigger({
                   id: "git-repo-btn",
                   isOpen: this.showRepoMenu,
                   label: activeRepo ? activeRepo.name : "No repo",
-                  labelColor: t.foreground,
+                  labelColor: p.inkPrimary,
                   fontMedium: true,
-                  dotColor: activeRepo?.isDirty ? (t.working || t.accent || t.foreground) : undefined,
+                  dotColor: activeRepo?.isDirty ? p.signalRed : undefined,
                   chevronIcon: "mods/git-history/icons/chevron-down.svg",
                   maxW: 160,
                   t,
@@ -4241,7 +4250,7 @@ export default class GitHistory extends View {
                   id: "git-branch-btn",
                   isOpen: this.showBranchMenu,
                   label: branchDisplay,
-                  labelColor: this.selectedBranch === "__all__" ? t.muted : t.foreground,
+                  labelColor: this.selectedBranch === "__all__" ? p.inkSecondary : p.inkPrimary,
                   fontMedium: false,
                   chevronIcon: "mods/git-history/icons/chevron-down.svg",
                   maxW: 140,
@@ -4255,19 +4264,19 @@ export default class GitHistory extends View {
           .child(
             h_flex()
               .id("git-refresh-btn")
-              .h(22)
-              .w(22)
+              .h(24)
+              .w(24)
               .flex_none()
               .items_center()
               .justify_center()
-              .rounded(4)
+              .rounded(RADIUS_SM)
               .border_1()
-              .border_color(t.border)
-              .bg(t.raised)
+              .border_color(p.lineStrong)
+              .bg(p.surface)
               .text_size(11.5)
-              .text_color(t.muted)
+              .text_color(p.inkSecondary)
               .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
               .tooltip("Refresh git history")
               .on_click((_e, cx) => this.refresh(cx, { force: true }))
               .child("↻")
@@ -4279,45 +4288,45 @@ export default class GitHistory extends View {
           .id("git-search-bar")
           .flex_none()
           .px(8)
-          .py(5)
+          .py(6)
           .gap(5)
           .items_center()
           .border_b(1)
-          .border_color(t.border)
-          .bg(t.chrome)
+          .border_color(p.line)
+          .bg(p.canvas)
           .child(
             div()
               .flex_1()
               .min_w(0)
-              .h(24)
-              .px(7)
+              .h(26)
+              .px(8)
               .flex()
               .items_center()
-              .rounded(4)
+              .rounded(RADIUS_SM)
               .border_1()
-              .border_color(this.typingSearch ? (t.accent || t.border) : t.border)
-              .bg(t.raised)
+              .border_color(this.typingSearch ? p.lineInk : p.lineStrong)
+              .bg(p.surface)
               .cursor_text()
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-              .child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(t.foreground))
+              .child(Input.new(this.searchInput).h_full().text_size(11.5).text_color(p.inkPrimary))
           )
           .when(Boolean(this.searchQuery), (el) =>
             el.child(
               h_flex()
                 .id("git-search-clear")
-                .h(24)
-                .w(24)
+                .h(26)
+                .w(26)
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(4)
+                .rounded(RADIUS_SM)
                 .border_1()
-                .border_color(t.border)
-                .bg(t.raised)
+                .border_color(p.lineStrong)
+                .bg(p.surface)
                 .text_size(12.5)
-                .text_color(t.muted)
+                .text_color(p.inkSecondary)
                 .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
                 .tooltip("Clear search filter")
                 .on_click((_e, cx) => {
                   if (this.searchDebounceTask) {
@@ -4347,7 +4356,7 @@ export default class GitHistory extends View {
                   .id("git-graph-wrap")
                   .size_full()
                   .relative()
-                  .bg(t.chrome)
+                  .bg(p.canvas)
                   .when(listCount > 0, (wrap) =>
                     wrap
                       .child(
@@ -4364,7 +4373,7 @@ export default class GitHistory extends View {
                                 const rowLayout = rowByHash.get(c.hash) || null;
                                 const isSel = c.hash === this.selectedCommitHash;
                                 items.push(
-                                  this.renderCommitRow(c, rowLayout, graphWidth, lanePalette, t, mono, isSel, isCompact)
+                                  this.renderCommitRow(c, rowLayout, graphWidth, lanePalette, p, mono, isSel, isCompact)
                                 );
                               } else {
                                 items.push(
@@ -4375,14 +4384,14 @@ export default class GitHistory extends View {
                                     .px(12)
                                     .items_center()
                                     .justify_center()
-                                    .bg(t.raised)
+                                    .bg(p.surface)
                                     .border_t(1)
-                                    .border_color(t.border)
+                                    .border_color(p.line)
                                     .cursor_pointer()
-                                    .hover((s) => s.bg(t.hover))
+                                    .hover((s) => s.bg(p.recessed))
                                     .text_size(11)
                                     .font_medium()
-                                    .text_color(t.accent || t.foreground)
+                                    .text_color(p.inkPrimary)
                                     .child(this.loadingMore ? "Loading older commits…" : `Load older commits (+${COMMIT_PAGE_SIZE})`)
                                 );
                               }
@@ -4406,7 +4415,7 @@ export default class GitHistory extends View {
                         .child(
                           div()
                             .text_size(11.5)
-                            .text_color(this.error ? dt.del : t.dim)
+                            .text_color(this.error ? p.signalRedInk : p.inkMuted)
                             .child(
                               this.error
                                 ? this.error
@@ -4431,22 +4440,22 @@ export default class GitHistory extends View {
                   .size_full()
                   .min_h(0)
                   .border_t(1)
-                  .border_color(t.border)
-                  .bg(t.chrome)
+                  .border_color(p.line)
+                  .bg(p.canvas)
                   .when(Boolean(this.selectedCommit), (det) => {
                     const c = this.selectedCommit;
-                    const pLabels = (c.parents || []).map((p) => p.slice(0, 7));
+                    const pLabels = (c.parents || []).map((ph) => ph.slice(0, 7));
                     return det
                       .child(
                         v_flex()
                           .id("git-commit-meta")
                           .flex_none()
                           .px(8)
-                          .py(5)
+                          .py(6)
                           .gap(3)
                           .border_b(1)
-                          .border_color(t.border)
-                          .bg(t.raised)
+                          .border_color(p.line)
+                          .bg(p.canvas)
                           .child(
                             h_flex()
                               .w_full()
@@ -4464,26 +4473,30 @@ export default class GitHistory extends View {
                                       .flex_none()
                                       .px(5)
                                       .py(0.5)
-                                      .rounded(4)
-                                      .bg(t.chrome)
+                                      .rounded(RADIUS_XS)
+                                      .bg(p.recessed)
                                       .border_1()
-                                      .border_color(t.border)
+                                      .border_color(p.line)
                                       .font_family(mono)
                                       .text_size(10)
-                                      .text_color(t.accent || t.foreground)
+                                      .text_color(p.signalRedInk)
                                       .child(c.shortHash)
                                   )
                                   .child(
-                                    div()
+                                    h_flex()
                                       .flex_1()
                                       .min_w(0)
-                                      .truncate()
+                                      .gap(6)
+                                      .items_center()
                                       .text_size(10)
-                                      .text_color(t.dim)
+                                      .text_color(p.inkMuted)
+                                      .child(div().truncate().text_color(p.inkSecondary).child(c.author || "unknown"))
+                                      .child(div().flex_none().child(formatRelativeTime(c.timestamp)))
                                       .child(
-                                        `${c.author || "unknown"} · ${formatRelativeTime(c.timestamp)} · ${
-                                          pLabels.length > 0 ? `parent ${pLabels.join(" ")}` : "root"
-                                        }`
+                                        div()
+                                          .flex_none()
+                                          .font_family(mono)
+                                          .child(pLabels.length > 0 ? `parent ${pLabels.join(" ")}` : "root")
                                       )
                                   )
                               )
@@ -4492,12 +4505,13 @@ export default class GitHistory extends View {
                                   .flex_none()
                                   .px(5)
                                   .py(0.5)
-                                  .rounded(4)
-                                  .bg(t.chrome)
+                                  .rounded(RADIUS_XS)
+                                  .bg(p.recessed)
                                   .border_1()
-                                  .border_color(t.border)
+                                  .border_color(p.line)
+                                  .font_family(mono)
                                   .text_size(9.5)
-                                  .text_color(t.muted)
+                                  .text_color(p.inkSecondary)
                                   .child(`${this.commitFiles.length} files`)
                               )
                           )
@@ -4507,7 +4521,7 @@ export default class GitHistory extends View {
                               .truncate()
                               .text_size(11.5)
                               .font_semibold()
-                              .text_color(t.foreground)
+                              .text_color(p.inkPrimary)
                               .child(c.subject || "(no message)")
                           )
                       )
@@ -4532,7 +4546,7 @@ export default class GitHistory extends View {
                                       const f = this.commitFiles[i];
                                       const fk = makeCommitFileKey(c, f);
                                       rows.push(
-                                        this.renderCommitFileRow(f, i, c, t, dt, fk === this.selectedFileKey)
+                                        this.renderCommitFileRow(f, i, c, t, p, dt, mono, fk === this.selectedFileKey)
                                       );
                                     }
                                     return rows;
@@ -4549,7 +4563,7 @@ export default class GitHistory extends View {
                               div()
                                 .p(10)
                                 .text_size(11.5)
-                                .text_color(t.dim)
+                                .text_color(p.inkMuted)
                                 .child(
                                   this.loadingCommitFiles
                                     ? "Loading changed files…"
@@ -4568,7 +4582,7 @@ export default class GitHistory extends View {
                         .child(
                           div()
                             .text_size(11.5)
-                            .text_color(t.dim)
+                            .text_color(p.inkMuted)
                             .child("Select a commit above to inspect modified files")
                         )
                     )

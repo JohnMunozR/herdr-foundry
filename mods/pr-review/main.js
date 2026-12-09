@@ -6,7 +6,14 @@ import {
   spaces, panes, focused, agents, terminals, exec,
   theme, settings, notify, hc, run, layout, props, shared, setShared, window,
 } from "herdr";
-import { resolveEditorialPalette, resolveEditorialFonts } from "./editorial-ui.js";
+import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  resolveEditorialFonts,
+  withHexAlpha,
+} from "./editorial-ui.js";
 import {
   READ_GIT_FLAGS,
   MAX_CONTEXT_SOURCE_BYTES,
@@ -152,31 +159,24 @@ function writeNotesList(pairKey, notes) {
 
 // --- Color & Theme Helpers ---
 
-function hexWithAlpha(hex, alphaHex) {
-  if (typeof hex !== "string" || !hex.startsWith("#")) return hex;
-  if (hex.length === 7) return `${hex}${alphaHex}`;
-  if (hex.length === 9) return `${hex.slice(0, 7)}${alphaHex}`;
-  return hex;
-}
-
-function resolveThemeColorKey(colorKey, t) {
+function resolveThemeColorKey(colorKey, p) {
   const map = {
-    accent: t.accent,
-    yellow: t.yellow || t.warning || t.accent,
-    cyan: t.cyan || t.accent,
-    green: t.green || t.diff_add || t.accent,
-    red: t.red || t.diff_del || t.error,
-    magenta: t.magenta || t.accent,
-    muted: t.muted || t.dim,
+    accent: p.signalRedInk,
+    yellow: p.inkSecondary,
+    cyan: p.inkSecondary,
+    green: p.instrumentGreenInk,
+    red: p.signalRedInk,
+    magenta: p.inkSecondary,
+    muted: p.inkMuted,
   };
-  return map[colorKey] || t.muted || t.foreground;
+  return map[colorKey] || p.inkSecondary;
 }
 
-function statusBadgeColor(status, t) {
-  if (status === "A") return t.green || t.diff_add || t.accent;
-  if (status === "D") return t.red || t.diff_del || t.error;
-  if (status === "R" || status === "C") return t.cyan || t.accent;
-  return t.yellow || t.warning || t.accent;
+function statusBadgeColor(status, p) {
+  if (status === "A") return p.instrumentGreenInk;
+  if (status === "D") return p.signalRedInk;
+  if (status === "R" || status === "C") return p.inkSecondary;
+  return p.inkPrimary;
 }
 
 // --- Bounded Git Execution ---
@@ -1258,7 +1258,9 @@ export default class PrReview extends View {
     if (!isPrPanelVisible(layout())) return div();
 
     const t = theme();
-    const monoFont = settings()?.font_family || "monospace";
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const monoFont = fonts.mono;
     const ctx = this.getSessionContext();
     const desiredKey = `${ctx.spaceId}|${ctx.workspaceFolder}|${ctx.on || ""}`;
 
@@ -1284,29 +1286,28 @@ export default class PrReview extends View {
       notesByFile.set(n.file, (notesByFile.get(n.file) || 0) + 1);
     }
 
-    const p = resolveEditorialPalette(t);
-    const fonts = resolveEditorialFonts(settings?.());
+    const allReviewed = progress.reviewed === progress.total && progress.total > 0;
     const header = h_flex()
       .id("pr-panel-header")
       .h(44)
-      .px(14)
+      .px(12)
       .gap(8)
       .flex_none()
       .items_center()
       .bg(p.canvas)
       .border_b(1)
-      .border_color(p.borderHairline)
-      .child(svg(ICON_PR).size(13).flex_none().text_color(p.accent))
-      .child(div().font_family(fonts.serif).text_size(17).text_color(p.inkPrimary).child("PR Review"))
+      .border_color(p.line)
+      .child(svg(ICON_PR).size(13).flex_none().text_color(p.inkSecondary))
+      .child(div().font_family(fonts.sans).text_size(15).font_semibold().text_color(p.inkPrimary).child("PR Review"))
       .when(Boolean(this.repoName), (el) =>
         el.child(
           div()
-            .px(7)
+            .px(6)
             .py(1)
-            .rounded_full()
-            .bg(p.elevated)
+            .rounded(RADIUS_XS)
+            .bg(p.recessed)
             .border_1()
-            .border_color(p.borderHairline)
+            .border_color(p.line)
             .font_family(fonts.mono)
             .text_size(10)
             .text_color(p.inkSecondary)
@@ -1324,15 +1325,15 @@ export default class PrReview extends View {
             .flex_none()
             .child(
               div()
-                .px(7)
+                .px(6)
                 .py(1)
-                .rounded_full()
+                .rounded(RADIUS_XS)
                 .border_1()
-                .border_color(progress.reviewed === progress.total && progress.total > 0 ? p.accentBorder : p.borderHairline)
-                .bg(progress.reviewed === progress.total && progress.total > 0 ? p.accentSoft : p.elevated)
+                .border_color(allReviewed ? p.instrumentGreenLine : p.line)
+                .bg(allReviewed ? p.instrumentGreenSoft : p.recessed)
                 .font_family(fonts.mono)
                 .text_size(10)
-                .text_color(progress.reviewed === progress.total && progress.total > 0 ? p.accent : p.inkSecondary)
+                .text_color(allReviewed ? p.instrumentGreenInk : p.inkSecondary)
                 .child(`${progress.reviewed}/${progress.total} ✓`)
             )
         )
@@ -1342,19 +1343,20 @@ export default class PrReview extends View {
           .id("pr-fetch-btn")
           .h(24)
           .px(9)
-          .rounded_full()
+          .rounded(RADIUS_SM)
           .border_1()
-          .border_color(p.borderHairline)
-          .bg(p.elevated)
+          .border_color(this.fetching ? p.signalRedLine : p.lineStrong)
+          .bg(this.fetching ? p.signalRedSoft : p.surface)
           .items_center()
           .cursor_pointer()
-          .hover((s) => s.bg(p.hover).border_color(p.borderStrong))
+          .hover((s) => s.border_color(p.lineInk).bg(p.surface))
           .on_click((_e, clickCx) => this.fetchRemotes(clickCx))
           .child(
             div()
-              .font_family(fonts.mono)
-              .text_size(10)
-              .text_color(this.fetching ? p.accent : p.inkPrimary)
+              .font_family(fonts.sans)
+              .text_size(11)
+              .font_medium()
+              .text_color(this.fetching ? p.signalRedInk : p.inkPrimary)
               .child(this.fetching ? "Fetching…" : "Fetch")
           )
       )
@@ -1363,11 +1365,14 @@ export default class PrReview extends View {
           .id("pr-refresh-btn")
           .w(24)
           .h(24)
-          .rounded_full()
+          .rounded(RADIUS_SM)
+          .border_1()
+          .border_color(p.lineStrong)
+          .bg(p.surface)
           .items_center()
           .justify_center()
           .cursor_pointer()
-          .hover((s) => s.bg(p.hover))
+          .hover((s) => s.border_color(p.lineInk).bg(p.surface))
           .on_click((_e, clickCx) => this.loadRepoAndBranches(clickCx, { force: true }))
           .child(div().text_size(12).text_color(p.inkSecondary).child("↻"))
       );
@@ -1378,21 +1383,22 @@ export default class PrReview extends View {
       .py(8)
       .gap(6)
       .flex_none()
+      .bg(p.canvas)
       .border_b(1)
-      .border_color(t.border)
+      .border_color(p.line)
       .child(
         h_flex()
           .gap(6)
           .items_center()
-          .child(div().w(34).flex_none().text_size(10.5).text_color(t.muted).child("PR"))
+          .child(div().w(34).flex_none().text_size(10.5).text_color(p.inkMuted).child("PR"))
           .child(
             renderDropdownTrigger({
               id: "pr-head-trigger",
               isOpen: this.openDropdown === "pr",
               label: this.prRef || "Select PR branch…",
-              labelColor: this.prRef ? t.foreground : t.dim,
+              labelColor: this.prRef ? p.inkPrimary : p.inkMuted,
               leftIcon: ICON_BRANCH,
-              leftIconColor: t.accent,
+              leftIconColor: p.signalRedInk,
               chevronIcon: ICON_CHEVRON,
               flex1: true,
               t,
@@ -1404,15 +1410,15 @@ export default class PrReview extends View {
         h_flex()
           .gap(6)
           .items_center()
-          .child(div().w(34).flex_none().text_size(10.5).text_color(t.muted).child("Base"))
+          .child(div().w(34).flex_none().text_size(10.5).text_color(p.inkMuted).child("Base"))
           .child(
             renderDropdownTrigger({
               id: "pr-base-trigger",
               isOpen: this.openDropdown === "base",
               label: this.baseRef || "Select base branch…",
-              labelColor: this.baseRef ? t.foreground : t.dim,
+              labelColor: this.baseRef ? p.inkPrimary : p.inkMuted,
               leftIcon: ICON_COMPARE,
-              leftIconColor: t.muted,
+              leftIconColor: p.inkMuted,
               chevronIcon: ICON_CHEVRON,
               flex1: true,
               t,
@@ -1424,42 +1430,53 @@ export default class PrReview extends View {
               .id("pr-swap-btn")
               .w(24)
               .h(24)
-              .rounded(4)
+              .rounded(RADIUS_SM)
               .border_1()
-              .border_color(t.border)
-              .bg(t.raised || t.background)
+              .border_color(p.lineStrong)
+              .bg(p.surface)
               .items_center()
               .justify_center()
               .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
+              .hover((s) => s.border_color(p.lineInk).bg(p.surface))
               .on_click((_e, clickCx) => this.swapBranches(clickCx))
-              .child(div().text_size(11).text_color(t.muted).child("⇄"))
+              .child(div().text_size(11).text_color(p.inkSecondary).child("⇄"))
           )
       )
       .when(Boolean(this.mergeBase || stats.count > 0), (el) =>
         el.child(
           h_flex()
-            .gap(6)
+            .gap(8)
             .items_center()
             .pt(2)
             .child(
-              div()
+              h_flex()
                 .flex_1()
                 .min_w(0)
-                .truncate()
-                .font_family(monoFont)
-                .text_size(10)
-                .text_color(t.dim)
-                .child(
-                  this.mergeBase
-                    ? `${this.commitCount} ${this.commitCount === 1 ? "commit" : "commits"} · base ${this.mergeBase.slice(0, 7)}`
-                    : ""
+                .gap(8)
+                .items_center()
+                .when(Boolean(this.mergeBase), (mEl) =>
+                  mEl
+                    .child(
+                      div()
+                        .font_family(monoFont)
+                        .text_size(10)
+                        .text_color(p.inkSecondary)
+                        .child(`${this.commitCount} ${this.commitCount === 1 ? "commit" : "commits"}`)
+                    )
+                    .child(
+                      div()
+                        .font_family(monoFont)
+                        .text_size(10)
+                        .text_color(p.inkMuted)
+                        .truncate()
+                        .child(`base ${this.mergeBase.slice(0, 7)}`)
+                    )
                 )
             )
             .when(stats.count > 0, (sEl) =>
               sEl
-                .child(div().font_family(monoFont).text_size(10.5).text_color(t.green || t.diff_add).child(`+${stats.add}`))
-                .child(div().font_family(monoFont).text_size(10.5).text_color(t.red || t.diff_del).child(`-${stats.del}`))
+                .child(div().font_family(monoFont).text_size(10.5).text_color(p.instrumentGreenInk).child(`+${stats.add}`))
+                .child(div().font_family(monoFont).text_size(10.5).text_color(p.signalRedInk).child(`-${stats.del}`))
             )
         )
       );
@@ -1473,14 +1490,14 @@ export default class PrReview extends View {
         .justify_center()
         .px(16)
         .gap(6)
-        .child(div().text_size(12).text_color(t.muted).child("No Git repository detected"))
-        .child(div().text_size(11).text_color(t.dim).child("Open a project folder to compare PR branches."));
+        .child(div().text_size(12).text_color(p.inkSecondary).child("No Git repository detected"))
+        .child(div().text_size(11).text_color(p.inkMuted).child("Open a project folder to compare PR branches."));
     } else if (this.loading && this.files.length === 0) {
       bodyNode = v_flex()
         .flex_1()
         .items_center()
         .justify_center()
-        .child(div().text_size(11.5).text_color(t.muted).child("Loading PR comparison…"));
+        .child(div().text_size(11.5).text_color(p.inkMuted).child("Loading PR comparison…"));
     } else if (this.error) {
       bodyNode = v_flex()
         .flex_1()
@@ -1488,7 +1505,7 @@ export default class PrReview extends View {
         .justify_center()
         .px(16)
         .gap(8)
-        .child(div().text_size(11.5).text_color(t.red || t.error).child(this.error));
+        .child(div().text_size(11.5).text_color(p.signalRedInk).child(this.error));
     } else if (!this.prRef) {
       bodyNode = v_flex()
         .flex_1()
@@ -1496,22 +1513,22 @@ export default class PrReview extends View {
         .justify_center()
         .px(16)
         .gap(6)
-        .child(div().text_size(12).text_color(t.foreground).child("Select a PR branch"))
-        .child(div().text_size(11).text_color(t.dim).child("Pick a local or remote branch above to inspect changes without checkout."));
+        .child(div().text_size(12).text_color(p.inkPrimary).child("Select a PR branch"))
+        .child(div().text_size(11).text_color(p.inkMuted).child("Pick a local or remote branch above to inspect changes without checkout."));
     } else if (this.prRef === this.baseRef) {
       bodyNode = v_flex()
         .flex_1()
         .items_center()
         .justify_center()
         .px(16)
-        .child(div().text_size(11.5).text_color(t.muted).child("PR branch and base branch are identical."));
+        .child(div().text_size(11.5).text_color(p.inkMuted).child("PR branch and base branch are identical."));
     } else if (this.files.length === 0) {
       bodyNode = v_flex()
         .flex_1()
         .items_center()
         .justify_center()
         .px(16)
-        .child(div().text_size(11.5).text_color(t.muted).child(`No changes in ${this.prRef} vs ${this.baseRef}.`));
+        .child(div().text_size(11.5).text_color(p.inkMuted).child(`No changes in ${this.prRef} vs ${this.baseRef}.`));
     } else {
       bodyNode = div()
         .id("pr-files-list-wrap")
@@ -1526,6 +1543,8 @@ export default class PrReview extends View {
             .overflow_y_scroll()
             .track_scroll(this.filesScroll)
             .py(4)
+            .px(4)
+            .gap(1)
             .children(
               this.files.map((file, idx) => {
                 const isReviewed = Boolean(reviewedMap[file.path]?.reviewed);
@@ -1540,10 +1559,11 @@ export default class PrReview extends View {
                   .h(28)
                   .px(8)
                   .gap(6)
+                  .rounded(RADIUS_SM)
                   .items_center()
                   .cursor_pointer()
-                  .bg(isSelected ? (t.selected || t.hover) : "transparent")
-                  .hover((s) => s.bg(t.hover))
+                  .when(isSelected, (el) => el.bg(p.recessed))
+                  .hover((s) => s.bg(p.recessed))
                   .on_click((_e, clickCx) => this.openPrViewerTab(file, clickCx))
                   .child(
                     h_flex()
@@ -1551,10 +1571,10 @@ export default class PrReview extends View {
                       .w(15)
                       .h(15)
                       .flex_none()
-                      .rounded(3)
+                      .rounded(RADIUS_XS)
                       .border_1()
-                      .border_color(isReviewed ? (t.green || t.accent) : t.border)
-                      .bg(isReviewed ? hexWithAlpha(t.green || t.accent, "2a") : "transparent")
+                      .border_color(isReviewed ? p.instrumentGreen : p.lineStrong)
+                      .bg(isReviewed ? p.instrumentGreen : p.surface)
                       .items_center()
                       .justify_center()
                       .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
@@ -1563,7 +1583,7 @@ export default class PrReview extends View {
                         this.toggleFileReviewedInPanel(file, clickCx);
                       })
                       .when(isReviewed, (cEl) =>
-                        cEl.child(div().text_size(9.5).font_bold().text_color(t.green || t.accent).child("✓"))
+                        cEl.child(div().text_size(9.5).font_bold().text_color(p.accentForeground).child("✓"))
                       )
                   )
                   .child(
@@ -1573,14 +1593,14 @@ export default class PrReview extends View {
                       .font_family(monoFont)
                       .text_size(10.5)
                       .font_semibold()
-                      .text_color(statusBadgeColor(file.status, t))
+                      .text_color(statusBadgeColor(file.status, p))
                       .child(file.status)
                   )
                   .child(
                     svg(iconSpec.path)
                       .size(13)
                       .flex_none()
-                      .text_color(resolveThemeColorKey(iconSpec.colorKey, t))
+                      .text_color(resolveThemeColorKey(iconSpec.colorKey, p))
                   )
                   .child(
                     h_flex()
@@ -1591,7 +1611,7 @@ export default class PrReview extends View {
                       .child(
                         div()
                           .text_size(11.5)
-                          .text_color(isReviewed ? t.muted : t.foreground)
+                          .text_color(isReviewed ? p.inkMuted : p.inkPrimary)
                           .truncate()
                           .child(fileName)
                       )
@@ -1601,7 +1621,7 @@ export default class PrReview extends View {
                             .flex_1()
                             .min_w(0)
                             .text_size(10.5)
-                            .text_color(t.dim)
+                            .text_color(p.inkMuted)
                             .truncate()
                             .child(dirName)
                         )
@@ -1613,24 +1633,26 @@ export default class PrReview extends View {
                         .px(4)
                         .py(0.5)
                         .gap(2)
-                        .rounded(3)
-                        .bg(hexWithAlpha(t.accent, "24"))
+                        .rounded(RADIUS_XS)
+                        .bg(p.signalRedSoft)
+                        .border_1()
+                        .border_color(p.signalRedLine)
                         .items_center()
                         .flex_none()
-                        .child(svg(ICON_COMMENT).size(9.5).text_color(t.accent))
-                        .child(div().text_size(9.5).text_color(t.accent).child(String(noteCount)))
+                        .child(svg(ICON_COMMENT).size(9.5).text_color(p.signalRedInk))
+                        .child(div().font_family(monoFont).text_size(9.5).text_color(p.signalRedInk).child(String(noteCount)))
                     )
                   )
                   .when(file.binary, (bEl) =>
-                    bEl.child(div().text_size(10).text_color(t.dim).flex_none().child("bin"))
+                    bEl.child(div().font_family(monoFont).text_size(10).text_color(p.inkMuted).flex_none().child("Bin"))
                   )
                   .when(!file.binary, (sEl) =>
                     sEl
                       .when(file.add > 0, (aEl) =>
-                        aEl.child(div().font_family(monoFont).text_size(10).text_color(t.green || t.diff_add).flex_none().child(`+${file.add}`))
+                        aEl.child(div().font_family(monoFont).text_size(10).text_color(p.instrumentGreenInk).flex_none().child(`+${file.add}`))
                       )
                       .when(file.del > 0, (dEl) =>
-                        dEl.child(div().font_family(monoFont).text_size(10).text_color(t.red || t.diff_del).flex_none().child(`-${file.del}`))
+                        dEl.child(div().font_family(monoFont).text_size(10).text_color(p.signalRedInk).flex_none().child(`-${file.del}`))
                       )
                   );
               })
@@ -1644,23 +1666,23 @@ export default class PrReview extends View {
       .id("pr-notes-drawer")
       .flex_none()
       .border_t(1)
-      .border_color(t.border)
-      .bg(t.chrome || t.background)
+      .border_color(p.line)
+      .bg(p.canvas)
       .child(
         h_flex()
-          .h(28)
+          .h(32)
           .px(10)
           .gap(6)
           .items_center()
           .border_b(notes.length > 0 ? 1 : 0)
-          .border_color(t.border)
-          .child(svg(ICON_COMMENT).size(11).text_color(notes.length > 0 ? t.accent : t.muted))
+          .border_color(p.line)
+          .child(svg(ICON_COMMENT).size(11).text_color(notes.length > 0 ? p.signalRedInk : p.inkMuted))
           .child(
             div()
               .flex_1()
               .text_size(11)
               .font_semibold()
-              .text_color(t.foreground)
+              .text_color(p.inkPrimary)
               .child(`Notes (${notes.length})`)
           )
           .when(notes.length > 0, (el) =>
@@ -1668,44 +1690,47 @@ export default class PrReview extends View {
               .child(
                 div()
                   .id("pr-notes-clear")
-                  .px(5)
-                  .py(1)
-                  .rounded(3)
+                  .px(6)
+                  .py(2)
+                  .rounded(RADIUS_SM)
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
+                  .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                   .text_size(10.5)
-                  .text_color(t.muted)
+                  .text_color(p.inkSecondary)
                   .on_click((_e, clickCx) => this.clearAllNotes(pairKey, clickCx))
                   .child("Clear")
               )
               .child(
                 h_flex()
                   .id("pr-notes-copy")
-                  .h(20)
-                  .px(6)
-                  .rounded(4)
+                  .h(22)
+                  .px(7)
+                  .rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(t.border)
-                  .bg(t.raised || t.background)
+                  .border_color(p.lineStrong)
+                  .bg(p.surface)
                   .items_center()
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
+                  .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                   .on_click((_e, clickCx) => this.copyNotesMarkdown(clickCx))
-                  .child(div().text_size(10).text_color(t.foreground).child("Copy MD"))
+                  .child(div().text_size(10.5).font_medium().text_color(p.inkPrimary).child("Copy MD"))
               )
               .child(
                 h_flex()
                   .id("pr-notes-send")
-                  .h(20)
-                  .px(6)
+                  .h(22)
+                  .px(8)
                   .gap(4)
-                  .rounded(4)
-                  .bg(t.accent)
+                  .rounded(RADIUS_SM)
+                  .border_1()
+                  .border_color(p.signalRed)
+                  .bg(p.signalRed)
                   .items_center()
                   .cursor_pointer()
+                  .hover((s) => s.opacity(0.92))
                   .on_click((_e, clickCx) => this.sendNotesToAgent(clickCx))
-                  .child(svg(ICON_SEND).size(10).text_color(t.background))
-                  .child(div().text_size(10).font_medium().text_color(t.background).child(this.sendingReview ? "Sending…" : "Send"))
+                  .child(svg(ICON_SEND).size(10).text_color(p.accentForeground))
+                  .child(div().text_size(10.5).font_semibold().text_color(p.accentForeground).child(this.sendingReview ? "Sending…" : "Send"))
               )
           )
       )
@@ -1733,7 +1758,7 @@ export default class PrReview extends View {
                       .gap(6)
                       .items_center()
                       .cursor_pointer()
-                      .hover((s) => s.bg(t.hover))
+                      .hover((s) => s.bg(p.recessed))
                       .on_click((_e, clickCx) => {
                         const targetFile = this.files.find((f) => f.path === note.file);
                         if (targetFile) {
@@ -1754,14 +1779,14 @@ export default class PrReview extends View {
                             div()
                               .font_family(monoFont)
                               .text_size(10)
-                              .text_color(t.accent)
+                              .text_color(p.signalRedInk)
                               .truncate()
                               .child(`${basenamePath(note.file)}:${note.line}${note.side === "old" ? " (old)" : ""}`)
                           )
                           .child(
                             div()
                               .text_size(11)
-                              .text_color(t.foreground)
+                              .text_color(p.inkPrimary)
                               .truncate()
                               .child(note.text)
                           )
@@ -1772,16 +1797,16 @@ export default class PrReview extends View {
                           .w(18)
                           .h(18)
                           .flex_none()
-                          .rounded(3)
+                          .rounded(RADIUS_XS)
                           .items_center()
                           .justify_center()
-                          .hover((s) => s.bg(t.hover))
+                          .hover((s) => s.bg(p.recessed))
                           .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                           .on_click((_e, clickCx) => {
                             clickCx.stop_propagation();
                             this.deleteNoteByKey(pairKey, noteKey, clickCx);
                           })
-                          .child(svg(ICON_TRASH).size(10).text_color(t.muted))
+                          .child(svg(ICON_TRASH).size(10).text_color(p.inkMuted))
                       );
                   })
                 )
@@ -1841,7 +1866,8 @@ export default class PrReview extends View {
       .id("pr-review-panel")
       .relative()
       .size_full()
-      .bg(t.background)
+      .font_family(fonts.sans)
+      .bg(p.canvas)
       .on_size_change((size, resizeCx) => {
         if (size?.width && Math.abs(size.width - this.panelWidth) > 8) {
           this.panelWidth = size.width;
@@ -1861,7 +1887,9 @@ export default class PrReview extends View {
 
   renderViewer(cx) {
     const t = theme();
-    const monoFont = settings()?.font_family || "monospace";
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const monoFont = fonts.mono;
     const ctx = this.getSessionContext();
     const diff = readActiveDiff(ctx.spaceId);
 
@@ -1874,10 +1902,11 @@ export default class PrReview extends View {
       return v_flex()
         .id("pr-review-tab-empty")
         .size_full()
-        .bg(t.background)
+        .font_family(fonts.sans)
+        .bg(p.surface)
         .items_center()
         .justify_center()
-        .child(div().text_size(12).text_color(t.muted).child("Select a file from the PR Review panel to inspect its diff."));
+        .child(div().text_size(12).text_color(p.inkMuted).child("Select a file from the PR Review panel to inspect its diff."));
     }
 
     const file = diff.openFile;
@@ -1921,23 +1950,23 @@ export default class PrReview extends View {
     // Top Review Bar
     const topBar = h_flex()
       .id("pr-diff-bar")
-      .h(38)
+      .h(36)
       .px(12)
       .gap(8)
       .flex_none()
       .items_center()
       .border_b(1)
-      .border_color(t.border)
-      .bg(t.chrome || t.background)
+      .border_color(p.line)
+      .bg(p.canvas)
       .child(
         div()
           .font_family(monoFont)
           .text_size(11)
           .font_semibold()
-          .text_color(statusBadgeColor(file.status, t))
+          .text_color(statusBadgeColor(file.status, p))
           .child(file.status)
       )
-      .child(svg(iconSpec.path).size(14).flex_none().text_color(resolveThemeColorKey(iconSpec.colorKey, t)))
+      .child(svg(iconSpec.path).size(14).flex_none().text_color(resolveThemeColorKey(iconSpec.colorKey, p)))
       .child(
         div()
           .flex_1()
@@ -1945,25 +1974,25 @@ export default class PrReview extends View {
           .truncate()
           .font_family(monoFont)
           .text_size(12)
-          .text_color(t.foreground)
+          .text_color(p.inkPrimary)
           .child(file.displayPath || file.path)
       )
       .when(!file.binary, (el) =>
         el
-          .child(div().font_family(monoFont).text_size(11).text_color(t.green || t.diff_add).child(`+${file.add}`))
-          .child(div().font_family(monoFont).text_size(11).text_color(t.red || t.diff_del).child(`-${file.del}`))
+          .child(div().font_family(monoFont).text_size(11).text_color(p.instrumentGreenInk).child(`+${file.add}`))
+          .child(div().font_family(monoFont).text_size(11).text_color(p.signalRedInk).child(`-${file.del}`))
       )
       .child(
         div()
           .px(6)
           .py(2)
-          .rounded(4)
-          .bg(t.raised || t.background)
+          .rounded(RADIUS_XS)
+          .bg(p.recessed)
           .border_1()
-          .border_color(t.border)
+          .border_color(p.line)
           .font_family(monoFont)
           .text_size(10.5)
-          .text_color(t.muted)
+          .text_color(p.inkSecondary)
           .max_w(220)
           .truncate()
           .child(`${diff.prRef} vs ${diff.baseRef}`)
@@ -1976,51 +2005,56 @@ export default class PrReview extends View {
             .child(
               h_flex()
                 .id("pr-prev-file")
-                .w(22)
-                .h(22)
-                .rounded(4)
+                .w(24)
+                .h(24)
+                .rounded(RADIUS_SM)
                 .border_1()
-                .border_color(t.border)
+                .border_color(p.lineStrong)
+                .bg(p.surface)
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
+                .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                 .on_click((_e, clickCx) => this.stepViewerFile(diff, -1, clickCx))
-                .child(div().text_size(11).text_color(t.foreground).child("←"))
+                .child(div().text_size(11).text_color(p.inkPrimary).child("←"))
             )
             .child(
               div()
                 .px(4)
                 .font_family(monoFont)
                 .text_size(10.5)
-                .text_color(t.muted)
+                .text_color(p.inkMuted)
                 .child(`${fileIdx + 1}/${files.length}`)
             )
             .child(
               h_flex()
                 .id("pr-next-file")
-                .w(22)
-                .h(22)
-                .rounded(4)
+                .w(24)
+                .h(24)
+                .rounded(RADIUS_SM)
                 .border_1()
-                .border_color(t.border)
+                .border_color(p.lineStrong)
+                .bg(p.surface)
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
+                .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                 .on_click((_e, clickCx) => this.stepViewerFile(diff, 1, clickCx))
-                .child(div().text_size(11).text_color(t.foreground).child("→"))
+                .child(div().text_size(11).text_color(p.inkPrimary).child("→"))
             )
         )
       )
       .child(
         div()
-          .px(5)
+          .px(6)
           .py(1)
-          .rounded(4)
-          .bg(t.raised || t.background)
+          .rounded(RADIUS_XS)
+          .bg(p.recessed)
+          .border_1()
+          .border_color(p.line)
+          .font_family(monoFont)
           .text_size(10.5)
-          .text_color(t.muted)
+          .text_color(p.inkSecondary)
           .child(`${progress.reviewed}/${progress.total} ✓`)
       )
       .when(isMdFile, (el) =>
@@ -2040,34 +2074,39 @@ export default class PrReview extends View {
           .id("pr-viewer-reload")
           .w(24)
           .h(24)
-          .rounded(4)
+          .rounded(RADIUS_SM)
           .border_1()
-          .border_color(t.border)
+          .border_color(p.lineStrong)
+          .bg(p.surface)
           .items_center()
           .justify_center()
           .cursor_pointer()
-          .hover((s) => s.bg(t.hover))
+          .hover((s) => s.border_color(p.lineInk).bg(p.surface))
           .on_click((_e, clickCx) => this.loadViewerDiffNow(diff, clickCx))
-          .child(div().text_size(12).text_color(t.muted).child("↻"))
+          .child(div().text_size(12).text_color(p.inkSecondary).child("↻"))
       )
       .child(
         h_flex()
           .id("pr-diff-viewed-btn")
           .h(24)
-          .px(8)
-          .rounded(5)
+          .px(9)
+          .gap(5)
+          .rounded(RADIUS_SM)
           .border_1()
-          .border_color(isReviewed ? (t.green || t.accent) : t.border)
-          .bg(isReviewed ? hexWithAlpha(t.green || t.accent, "2a") : (t.raised || t.background))
+          .border_color(isReviewed ? p.instrumentGreen : p.lineStrong)
+          .bg(isReviewed ? p.instrumentGreen : p.surface)
           .items_center()
           .cursor_pointer()
-          .hover((s) => s.bg(isReviewed ? hexWithAlpha(t.green || t.accent, "38") : t.hover))
+          .hover((s) => isReviewed ? s.opacity(0.92) : s.border_color(p.lineInk).bg(p.surface))
           .on_click((_e, clickCx) => this.toggleViewerFileReviewed(diff, clickCx))
+          .when(!isReviewed, (dEl) =>
+            dEl.child(div().w(6).h(6).rounded_full().bg(p.instrumentGreen).flex_shrink_0())
+          )
           .child(
             div()
               .text_size(11)
-              .font_medium()
-              .text_color(isReviewed ? (t.green || t.accent) : t.foreground)
+              .font_semibold()
+              .text_color(isReviewed ? p.accentForeground : p.inkPrimary)
               .child(isReviewed ? "Approved ✓" : "Approve")
           )
       );
@@ -2092,26 +2131,26 @@ export default class PrReview extends View {
         .flex_1()
         .items_center()
         .justify_center()
-        .child(div().text_size(12).text_color(t.muted).child("Loading diff…"));
+        .child(div().text_size(12).text_color(p.inkMuted).child("Loading diff…"));
     } else if (this.viewerError) {
       contentNode = v_flex()
         .flex_1()
         .items_center()
         .justify_center()
         .px(20)
-        .child(div().text_size(12).text_color(t.red || t.error).child(this.viewerError));
+        .child(div().text_size(12).text_color(p.signalRedInk).child(this.viewerError));
     } else if (this.viewerBinary) {
       contentNode = v_flex()
         .flex_1()
         .items_center()
         .justify_center()
-        .child(div().text_size(12).text_color(t.muted).child("Binary file diff cannot be displayed as text."));
+        .child(div().text_size(12).text_color(p.inkMuted).child("Binary file diff cannot be displayed as text."));
     } else if (this.viewerRows.length === 0) {
       contentNode = v_flex()
         .flex_1()
         .items_center()
         .justify_center()
-        .child(div().text_size(12).text_color(t.muted).child("No textual differences in this file."));
+        .child(div().text_size(12).text_color(p.inkMuted).child("No textual differences in this file."));
     } else {
       const visibleNodes = [];
       if (slice.topSpacer > 0) {
@@ -2127,13 +2166,13 @@ export default class PrReview extends View {
               .h(26)
               .px(12)
               .items_center()
-              .bg(t.raised || t.chrome)
+              .bg(p.canvas)
               .border_y(1)
-              .border_color(t.border)
+              .border_color(p.line)
               .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
+              .hover((s) => s.bg(p.recessed))
               .on_click((_e, clickCx) => this.expandGap(diff, row.gapId, clickCx))
-              .child(div().font_family(monoFont).text_size(11).text_color(t.accent).child(`⋯ ${row.text}`))
+              .child(div().font_family(monoFont).text_size(11).text_color(p.inkMuted).child(`⋯ ${row.text}`))
           );
           continue;
         }
@@ -2145,8 +2184,10 @@ export default class PrReview extends View {
               .h(26)
               .px(12)
               .items_center()
-              .bg(hexWithAlpha(t.accent, "16"))
-              .child(div().font_family(monoFont).text_size(11).text_color(t.accent).truncate().child(row.text))
+              .bg(p.canvas)
+              .border_y(1)
+              .border_color(p.line)
+              .child(div().font_family(monoFont).text_size(11).text_color(p.inkMuted).truncate().child(row.text))
           );
           continue;
         }
@@ -2155,16 +2196,13 @@ export default class PrReview extends View {
         const isDel = row.kind === "del";
         const side = isDel ? "old" : "new";
         const lineNum = isDel ? row.oldLine : row.newLine;
-        const rowBg = isAdd
-          ? hexWithAlpha(t.diff_add || t.green || t.accent, "1a")
+        const rowBg = isAdd ? p.diffAddBg : isDel ? p.diffDelBg : p.surface;
+        const rowHoverBg = isAdd
+          ? withHexAlpha(p.instrumentGreen, p.isDark ? "33" : "24")
           : isDel
-            ? hexWithAlpha(t.diff_del || t.red || t.error, "1a")
-            : "transparent";
-        const gutterColor = isAdd
-          ? (t.diff_add || t.green || t.accent)
-          : isDel
-            ? (t.diff_del || t.red || t.error)
-            : t.dim;
+            ? withHexAlpha(p.signalRed, p.isDark ? "33" : "24")
+            : p.recessed;
+        const gutterColor = isAdd ? p.diffAddFg : isDel ? p.diffDelFg : p.inkMuted;
 
         const wrappedLines = this.getWrappedRowLines(row, wrapCols);
         const existingNote = lineNum ? noteByKey.get(buildPrCommentKey(file.path, lineNum, side)) : null;
@@ -2183,7 +2221,7 @@ export default class PrReview extends View {
                     div()
                       .font_family(monoFont)
                       .text_size(12)
-                      .text_color(diffSyntaxTokenColor(sp.kind, palette, t.foreground))
+                      .text_color(diffSyntaxTokenColor(sp.kind, palette, p.inkPrimary))
                       .child(sp.text)
                   )
                 )
@@ -2200,9 +2238,9 @@ export default class PrReview extends View {
                 .w_full()
                 .bg(rowBg)
                 .border_l(2)
-                .border_color(isAdd ? (t.diff_add || t.green) : isDel ? (t.diff_del || t.red) : "transparent")
+                .border_color(isAdd ? p.instrumentGreen : isDel ? p.signalRed : p.surface)
                 .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
+                .hover((s) => s.bg(rowHoverBg))
                 .on_click((_e, clickCx) => {
                   if (!lineNum) return;
                   this.openCommentComposer(file.path, lineNum, side, row.text, existingNote?.text || "", clickCx);
@@ -2212,10 +2250,12 @@ export default class PrReview extends View {
                     .w(44)
                     .flex_none()
                     .pr(6)
+                    .border_r(1)
+                    .border_color(p.line)
                     .text_right()
                     .font_family(monoFont)
                     .text_size(10.5)
-                    .text_color(t.dim)
+                    .text_color(p.inkMuted)
                     .child(row.oldLine != null ? String(row.oldLine) : "")
                 )
                 .child(
@@ -2223,10 +2263,12 @@ export default class PrReview extends View {
                     .w(44)
                     .flex_none()
                     .pr(6)
+                    .border_r(1)
+                    .border_color(p.line)
                     .text_right()
                     .font_family(monoFont)
                     .text_size(10.5)
-                    .text_color(t.dim)
+                    .text_color(p.inkMuted)
                     .child(row.newLine != null ? String(row.newLine) : "")
                 )
                 .child(
@@ -2252,7 +2294,7 @@ export default class PrReview extends View {
                       .gap(4)
                       .items_center()
                       .border_r(1)
-                      .border_color(t.border)
+                      .border_color(p.line)
                       .font_family(monoFont)
                       .text_size(10)
                       .when(Boolean(formatted), (bEl) =>
@@ -2262,18 +2304,18 @@ export default class PrReview extends View {
                               .flex_1()
                               .min_w(0)
                               .truncate()
-                              .text_color(formatted.uncommitted ? (t.yellow || t.accent) : t.muted)
+                              .text_color(formatted.uncommitted ? p.signalRedInk : p.inkSecondary)
                               .child(formatted.author)
                           )
                           .child(
                             div()
                               .flex_none()
-                              .text_color(t.dim)
+                              .text_color(p.inkMuted)
                               .child(formatted.date)
                           )
                       )
                       .when(!formatted && canShowBlame && Boolean(this.viewerBlameLoading), (bEl) =>
-                        bEl.child(div().text_color(t.dim).child("…"))
+                        bEl.child(div().text_color(p.inkMuted).child("…"))
                       )
                   );
                 })
@@ -2288,24 +2330,26 @@ export default class PrReview extends View {
                   .px(10)
                   .py(6)
                   .gap(8)
-                  .rounded(6)
+                  .rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(t.accent)
-                  .bg(t.raised || t.chrome)
+                  .border_color(p.lineStrong)
+                  .bg(p.canvas)
                   .items_center()
                   .cursor_pointer()
                   .on_click((_e, clickCx) =>
                     this.openCommentComposer(file.path, lineNum, side, row.text, existingNote.text, clickCx)
                   )
-                  .child(svg(ICON_COMMENT).size(11).flex_none().text_color(t.accent))
-                  .child(div().flex_1().text_size(11.5).text_color(t.foreground).child(existingNote.text))
+                  .child(svg(ICON_COMMENT).size(11).flex_none().text_color(p.signalRedInk))
+                  .child(div().flex_1().text_size(11.5).text_color(p.inkPrimary).child(existingNote.text))
                   .child(
                     div()
                       .id(`pr-inline-note-del-${i}`)
                       .px(4)
+                      .rounded(RADIUS_XS)
                       .cursor_pointer()
+                      .hover((s) => s.bg(p.recessed).text_color(p.signalRedInk))
                       .text_size(11)
-                      .text_color(t.muted)
+                      .text_color(p.inkMuted)
                       .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                       .on_click((_e, clickCx) => {
                         clickCx.stop_propagation();
@@ -2334,9 +2378,9 @@ export default class PrReview extends View {
           const pt = e?.local_position || { x: 24, y: 48 };
           const pos = computeContextMenuPosition({
             x: pt.x,
-            y: pt.y + 38,
+            y: pt.y + 36,
             containerWidth: Number(this.viewerWidth) || 900,
-            containerHeight: (Number(this.viewerViewportH) || 540) + 38,
+            containerHeight: (Number(this.viewerViewportH) || 540) + 36,
             menuWidth: 196,
             menuHeight: 40,
           });
@@ -2387,8 +2431,8 @@ export default class PrReview extends View {
                   .left(0)
                   .w(6)
                   .h(scrollbar.thumbH)
-                  .rounded(3)
-                  .bg(hexWithAlpha(t.muted || t.foreground, "66"))
+                  .rounded(RADIUS_XS)
+                  .bg(withHexAlpha(p.inkMuted, "66"))
               )
           )
         );
@@ -2403,19 +2447,19 @@ export default class PrReview extends View {
           .py(8)
           .gap(6)
           .border_t(1)
-          .border_color(t.accent)
-          .bg(t.chrome || t.raised)
+          .border_color(p.lineStrong)
+          .bg(p.canvas)
           .child(
             h_flex()
               .gap(8)
               .items_center()
-              .child(svg(ICON_COMMENT).size(11).text_color(t.accent))
+              .child(svg(ICON_COMMENT).size(11).text_color(p.signalRedInk))
               .child(
                 div()
                   .flex_1()
                   .font_family(monoFont)
                   .text_size(11)
-                  .text_color(t.foreground)
+                  .text_color(p.inkPrimary)
                   .child(
                     `Note on ${basenamePath(this.activeComment.file)}:${this.activeComment.line}${this.activeComment.side === "old" ? " (removed line)" : ""}`
                   )
@@ -2423,13 +2467,17 @@ export default class PrReview extends View {
               .child(
                 div()
                   .id("pr-comment-cancel")
-                  .px(6)
-                  .py(2)
-                  .rounded(4)
+                  .px(8)
+                  .py(3)
+                  .rounded(RADIUS_SM)
+                  .border_1()
+                  .border_color(p.lineStrong)
+                  .bg(p.surface)
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
+                  .hover((s) => s.border_color(p.lineInk).bg(p.surface))
                   .text_size(11)
-                  .text_color(t.muted)
+                  .font_medium()
+                  .text_color(p.inkPrimary)
                   .on_click((_e, clickCx) => {
                     this.activeComment = null;
                     clickCx.notify();
@@ -2439,14 +2487,17 @@ export default class PrReview extends View {
               .child(
                 div()
                   .id("pr-comment-save")
-                  .px(8)
-                  .py(2)
-                  .rounded(4)
-                  .bg(t.accent)
+                  .px(9)
+                  .py(3)
+                  .rounded(RADIUS_SM)
+                  .border_1()
+                  .border_color(p.signalRed)
+                  .bg(p.signalRed)
                   .cursor_pointer()
+                  .hover((s) => s.opacity(0.92))
                   .text_size(11)
-                  .font_medium()
-                  .text_color(t.background)
+                  .font_semibold()
+                  .text_color(p.accentForeground)
                   .on_click((_e, clickCx) => this.saveActiveComment(diff, clickCx))
                   .child("Save note")
               )
@@ -2455,6 +2506,10 @@ export default class PrReview extends View {
             div()
               .h(68)
               .w_full()
+              .rounded(RADIUS_SM)
+              .bg(p.surface)
+              .border_1()
+              .border_color(p.lineStrong)
               .on_key_down((ev, kCx) => {
                 if ((ev?.key === "enter" || ev?.key === "Enter") && (ev?.modifiers?.control || ev?.modifiers?.platform)) {
                   this.saveActiveComment(diff, kCx);
@@ -2471,7 +2526,8 @@ export default class PrReview extends View {
       .id("pr-review-tab-viewer")
       .relative()
       .size_full()
-      .bg(t.background)
+      .font_family(fonts.sans)
+      .bg(p.surface)
       .child(topBar)
       .child(contentNode)
       .when(Boolean(composerNode), (el) => el.child(composerNode))
@@ -2501,21 +2557,21 @@ export default class PrReview extends View {
                 .left(this.viewerContextMenu.left)
                 .w(196)
                 .p(4)
-                .rounded(6)
+                .rounded(RADIUS_MD)
                 .border_1()
-                .border_color(t.border)
-                .bg(t.raised || t.chrome || t.background)
-                .shadow_md()
+                .border_color(p.lineStrong)
+                .bg(p.surface)
+                .shadow_lg()
                 .child(
                   h_flex()
                     .id("pr-context-menu-blame")
                     .h(28)
                     .px(8)
                     .gap(8)
-                    .rounded(4)
+                    .rounded(RADIUS_SM)
                     .items_center()
                     .cursor_pointer()
-                    .hover((s) => s.bg(t.selected || t.hover))
+                    .hover((s) => s.bg(p.recessed))
                     .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                     .on_click((_e, clickCx) => {
                       clickCx.stop_propagation();
@@ -2525,11 +2581,11 @@ export default class PrReview extends View {
                       div()
                         .flex_1()
                         .text_size(11.5)
-                        .text_color(t.foreground)
+                        .text_color(p.inkPrimary)
                         .child(this.viewerBlameEnabled ? "Hide Git Blame" : "Show Git Blame")
                     )
                     .when(Boolean(this.viewerBlameEnabled), (cEl) =>
-                      cEl.child(div().text_size(11).text_color(t.accent).child("✓"))
+                      cEl.child(div().text_size(11).text_color(p.signalRedInk).child("✓"))
                     )
                 )
             )

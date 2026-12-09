@@ -290,12 +290,13 @@ describe("shared dropdown engine & git-history sync parity", () => {
     assert.equal(wheelStopMatches.length, 2, "both overlay backdrop and menu card must stop scroll wheel propagation");
   });
 
-  test("shared/dropdown.js enforces Warp popover chrome, uppercase semibold section headers, and zero hardcoded hex colors", () => {
+  test("shared/dropdown.js enforces Open Factory popover chrome, sentence-case section headers, and zero hardcoded hex colors", () => {
     const src = readFileSync(resolve(ROOT, "shared/dropdown.js"), "utf8");
-    assert.match(src, /\.rounded\(8\)/, "outer popover must use rounded(8)");
+    assert.match(src, /\.rounded\(RADIUS_MD\)/, "outer popover must use rounded(RADIUS_MD)");
     assert.match(src, /\.shadow_lg\(\)/, "outer popover must use shadow_lg()");
-    assert.match(src, /\.font_semibold\(\)/, "section headers must use font_semibold()");
-    assert.match(src, /String\(item\.label \|\| ""\)\.toUpperCase\(\)/, "section headers must render uppercase labels");
+    assert.match(src, /\.font_semibold\(\)/, "selected options must use font_semibold()");
+    assert.match(src, /formatSectionLabel\(item\.label\)/, "section headers must render sentence-case labels via formatSectionLabel");
+    assert.doesNotMatch(src, /\.toUpperCase\(\)/, "section headers must not use uppercase transforms");
     assert.doesNotMatch(src, /#[0-9a-fA-F]{3,8}\b/, "shared/dropdown.js must not hardcode hex colors");
   });
 

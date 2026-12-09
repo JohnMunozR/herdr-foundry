@@ -62,6 +62,14 @@ import { computeWrapColumns } from "./code-wrap.js";
 import { isMarkdownExt } from "./markdown-syntax.js";
 import { sortDirectoryEntries } from "./tree-logic.js";
 import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  resolveEditorialFonts,
+  formatSectionLabel,
+} from "./editorial-ui.js";
+import {
   previewWrapCache,
   clearPreviewWrapCache,
   getCachedPreviewRows,
@@ -645,7 +653,7 @@ export class OverlayController {
           return;
         }
         if (text.includes("\0")) {
-          this.previewMarkdownError = "Binary file · no text preview";
+          this.previewMarkdownError = "Binary file — no text preview";
           return;
         }
         this.previewMarkdownFullPath = targetPath;
@@ -682,7 +690,7 @@ export class OverlayController {
     const needsFullFetch = !hasFullSnapshot && shouldLoadFullMarkdownPreview(this.previewStartLine, this.previewHasMore);
     const sourceTag = hasFullSnapshot ? "full" : `chunk-${this.previewLines.length}`;
     const mdIds = buildPreviewMarkdownViewIds(item.path, this.previewMarkdownSeq, sourceTag);
-    const monoFont = settings()?.font_family || "monospace";
+    const monoFont = resolveEditorialFonts(settings?.()).mono;
 
     if (this.previewMarkdownError) {
       return renderMarkdownViewer({
@@ -854,7 +862,7 @@ export class OverlayController {
             return;
           }
           if (lines === "binary") {
-            this.previewError = "Binary file · no text preview";
+            this.previewError = "Binary file — no text preview";
             this.previewLines = [];
             return;
           }
@@ -1403,10 +1411,11 @@ export class OverlayController {
     return out;
   }
 
-  renderHighlightedTitle(t, text, hits, isSelected) {
+  renderHighlightedTitle(t, text, hits, isSelected, palette = null) {
+    const p = palette || resolveEditorialPalette(t);
     const safeText = typeof text === "string" ? text : String(text ?? "");
     if (!hits || !hits.length) {
-      return div().text_color(isSelected ? t.foreground : t.muted).child(safeText);
+      return div().text_color(isSelected ? p.inkPrimary : p.inkSecondary).child(safeText);
     }
     const parts = [];
     let cur = "";
@@ -1425,22 +1434,23 @@ export class OverlayController {
     return h_flex().children(
       parts.map(([s, h]) =>
         div()
-          .text_color(h ? t.ansi4 : isSelected ? t.foreground : t.muted)
+          .text_color(h ? p.signalRedInk : isSelected ? p.inkPrimary : p.inkSecondary)
           .when(h, d => d.font_semibold())
           .child(String(s).replace(/ /g, "\u00a0"))
       )
     );
   }
 
-  renderTextSnippet(t, content, query, isSelected) {
+  renderTextSnippet(t, content, query, isSelected, palette = null) {
+    const p = palette || resolveEditorialPalette(t);
     const safeContent = typeof content === "string" ? content : String(content ?? "");
     const safeQuery = typeof query === "string" ? query : String(query ?? "");
-    if (!safeContent || !safeQuery) return div().text_color(t.dim).child(safeContent);
+    if (!safeContent || !safeQuery) return div().text_color(p.inkMuted).child(safeContent);
     const lowerContent = safeContent.toLowerCase();
     const lowerQuery = safeQuery.toLowerCase();
     const idx = lowerContent.indexOf(lowerQuery);
     if (idx < 0) {
-      return div().text_size(11.5).truncate().text_color(t.dim).child(safeContent);
+      return div().text_size(11.5).truncate().text_color(p.inkMuted).child(safeContent);
     }
 
     const before = safeContent.slice(0, idx);
@@ -1450,13 +1460,14 @@ export class OverlayController {
     return h_flex()
       .text_size(11.5)
       .truncate()
-      .child(div().text_color(t.dim).child(before.replace(/ /g, "\u00a0")))
-      .child(div().text_color(t.ansi4).font_semibold().child(match.replace(/ /g, "\u00a0")))
-      .child(div().text_color(t.dim).child(after.replace(/ /g, "\u00a0")));
+      .child(div().text_color(p.inkMuted).child(before.replace(/ /g, "\u00a0")))
+      .child(div().text_color(p.signalRedInk).font_semibold().child(match.replace(/ /g, "\u00a0")))
+      .child(div().text_color(p.inkMuted).child(after.replace(/ /g, "\u00a0")));
   }
 
   renderWrappedSyntaxSegments(t, text, ext, query, isTarget, maxCols, resolvedFont = null, fillWidth = false, mdState = null, navOpts = null) {
-    const fontFamily = resolvedFont || settings()?.font_family || "monospace";
+    const fontFamily = resolvedFont || resolveEditorialFonts(settings?.()).mono;
+    const p = resolveEditorialPalette(t);
     const applyWrapBox = (el) => (fillWidth ? el.flex_1().min_w(0).overflow_hidden() : el.flex_none());
     const cached = getCachedPreviewRows(text, ext, maxCols, mdState);
 
@@ -1466,14 +1477,14 @@ export class OverlayController {
           .whitespace_nowrap()
           .text_size(11.5)
           .font_family(fontFamily)
-          .text_color(t.foreground)
+          .text_color(p.inkPrimary)
           .child("\u00a0"),
       ];
     }
 
     return cached.rows.map((rowToks, wrapIdx) => {
       if (!rowToks.length) {
-        return applyWrapBox(div()).text_size(11.5).font_family(fontFamily).text_color(t.muted).child("\u00a0");
+        return applyWrapBox(div()).text_size(11.5).font_family(fontFamily).text_color(p.inkSecondary).child("\u00a0");
       }
       return renderInteractiveTokenSegments({
         t,
@@ -1494,7 +1505,9 @@ export class OverlayController {
     });
   }
 
-  renderPreviewPane(t, item, cx, listH = LIST_H, previewW = 520) {
+  renderPreviewPane(t, item, cx, listH = LIST_H, previewW = 520, palette = null, fonts = null) {
+    const p = palette || resolveEditorialPalette(t);
+    const f = fonts || resolveEditorialFonts(settings?.());
     if (!item) {
       return v_flex()
         .w(previewW)
@@ -1502,11 +1515,11 @@ export class OverlayController {
         .flex_none()
         .rounded(0)
         .border_l(1)
-        .border_color(t.border)
-        .bg(t.background)
+        .border_color(p.line)
+        .bg(p.surface)
         .justify_center()
         .items_center()
-        .child(div().text_size(12).text_color(t.dim).child("Select an item to preview"));
+        .child(div().text_size(12).text_color(p.inkMuted).child("Select an item to preview"));
     }
 
     const isDirItem = item.kind === "dir";
@@ -1517,7 +1530,7 @@ export class OverlayController {
     const ext = getSyntaxExt(item.path);
 
     const LINE_H = 21;
-    const PREVIEW_HEADER_H = 28;
+    const PREVIEW_HEADER_H = 32;
     const VISIBLE_ROWS = Math.max(4, Math.floor((listH - PREVIEW_HEADER_H - 8) / LINE_H));
 
     if (isDirItem) {
@@ -1540,10 +1553,10 @@ export class OverlayController {
             .px(10)
             .gap(8)
             .cursor_pointer()
-            .hover(s => s.bg(t.hover))
+            .hover(s => s.bg(p.recessed))
             .on_click(() => this.selectResult({ kind: child.dir ? "dir" : "file", path: childPath, name: child.name }, cx))
-            .child(svg(child.dir ? "mods/files-search/folder.svg" : childIcon.path).size(13).flex_none().text_color(child.dir ? t.ansi4 : childIcon.color))
-            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(child.dir ? `${child.name}/` : child.name))
+            .child(svg(child.dir ? "mods/files-search/folder.svg" : childIcon.path).size(13).flex_none().text_color(child.dir ? p.inkSecondary : childIcon.color))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(p.inkPrimary).child(child.dir ? `${child.name}/` : child.name))
         );
       }
 
@@ -1553,8 +1566,8 @@ export class OverlayController {
         .flex_none()
         .rounded(0)
         .border_l(1)
-        .border_color(t.border)
-        .bg(t.background)
+        .border_color(p.line)
+        .bg(p.surface)
         .overflow_hidden()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(
@@ -1565,45 +1578,61 @@ export class OverlayController {
             .gap(6)
             .items_center()
             .border_b(1)
-            .border_color(t.border)
-            .bg(t.chrome)
-            .child(svg("mods/files-search/folder.svg").size(12.5).flex_none().text_color(t.ansi4))
-            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`${fileName}/`))
+            .border_color(p.line)
+            .bg(p.canvas)
+            .child(svg("mods/files-search/folder.svg").size(12.5).flex_none().text_color(p.inkSecondary))
+            .child(div().text_size(12).font_semibold().text_color(p.inkPrimary).child(`${fileName}/`))
             .when(Boolean(dirPath), el =>
-              el.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(dirPath))
+              el.child(div().flex_1().min_w(0).truncate().font_family(f.mono).text_size(10.5).text_color(p.inkMuted).child(dirPath))
             )
             .when(!dirPath, el => el.child(div().flex_1()))
             .when(dirTotal > 0, el =>
-              el.child(div().flex_none().text_size(10).font_semibold().text_color(t.muted).child(`${dirTotal} ${dirTotal === 1 ? "ITEM" : "ITEMS"}`))
+              el.child(
+                div()
+                  .flex_none()
+                  .px(5)
+                  .py(0.5)
+                  .rounded(RADIUS_XS)
+                  .bg(p.recessed)
+                  .border_1()
+                  .border_color(p.line)
+                  .font_family(f.mono)
+                  .text_size(10)
+                  .text_color(p.inkSecondary)
+                  .child(`${dirTotal} ${dirTotal === 1 ? "item" : "items"}`)
+              )
             )
             .child(
               div()
                 .flex_none()
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg(t.raised)
+                .h(22)
+                .px(8)
+                .flex()
+                .items_center()
+                .rounded(RADIUS_SM)
+                .bg(p.surface)
                 .border_1()
-                .border_color(t.border)
-                .text_size(10)
-                .text_color(t.dim)
+                .border_color(p.lineStrong)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(p.inkPrimary)
                 .cursor_pointer()
-                .hover(s => s.bg(t.hover).text_color(t.foreground))
+                .hover(s => s.border_color(p.lineInk))
                 .on_click(() => this.selectResult(item, cx))
-                .child("Open ↵")
+                .child("Open")
             )
         )
         .child(
           v_flex()
             .flex_1()
             .min_h(0)
-            .bg(t.background)
+            .bg(p.surface)
             .overflow_hidden()
             .when(this.previewLoading && dirTotal === 0, el =>
-              el.child(div().p(20).text_center().text_size(12).text_color(t.dim).child("Loading folder…"))
+              el.child(div().p(20).text_center().text_size(12).text_color(p.inkMuted).child("Loading folder…"))
             )
             .when(!this.previewLoading && Boolean(this.previewError) && dirTotal === 0, el =>
-              el.child(div().p(20).text_center().text_size(12).text_color(t.dim).child(this.previewError))
+              el.child(div().p(20).text_center().text_size(12).text_color(p.inkMuted).child(this.previewError))
             )
             .when(dirTotal > 0, el =>
               el
@@ -1617,14 +1646,14 @@ export class OverlayController {
                 .children(visibleDirRows)
             )
             .when(!this.previewLoading && !this.previewError && dirTotal === 0, el =>
-              el.child(div().p(20).text_center().text_size(12).text_color(t.dim).child("Empty folder"))
+              el.child(div().p(20).text_center().text_size(12).text_color(p.inkMuted).child("Empty folder"))
             )
         );
     }
 
     const isMd = isMarkdownFile(item.path);
     const showRenderedMd = Boolean(isMd && this.previewMarkdownRendered && !this.previewError);
-    const monoFont = settings()?.font_family || "monospace";
+    const monoFont = f.mono;
     const visibleLines = [];
 
     if (!showRenderedMd) {
@@ -1638,9 +1667,8 @@ export class OverlayController {
       const maxScroll = Math.max(0, this.previewLines.length - VISIBLE_ROWS);
       this.previewScroll = Math.max(0, Math.min(this.previewScroll, maxScroll));
 
-      const syntaxPal = getSyntaxPalette(t);
-      const targetGutterColor = syntaxPal.type;
-      const dimGutterColor = syntaxPal.comment;
+      const targetGutterColor = p.signalRedInk;
+      const dimGutterColor = p.inkMuted;
       const startIdx = this.previewScroll;
       const endIdx = Math.min(this.previewLines.length, startIdx + VISIBLE_ROWS);
       let renderedVisualRows = 0;
@@ -1712,10 +1740,10 @@ export class OverlayController {
               .pr(16)
               .gap(8)
               .cursor_pointer()
-              .hover(st => st.bg(t.hover))
+              .hover(st => st.bg(p.recessed))
               .on_click(() => this.selectResult({ ...item, line: lineNum }, cx))
-              .when(isTarget, el => el.bg(t.selected).border_l(3).border_color(t.accent))
-              .when(!isTarget, el => el.border_l(3).border_color(t.background))
+              .when(isTarget, el => el.bg(p.signalRedSoft).border_l(2).border_color(p.signalRed))
+              .when(!isTarget, el => el.border_l(2).border_color(p.surface))
               // Line Number Gutter (blank on wrapped continuation rows)
               .child(
                 div()
@@ -1741,8 +1769,8 @@ export class OverlayController {
       .flex_none()
       .rounded(0)
       .border_l(1)
-      .border_color(t.border)
-      .bg(t.background)
+      .border_color(p.line)
+      .bg(p.surface)
       .overflow_hidden()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       // Flush Preview Header
@@ -1754,15 +1782,15 @@ export class OverlayController {
           .gap(6)
           .items_center()
           .border_b(1)
-          .border_color(t.border)
-          .bg(t.chrome)
+          .border_color(p.line)
+          .bg(p.canvas)
           .child((() => {
             const previewIcon = resolveFileIcon(item.path, t);
             return svg(previewIcon.path).size(12.5).flex_none().text_color(previewIcon.color);
           })())
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(fileName))
+          .child(div().text_size(12).font_semibold().text_color(p.inkPrimary).child(fileName))
           .when(Boolean(dirPath), el =>
-            el.child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(dirPath))
+            el.child(div().flex_1().min_w(0).truncate().font_family(f.mono).text_size(10.5).text_color(p.inkMuted).child(dirPath))
           )
           .when(!dirPath, el => el.child(div().flex_1()))
           .when(Boolean(targetLine), el =>
@@ -1770,26 +1798,32 @@ export class OverlayController {
               div()
                 .flex_none()
                 .px(5)
-                .py(1)
-                .rounded(4)
-                .bg(t.selected)
+                .py(0.5)
+                .rounded(RADIUS_XS)
+                .bg(p.recessed)
                 .border_1()
-                .border_color(t.accent)
+                .border_color(p.line)
                 .text_size(10)
                 .font_family(monoFont)
-                .font_semibold()
-                .text_color(t.ansi3)
-                .child(`LN ${targetLine}`)
+                .font_medium()
+                .text_color(p.inkSecondary)
+                .child(`Ln ${targetLine}`)
             )
           )
           .when(!targetLine && this.previewLines.length > 0, el =>
             el.child(
               div()
                 .flex_none()
+                .px(5)
+                .py(0.5)
+                .rounded(RADIUS_XS)
+                .bg(p.recessed)
+                .border_1()
+                .border_color(p.line)
+                .font_family(monoFont)
                 .text_size(10)
-                .font_semibold()
-                .text_color(t.muted)
-                .child(`${this.previewLines.length}${this.previewHasMore ? "+" : ""} LINES`)
+                .text_color(p.inkSecondary)
+                .child(`${this.previewLines.length}${this.previewHasMore ? "+" : ""} lines`)
             )
           )
           .when(!showRenderedMd && Boolean(this.previewLoadingMore), el =>
@@ -1797,13 +1831,15 @@ export class OverlayController {
               div()
                 .flex_none()
                 .px(5)
-                .py(1)
-                .rounded(3)
-                .bg(t.selected)
+                .py(0.5)
+                .rounded(RADIUS_XS)
+                .bg(p.recessed)
+                .border_1()
+                .border_color(p.line)
+                .font_family(monoFont)
                 .text_size(10)
-                .font_semibold()
-                .text_color(t.ansi4)
-                .child("LOADING…")
+                .text_color(p.inkSecondary)
+                .child("Loading…")
             )
           )
           .when(isMd && !this.previewError, el =>
@@ -1813,9 +1849,9 @@ export class OverlayController {
                 active: Boolean(this.previewMarkdownRendered),
                 compact: true,
                 disabled: Boolean(this.previewLoading && this.previewLines.length === 0),
-                height: 20,
+                height: 22,
                 px: 6,
-                rounded: 4,
+                rounded: RADIUS_SM,
                 icon: "mods/files-search/icons/file-types/markdown.svg",
                 t,
                 onClick: (_e, cx) => this.togglePreviewMarkdown(item, cx),
@@ -1825,18 +1861,21 @@ export class OverlayController {
           .child(
             div()
               .flex_none()
-              .px(5)
-              .py(1)
-              .rounded(4)
-              .bg(t.raised)
+              .h(22)
+              .px(8)
+              .flex()
+              .items_center()
+              .rounded(RADIUS_SM)
+              .bg(p.surface)
               .border_1()
-              .border_color(t.border)
-              .text_size(10)
-              .text_color(t.dim)
+              .border_color(p.lineStrong)
+              .text_size(10.5)
+              .font_medium()
+              .text_color(p.inkPrimary)
               .cursor_pointer()
-              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .hover(s => s.border_color(p.lineInk))
               .on_click(() => this.selectResult(item, cx))
-              .child("Open ↵")
+              .child("Open")
           )
       )
       // Full-bleed Preview Body
@@ -1845,14 +1884,14 @@ export class OverlayController {
           .relative()
           .flex_1()
           .min_h(0)
-          .bg(t.background)
+          .bg(p.surface)
           .overflow_hidden()
           .when(showRenderedMd, el => el.child(this.renderPreviewMarkdown(t, item)))
           .when(!showRenderedMd && this.previewLoading && this.previewLines.length === 0, el =>
-            el.child(div().p(20).text_center().text_size(12).text_color(t.dim).child("Loading preview…"))
+            el.child(div().p(20).text_center().text_size(12).text_color(p.inkMuted).child("Loading preview…"))
           )
           .when(!showRenderedMd && !this.previewLoading && Boolean(this.previewError) && this.previewLines.length === 0, el =>
-            el.child(div().p(20).text_center().text_size(12).text_color(t.dim).child(this.previewError))
+            el.child(div().p(20).text_center().text_size(12).text_color(p.inkMuted).child(this.previewError))
           )
           .when(!showRenderedMd && this.previewLines.length > 0, el =>
             el
@@ -1883,7 +1922,7 @@ export class OverlayController {
               )
           )
           .when(!showRenderedMd && !this.previewLoading && !this.previewError && this.previewLines.length === 0, el =>
-            el.child(div().p(20).text_center().text_size(12).text_color(t.dim).child("Empty file"))
+            el.child(div().p(20).text_center().text_size(12).text_color(p.inkMuted).child("Empty file"))
           )
           .when(Boolean(this.previewNavNotice), el =>
             el.child(
@@ -1913,6 +1952,8 @@ export class OverlayController {
       return div();
     }
     const t = theme();
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const results = this.searchResults();
     this.at = Math.min(this.at, Math.max(0, results.length - 1));
     const currentItem = results[this.at];
@@ -1936,9 +1977,9 @@ export class OverlayController {
     }
 
     // Dynamic width & height calculation with minimum and maximum bounds
-    const HEADER_H = 32;
-    const INPUT_H = 36;
-    const FOOTER_H = 24;
+    const HEADER_H = 36;
+    const INPUT_H = 38;
+    const FOOTER_H = 26;
     const defaultW = this.showPreview ? 1050 : 680;
     const minW = this.showPreview ? 860 : 540;
     const minH = 220;
@@ -2019,10 +2060,11 @@ export class OverlayController {
           .text_size(12)
           .when(on, el =>
             el
-              .bg(t.selected)
-              .child(div().absolute().left(0).top(0).bottom(0).w(2).bg(t.accent))
+              .bg(p.surface)
+              .border_l(2)
+              .border_color(p.signalRed)
           )
-          .when(!on, el => el.hover(s => s.bg(t.hover)))
+          .when(!on, el => el.pl(12).hover(s => s.bg(p.recessed)))
           .on_click((_e, cx) => {
             if (this.showPreview && i !== this.at) {
               this.at = i;
@@ -2036,7 +2078,7 @@ export class OverlayController {
             svg(isDir ? "mods/files-search/folder.svg" : rowIcon.path)
               .size(13)
               .flex_none()
-              .text_color(isDir ? t.ansi4 : rowIcon.color)
+              .text_color(isDir ? p.inkSecondary : rowIcon.color)
           )
           .when(isFile || isDir, el =>
             el
@@ -2051,19 +2093,20 @@ export class OverlayController {
                         .flex_none()
                         .px(4)
                         .py(0.5)
-                        .rounded(3)
-                        .bg(t.raised)
+                        .rounded(RADIUS_XS)
+                        .bg(p.recessed)
                         .border_1()
-                        .border_color(t.border)
+                        .border_color(p.line)
+                        .font_family(fonts.mono)
                         .text_size(9.5)
                         .font_medium()
-                        .text_color(t.accent)
+                        .text_color(p.inkSecondary)
                         .child(matchedService.name)
                     )
                   )
-                  .child(div().min_w(0).child(this.renderHighlightedTitle(t, isDir ? `${item.name}/` : item.name, item.hits, on)))
+                  .child(div().min_w(0).child(this.renderHighlightedTitle(t, isDir ? `${item.name}/` : item.name, item.hits, on, p)))
               )
-              .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(item.path.includes("/") ? item.path : (isDir ? "folder" : "")))
+              .child(div().flex_1().min_w(0).truncate().font_family(fonts.mono).text_size(10.5).text_color(p.inkMuted).child(item.path.includes("/") ? item.path : (isDir ? "folder" : "")))
           )
           .when(isText, el =>
             el
@@ -2078,20 +2121,21 @@ export class OverlayController {
                         .flex_none()
                         .px(4)
                         .py(0.5)
-                        .rounded(3)
-                        .bg(t.raised)
+                        .rounded(RADIUS_XS)
+                        .bg(p.recessed)
                         .border_1()
-                        .border_color(t.border)
+                        .border_color(p.line)
+                        .font_family(fonts.mono)
                         .text_size(9.5)
                         .font_medium()
-                        .text_color(t.accent)
+                        .text_color(p.inkSecondary)
                         .child(matchedService.name)
                     )
                   )
-                  .child(div().min_w(0).text_color(on ? t.foreground : t.muted).child(item.path.split("/").pop() || item.path))
+                  .child(div().min_w(0).text_color(on ? p.inkPrimary : p.inkSecondary).child(item.path.split("/").pop() || item.path))
               )
-              .child(div().text_size(11).text_color(t.ansi3).child(`:${item.line}`))
-              .child(div().flex_1().min_w(0).child(this.renderTextSnippet(t, item.content, item.matchedQuery, on)))
+              .child(div().font_family(fonts.mono).text_size(10.5).text_color(p.inkMuted).child(`:${item.line}`))
+              .child(div().flex_1().min_w(0).child(this.renderTextSnippet(t, item.content, item.matchedQuery, on, p)))
           )
       );
     });
@@ -2100,29 +2144,27 @@ export class OverlayController {
       const active = this.tab === tabId;
       return h_flex()
         .id(`files-search-tab-${tabId}`)
-        .h_full()
+        .h(20)
         .flex_none()
-        .px(12)
-        .rounded(0)
-        .border_r(1)
-        .border_color(t.border)
-        .relative()
+        .px(8)
+        .rounded(RADIUS_XS)
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(11.5)
+        .text_size(11)
         .when(active, el =>
           el
-            .bg(t.raised)
-            .text_color(t.foreground)
-            .font_medium()
-            .child(div().absolute().top(0).left(0).right(0).h(1.5).bg(t.accent))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.line)
+            .font_semibold()
+            .text_color(p.inkPrimary)
         )
         .when(!active, el =>
           el
-            .bg(t.chrome)
-            .text_color(t.muted)
-            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .font_medium()
+            .text_color(p.inkSecondary)
+            .hover(s => s.text_color(p.inkPrimary))
         )
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => this.setTab(tabId, cx))
@@ -2141,15 +2183,16 @@ export class OverlayController {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(3)
-            .bg(t.raised)
+            .rounded(RADIUS_XS)
+            .bg(p.recessed)
             .border_1()
-            .border_color(t.border)
+            .border_color(p.lineStrong)
+            .font_family(fonts.mono)
             .text_size(9.5)
-            .text_color(t.muted)
+            .text_color(p.inkSecondary)
             .child(keyText)
         )
-        .child(div().text_size(10).text_color(t.dim).child(labelText));
+        .child(div().text_size(10).text_color(p.inkMuted).child(labelText));
 
     const isBusy = Boolean(this.isSearchingText || this.isSearchingFiles || this.isIndexingFiles);
     const statusBadgeText = this.isSearchingText
@@ -2188,10 +2231,12 @@ export class OverlayController {
           .min_h(0)
           .p(0)
           .gap(0)
-          .rounded(4)
-          .bg(t.background)
+          .rounded(RADIUS_MD)
+          .bg(p.surface)
           .border_1()
-          .border_color(t.border)
+          .border_color(p.lineStrong)
+          .font_family(fonts.sans)
+          .text_color(p.inkPrimary)
           .shadow_lg()
           .overflow_hidden()
           .on_mouse_up("left", (_e, cx) => this.handleResizeEnd(cx))
@@ -2292,71 +2337,74 @@ export class OverlayController {
         cx.stop_propagation();
         cx.notify();
       })
-      // Zone 1: Flush Top Header Bar (SEARCH label, architectural flat tabs, Preview toggle, Close)
+      // Zone 1: Flush Top Header Bar (Search label, recessed Rocker, Preview toggle, Close)
       .child(
         h_flex()
           .id("files-search-header")
           .h(HEADER_H)
           .w_full()
           .flex_none()
-          .bg(t.chrome)
+          .bg(p.canvas)
           .border_b(1)
-          .border_color(t.border)
-          .px(0)
-          .gap(0)
+          .border_color(p.line)
+          .px(10)
+          .gap(10)
           .items_center()
           .cursor_grab()
           .child(
-            h_flex()
-              .h_full()
+            div()
               .flex_none()
-              .px(10)
-              .items_center()
-              .border_r(1)
-              .border_color(t.border)
-              .child(
-                div()
-                  .text_size(10.5)
-                  .font_semibold()
-                  .text_color(t.muted)
-                  .child("SEARCH")
-              )
+              .text_size(12)
+              .font_semibold()
+              .text_color(p.inkPrimary)
+              .child("Search")
           )
-          .child(renderModeTab("all", "All"))
-          .child(renderModeTab("files", "Files"))
-          .child(renderModeTab("text", "Text"))
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .p(2)
+              .gap(2)
+              .rounded(RADIUS_SM)
+              .bg(p.recessed)
+              .border_1()
+              .border_color(p.line)
+              .child(renderModeTab("all", "All"))
+              .child(renderModeTab("files", "Files"))
+              .child(renderModeTab("text", "Text"))
+          )
           .child(div().flex_1().h_full())
           .child(
             h_flex()
               .flex_none()
-              .px(8)
               .gap(5)
               .items_center()
               .child(
                 h_flex()
                   .id("files-search-preview-toggle")
                   .h(22)
-                  .px(7)
-                  .gap(4)
+                  .px(8)
+                  .gap(5)
                   .flex_none()
                   .items_center()
-                  .rounded(4)
+                  .rounded(RADIUS_SM)
                   .cursor_pointer()
                   .text_size(11)
-                  .font_medium()
                   .border_1()
                   .when(this.showPreview, el =>
                     el
-                      .bg(t.selected)
-                      .text_color(t.foreground)
-                      .border_color(t.border)
+                      .bg(p.recessed)
+                      .text_color(p.inkPrimary)
+                      .border_color(p.lineInk)
+                      .font_semibold()
                   )
                   .when(!this.showPreview, el =>
                     el
-                      .bg(t.chrome)
-                      .text_color(t.muted)
-                      .border_color(t.chrome)
-                      .hover(s => s.bg(t.hover).text_color(t.foreground))
+                      .bg(p.surface)
+                      .text_color(p.inkSecondary)
+                      .border_color(p.lineStrong)
+                      .font_medium()
+                      .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
                   )
                   .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((_e, cx) => {
@@ -2378,11 +2426,14 @@ export class OverlayController {
                   .flex()
                   .items_center()
                   .justify_center()
-                  .rounded(4)
+                  .rounded(RADIUS_SM)
+                  .bg(p.surface)
+                  .border_1()
+                  .border_color(p.lineStrong)
                   .cursor_pointer()
                   .text_size(13)
-                  .text_color(t.muted)
-                  .hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .text_color(p.inkSecondary)
+                  .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
                   .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click(() => this.closeOverlay())
                   .child("×")
@@ -2396,15 +2447,15 @@ export class OverlayController {
           .h(INPUT_H)
           .w_full()
           .flex_none()
-          .bg(t.background)
+          .bg(p.surface)
           .border_b(1)
-          .border_color(this.inputFocused ? t.accent : t.border)
+          .border_color(this.inputFocused ? p.lineInk : p.line)
           .px(10)
           .gap(8)
           .items_center()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .child(svg("mods/files-search/search.svg").size(13).flex_none().text_color(t.muted))
-          .child(Input.new(this.input).flex_1().h_full().text_size(12.5).text_color(t.foreground))
+          .child(svg("mods/files-search/search.svg").size(13).flex_none().text_color(p.inkMuted))
+          .child(Input.new(this.input).flex_1().h_full().text_size(12.5).text_color(p.inkPrimary))
           .child(
             div()
               .id("files-search-mode-kbd")
@@ -2414,17 +2465,18 @@ export class OverlayController {
               .flex()
               .items_center()
               .justify_center()
-              .rounded(4)
-              .bg(t.raised)
+              .rounded(RADIUS_XS)
+              .bg(p.recessed)
               .border_1()
-              .border_color(t.border)
+              .border_color(p.lineStrong)
+              .font_family(fonts.mono)
               .text_size(10)
-              .text_color(t.dim)
+              .text_color(p.inkSecondary)
               .cursor_pointer()
-              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => this.cycleTab(1, cx))
-              .child("⇥")
+              .child("Tab")
           )
           .child(
             div()
@@ -2435,14 +2487,15 @@ export class OverlayController {
               .flex()
               .items_center()
               .justify_center()
-              .rounded(4)
-              .bg(t.raised)
+              .rounded(RADIUS_XS)
+              .bg(p.recessed)
               .border_1()
-              .border_color(t.border)
+              .border_color(p.lineStrong)
+              .font_family(fonts.mono)
               .text_size(10)
-              .text_color(t.dim)
+              .text_color(p.inkSecondary)
               .cursor_pointer()
-              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click(() => this.closeOverlay())
               .child("Esc")
@@ -2464,7 +2517,7 @@ export class OverlayController {
               .flex_none()
               .min_h(0)
               .p(0)
-              .bg(t.chrome)
+              .bg(p.canvas)
               .overflow_hidden()
               .child(
                 results.length
@@ -2488,7 +2541,7 @@ export class OverlayController {
                       .px(14)
                       .py(16)
                       .text_size(12)
-                      .text_color(t.dim)
+                      .text_color(p.inkMuted)
                       .child(
                         this.query.trim()
                           ? (this.isSearchingFiles || (this.tab !== "files" && this.isSearchingText)
@@ -2504,7 +2557,7 @@ export class OverlayController {
           )
           // Right Preview Pane
           .when(this.showPreview, el =>
-            el.child(this.renderPreviewPane(t, results[this.at], cx, listH, previewW))
+            el.child(this.renderPreviewPane(t, results[this.at], cx, listH, previewW, p, fonts))
           )
       )
       // Zone 4: Flush Slim Bottom Footer Bar (Key hints, result status, compact resize controls)
@@ -2514,24 +2567,25 @@ export class OverlayController {
           .h(FOOTER_H)
           .w_full()
           .flex_none()
-          .bg(t.chrome)
+          .bg(p.canvas)
           .border_t(1)
-          .border_color(t.border)
+          .border_color(p.line)
           .px(8)
           .gap(6)
           .items_center()
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(renderFooterHint("↑↓", "Navigate"))
           .child(renderFooterHint("↵", "Open"))
-          .child(renderFooterHint("⇥", "Mode"))
+          .child(renderFooterHint("Tab", "Mode"))
           .child(renderFooterHint("Esc", "Close"))
-          .child(div().w(1).h(12).flex_none().bg(t.border))
+          .child(div().w(1).h(12).flex_none().bg(p.line))
           .child(
             div()
               .min_w(0)
               .truncate()
+              .font_family(fonts.mono)
               .text_size(10)
-              .text_color(isBusy ? t.muted : t.dim)
+              .text_color(isBusy ? p.inkSecondary : p.inkMuted)
               .child(statusBadgeText)
           )
           // Right: compact resize controls (−, +, reset/expand, drag grip)
@@ -2547,16 +2601,16 @@ export class OverlayController {
                   .id("btn-resize-minus")
                   .h(18)
                   .px(5)
-                  .rounded(4)
-                  .bg(t.raised)
+                  .rounded(RADIUS_XS)
+                  .bg(p.surface)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(p.lineStrong)
                   .cursor_pointer()
                   .flex()
                   .items_center()
                   .justify_center()
-                  .text_color(t.muted)
-                  .hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .text_color(p.inkSecondary)
+                  .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
                   .on_click((_e, cx) => this.adjustWindowSize(-120, -50, cx))
                   .child(svg("mods/files-search/minus.svg").size(9))
               )
@@ -2565,16 +2619,16 @@ export class OverlayController {
                   .id("btn-resize-plus")
                   .h(18)
                   .px(5)
-                  .rounded(4)
-                  .bg(t.raised)
+                  .rounded(RADIUS_XS)
+                  .bg(p.surface)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(p.lineStrong)
                   .cursor_pointer()
                   .flex()
                   .items_center()
                   .justify_center()
-                  .text_color(t.muted)
-                  .hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .text_color(p.inkSecondary)
+                  .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
                   .on_click((_e, cx) => this.adjustWindowSize(120, 50, cx))
                   .child(svg("mods/files-search/plus.svg").size(9))
               )
@@ -2583,16 +2637,16 @@ export class OverlayController {
                   .id("btn-resize-max")
                   .h(18)
                   .px(5)
-                  .rounded(4)
-                  .bg(t.raised)
+                  .rounded(RADIUS_XS)
+                  .bg(p.surface)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(p.lineStrong)
                   .cursor_pointer()
                   .flex()
                   .items_center()
                   .justify_center()
-                  .text_color(t.muted)
-                  .hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .text_color(p.inkSecondary)
+                  .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
                   .on_click((_e, cx) => {
                     if (hasCustomSize) {
                       this.customWidth = null;
@@ -2612,13 +2666,13 @@ export class OverlayController {
                   .id("resize-corner-grip")
                   .h(18)
                   .px(4)
-                  .rounded(4)
+                  .rounded(RADIUS_XS)
                   .cursor_nwse_resize()
                   .flex()
                   .items_center()
                   .justify_center()
-                  .text_color(this.resizing ? t.accent : t.dim)
-                  .hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .text_color(this.resizing ? p.signalRed : p.inkMuted)
+                  .hover(s => s.bg(p.recessed).text_color(p.inkPrimary))
                   .on_mouse_down("left", (e, cx) => this.startResize(e, defaultW, cx))
                   .child(svg("mods/files-search/grip.svg").size(10))
               )
@@ -2630,7 +2684,7 @@ export class OverlayController {
             overlayId: "preview-nav-disambig-overlay",
             menuId: "preview-nav-disambig-menu",
             t,
-            monoFont: settings()?.font_family || "monospace",
+            monoFont: fonts.mono,
             disambig: this.previewDisambig,
             currentRoot: this.previewDisambig?.root || this.searchRoot || "",
             currentServiceName: this.previewDisambig?.serviceName || "",

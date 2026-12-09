@@ -29,8 +29,12 @@ import {
   checking,
 } from "herdr";
 import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
   resolveEditorialPalette,
   resolveEditorialFonts,
+  renderHardwareLed,
 } from "./editorial-ui.js";
 import {
   SIDE_MIN,
@@ -591,17 +595,18 @@ export default class FoundrySidebar extends View {
   // -------------------------------------------------------------------------
 
   headerIconButton(id, iconName, tooltipText, action, t) {
+    const p = resolveEditorialPalette(t);
     return div()
       .id(id)
-      .size(22)
+      .size(24)
       .flex_none()
       .flex()
       .items_center()
       .justify_center()
-      .rounded(5)
-      .text_color(t.muted)
+      .rounded(RADIUS_SM)
+      .text_color(p.inkSecondary)
       .cursor_pointer()
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
       .tooltip(tooltipText)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(action)
@@ -609,12 +614,14 @@ export default class FoundrySidebar extends View {
   }
 
   renderHeader(t, collapsed) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     if (collapsed) {
       return h_flex()
         .size_full()
-        .bg(t.chrome)
+        .bg(p.canvas)
         .border_b(1)
-        .border_color(t.border)
+        .border_color(p.line)
         .items_center()
         .justify_center()
         .child(
@@ -625,44 +632,41 @@ export default class FoundrySidebar extends View {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(5)
-            .text_color(t.muted)
+            .rounded(RADIUS_SM)
+            .text_color(p.inkSecondary)
             .cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Expand Sidebar")
+            .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
+            .tooltip("Expand sidebar")
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .on_click(toggleSidebarWidth)
             .child(svg(iconPath("sidebar")).size(14)),
         );
     }
 
-    const p = resolveEditorialPalette(t);
-    const fonts = resolveEditorialFonts(settings?.());
-    const anyWorking = (agents() ?? []).some((a) => a?.status === "working");
-
     const navItem = (id, iconName, label, action) =>
       h_flex()
         .id(id)
-        .h(30)
+        .h(28)
         .px(10)
         .mx(6)
         .gap(9)
         .items_center()
-        .rounded(8)
+        .rounded(RADIUS_SM)
         .text_size(12.5)
+        .font_medium()
         .text_color(p.inkSecondary)
         .cursor_pointer()
-        .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+        .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click(action)
-        .child(svg(iconPath(iconName)).size(13.5).flex_none().text_color(p.inkSecondary))
+        .child(svg(iconPath(iconName)).size(13.5).flex_none().text_color(p.inkMuted))
         .child(div().min_w(0).truncate().child(label));
 
     return v_flex()
       .size_full()
-      .bg(p.surface)
+      .bg(p.canvas)
       .border_b(1)
-      .border_color(p.borderHairline)
+      .border_color(p.line)
       .font_family(fonts.sans)
       .pb(6)
       .child(
@@ -675,14 +679,16 @@ export default class FoundrySidebar extends View {
           .child(
             h_flex()
               .items_center()
-              .gap(8)
+              .gap(9)
               .min_w(0)
+              .child(div().w(10).h(10).rounded(2).flex_none().bg(p.signalRed))
               .child(
                 div()
                   .min_w(0)
                   .truncate()
-                  .font_family(fonts.serif)
-                  .text_size(18)
+                  .font_family(fonts.sans)
+                  .text_size(14)
+                  .font_semibold()
                   .text_color(p.inkPrimary)
                   .child("Foundry"),
               ),
@@ -695,7 +701,7 @@ export default class FoundrySidebar extends View {
                 this.headerIconButton(
                   "hdr-quick-search",
                   "search",
-                  "Quick Search",
+                  "Quick search",
                   () => run("mod.open", { name: "files-search" }),
                   t,
                 ),
@@ -704,7 +710,7 @@ export default class FoundrySidebar extends View {
                 this.headerIconButton(
                   "hdr-collapse-rail",
                   "sidebar",
-                  "Collapse Sidebar",
+                  "Collapse sidebar",
                   toggleSidebarWidth,
                   t,
                 ),
@@ -737,6 +743,8 @@ export default class FoundrySidebar extends View {
   // -------------------------------------------------------------------------
 
   renderGitTail(g, tree, spaceName, t) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const tail = formatGitTail(g, tree, spaceName);
     return h_flex()
       .flex_auto()
@@ -744,30 +752,30 @@ export default class FoundrySidebar extends View {
       .gap(4)
       .justify_end()
       .items_center()
-      .text_size(11)
-      .text_color(t.dim)
+      .font_family(fonts.mono)
+      .text_size(10.5)
+      .text_color(p.inkMuted)
       .when(Boolean(tail.label), (el) =>
         el.child(div().min_w(0).truncate().child(tail.label)),
       )
       .when(tail.ahead > 0, (el) =>
-        el.child(div().flex_none().text_color(t.ansi2).child(`↑${tail.ahead}`)),
+        el.child(div().flex_none().text_color(p.instrumentGreenInk).child(`↑${tail.ahead}`)),
       )
       .when(tail.behind > 0, (el) =>
-        el.child(div().flex_none().text_color(t.ansi1).child(`↓${tail.behind}`)),
+        el.child(div().flex_none().text_color(p.signalRedInk).child(`↓${tail.behind}`)),
       );
   }
 
   renderSpaceRow({ w, i, g, tree }, t, colorsMap, allSpaces) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const on = Boolean(w.active);
     const fromIndex =
       this.pressed === null ? -1 : allSpaces.findIndex((s) => s.id === this.pressed);
-    const token = resolveSpaceBadgeToken(w.id, colorsMap);
-    const badgeColor = t[token] ?? t.accent;
-    const badgeBg = withAlpha(badgeColor, "26");
 
     return h_flex()
       .w_full()
-      .h(26)
+      .h(28)
       .px(6)
       .items_center()
       .child(
@@ -778,10 +786,12 @@ export default class FoundrySidebar extends View {
           .h(26)
           .px(8)
           .justify_center()
-          .rounded(5)
+          .rounded(RADIUS_SM)
+          .border_1()
+          .border_color(on ? p.line : p.canvas)
           .cursor_pointer()
-          .when(on, (el) => el.bg(t.selected))
-          .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+          .when(on, (el) => el.bg(p.surface))
+          .when(!on, (el) => el.hover((s) => s.bg(p.recessed)))
           .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
           .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) =>
             el.child(
@@ -790,7 +800,7 @@ export default class FoundrySidebar extends View {
                 .left(0)
                 .right(0)
                 .h(2)
-                .bg(t.accent)
+                .bg(p.signalRed)
                 .when(fromIndex < i, (line) => line.bottom(0))
                 .when(fromIndex > i, (line) => line.top(0)),
             ),
@@ -842,11 +852,11 @@ export default class FoundrySidebar extends View {
                     div()
                       .flex_none()
                       .text_size(10.5)
-                      .text_color(t.dim)
+                      .text_color(p.inkMuted)
                       .child(tree),
                   )
                   .child(
-                    svg(iconPath("branch")).size(12).flex_none().text_color(t.dim),
+                    svg(iconPath("branch")).size(12).flex_none().text_color(p.inkMuted),
                   ),
               )
               .when(!tree, (el) =>
@@ -854,13 +864,16 @@ export default class FoundrySidebar extends View {
                   h_flex()
                     .size(16)
                     .flex_none()
-                    .rounded(4)
-                    .bg(badgeBg)
+                    .rounded(RADIUS_XS)
+                    .bg(on ? p.signalRed : p.recessed)
+                    .border_1()
+                    .border_color(on ? p.signalRed : p.line)
                     .items_center()
                     .justify_center()
-                    .text_size(10)
+                    .font_family(fonts.mono)
+                    .text_size(9.5)
                     .font_semibold()
-                    .text_color(badgeColor)
+                    .text_color(on ? p.accentForeground : p.inkSecondary)
                     .child(spaceAvatar(w.name)),
                 ),
               )
@@ -870,7 +883,8 @@ export default class FoundrySidebar extends View {
                   .min_w(SIDE_MIN)
                   .truncate()
                   .text_size(12.5)
-                  .text_color(t.foreground)
+                  .when(on, (el) => el.font_medium())
+                  .text_color(on ? p.inkPrimary : p.inkSecondary)
                   .child(w.name),
               )
               .child(g ? this.renderGitTail(g, tree, w.name, t) : div().flex_1()),
@@ -879,6 +893,9 @@ export default class FoundrySidebar extends View {
   }
 
   renderCompactSpaceRow({ w, i }, t) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const ledTone = w.status === "done" ? "green" : (w.status === "blocked" || w.status === "working") ? "red" : null;
     return h_flex()
       .w_full()
       .h(28)
@@ -890,13 +907,15 @@ export default class FoundrySidebar extends View {
           .relative()
           .w(RAIL_CELL)
           .h(24)
-          .rounded(5)
+          .rounded(RADIUS_SM)
+          .border_1()
+          .border_color(w.active ? p.line : p.canvas)
           .justify_center()
           .items_center()
           .cursor_pointer()
           .tooltip(w.name)
-          .when(w.active, (el) => el.bg(t.selected))
-          .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
+          .when(w.active, (el) => el.bg(p.surface))
+          .when(!w.active, (el) => el.hover((s) => s.bg(p.recessed)))
           .on_click(() => run("space.select", { id: w.id }))
           .on_mouse_down("right", () => {
             openOverlay({
@@ -910,22 +929,26 @@ export default class FoundrySidebar extends View {
           })
           .child(
             div()
-              .text_size(12)
-              .text_color(w.active ? t.foreground : t.muted)
+              .font_family(fonts.mono)
+              .text_size(11.5)
+              .when(w.active, (el) => el.font_semibold())
+              .text_color(w.active ? p.inkPrimary : p.inkSecondary)
               .child(String(i + 1)),
           )
-          .child(
-            div()
-              .absolute()
-              .right(4)
-              .text_size(11)
-              .text_color(resolveStatusColor(t, w.status))
-              .child(statusGlyph(w.status)),
+          .when(Boolean(ledTone), (el) =>
+            el.child(
+              div()
+                .absolute()
+                .right(3)
+                .top(3)
+                .child(renderHardwareLed({ tone: ledTone, size: 5, palette: p })),
+            ),
           ),
       );
   }
 
   renderMachineHeaderItem(item, t, collapsed) {
+    const p = resolveEditorialPalette(t);
     const { machineName: m, machine, repair, connected, rebuilt, login, folded } = item;
     const icon = svg(iconPath(m ? "server" : "monitor")).size(12).flex_none();
     const badge = div()
@@ -933,10 +956,10 @@ export default class FoundrySidebar extends View {
       .right(-3)
       .bottom(-2)
       .size(6)
-      .rounded(3)
+      .rounded_full()
       .border_1()
-      .border_color(t.chrome)
-      .bg(connected ? t.ansi2 : t.dim);
+      .border_color(p.canvas)
+      .bg(connected ? p.instrumentGreen : p.lineStrong);
 
     const head = h_flex()
       .id(`machine-${m ?? "local"}`)
@@ -945,11 +968,11 @@ export default class FoundrySidebar extends View {
       .px(collapsed ? 0 : 8)
       .gap(6)
       .items_center()
-      .rounded(5)
-      .text_size(11)
-      .text_color(t.dim)
+      .rounded(RADIUS_SM)
+      .text_size(11.5)
+      .text_color(p.inkMuted)
       .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
+      .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
       .when(collapsed, (el) =>
         el
           .w(RAIL_CELL)
@@ -958,7 +981,7 @@ export default class FoundrySidebar extends View {
             login
               ? `${m} needs a login: run ${login}. Click to open Machines settings.`
               : m
-                ? `${m} · ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}`
+                ? `${m} (${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")})`
                 : "This computer",
           ),
       )
@@ -977,7 +1000,7 @@ export default class FoundrySidebar extends View {
           div()
             .id(`machine-logout-${m}`)
             .flex_none()
-            .text_color(t.blocked)
+            .text_color(p.signalRedInk)
             .tooltip("Agents stop when you disconnect. Click for the fix.")
             .on_click((_e, cx) => {
               cx.stop_propagation();
@@ -1010,14 +1033,14 @@ export default class FoundrySidebar extends View {
             inner.child(
               h_flex()
                 .flex_none()
-                .gap(3)
+                .gap(4)
                 .items_center()
-                .child(div().max_w(120).truncate().child(repair?.error || "rebuilt ·"))
+                .child(div().max_w(120).truncate().child(repair?.error || "rebuilt"))
                 .child(
                   div()
                     .id(`machine-connect-${m}`)
-                    .text_color(repair?.error ? t.blocked : t.muted)
-                    .hover((s) => s.text_color(t.foreground))
+                    .text_color(repair?.error ? p.signalRedInk : p.inkSecondary)
+                    .hover((s) => s.text_color(p.inkPrimary))
                     .tooltip(
                       repair?.error ||
                         "This machine was rebuilt or replaced. Click to reconnect.",
@@ -1036,8 +1059,8 @@ export default class FoundrySidebar extends View {
                 .id(`machine-add-${m ?? "local"}`)
                 .flex_none()
                 .px(4)
-                .rounded(4)
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .rounded(RADIUS_XS)
+                .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                 .tooltip(`New space on ${m ?? "this computer"}`)
                 .on_click((_e, cx) => {
                   cx.stop_propagation();
@@ -1046,7 +1069,7 @@ export default class FoundrySidebar extends View {
                 .child("+"),
             ),
           )
-          .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
+          .child(renderHardwareLed({ tone: connected ? "green" : "hollow", size: 6, palette: p }))
           .child(
             svg(iconPath(folded ? "chevron-right" : "chevron-down")).size(11).flex_none(),
           ),
@@ -1248,10 +1271,13 @@ export default class FoundrySidebar extends View {
       return this.renderMachineLoadingItem(item, t, collapsed);
     });
 
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     return v_flex()
       .size_full()
       .min_h(0)
-      .bg(t.chrome)
+      .bg(p.canvas)
+      .font_family(fonts.sans)
       .child(
         h_flex()
           .h(28)
@@ -1267,10 +1293,10 @@ export default class FoundrySidebar extends View {
                 .gap(5)
                 .items_center()
                 .cursor_pointer()
-                .rounded(4)
+                .rounded(RADIUS_SM)
                 .px(2)
                 .py(2)
-                .hover((s) => s.text_color(t.foreground))
+                .hover((s) => s.text_color(p.inkPrimary))
                 .on_click((_e, c) => {
                   this.spacesFolded = !this.spacesFolded;
                   this.persistSidebarState();
@@ -1280,23 +1306,27 @@ export default class FoundrySidebar extends View {
                   svg(iconPath(this.spacesFolded ? "chevron-right" : "chevron-down"))
                     .size(11)
                     .flex_none()
-                    .text_color(t.muted),
+                    .text_color(p.inkMuted),
                 )
                 .child(
                   div()
-                    .text_size(10.5)
-                    .font_semibold()
-                    .text_color(t.muted)
-                    .child("SPACES"),
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(p.inkMuted)
+                    .child("Spaces"),
                 )
                 .when(this.spacesFolded && visibleRows.length > 0, (inner) =>
                   inner.child(
                     div()
-                      .px(4)
-                      .rounded(3)
-                      .bg(t.raised)
+                      .px(5)
+                      .py(0.5)
+                      .rounded(RADIUS_XS)
+                      .bg(p.recessed)
+                      .border_1()
+                      .border_color(p.line)
+                      .font_family(fonts.mono)
                       .text_size(10)
-                      .text_color(t.dim)
+                      .text_color(p.inkSecondary)
                       .child(String(visibleRows.length)),
                   ),
                 ),
@@ -1310,11 +1340,11 @@ export default class FoundrySidebar extends View {
               .flex()
               .items_center()
               .justify_center()
-              .rounded(4)
-              .text_color(t.muted)
+              .rounded(RADIUS_SM)
+              .text_color(p.inkSecondary)
               .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .tooltip("New Space")
+              .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
+              .tooltip("New space")
               .on_click(() => run("space.new"))
               .child(svg(iconPath("plus")).size(12)),
           ),
@@ -1351,6 +1381,8 @@ export default class FoundrySidebar extends View {
   // -------------------------------------------------------------------------
 
   renderSortMenu(t) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const activeSort = this.activeAgentSort().id;
     return v_flex()
       .id("foundry-sort-menu")
@@ -1358,14 +1390,15 @@ export default class FoundrySidebar extends View {
       .min_h(0)
       .p(0)
       .gap(0)
-      .rounded(4)
+      .rounded(RADIUS_MD)
       .border_1()
-      .border_color(t.border)
+      .border_color(p.lineStrong)
       .shadow_lg()
       .overflow_hidden()
-      .bg(t.chrome)
+      .bg(p.surface)
+      .font_family(fonts.sans)
       .text_size(12)
-      .text_color(t.foreground)
+      .text_color(p.inkPrimary)
       .child(
         h_flex()
           .h(26)
@@ -1373,20 +1406,21 @@ export default class FoundrySidebar extends View {
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(p.canvas)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(p.line)
           .child(
             div()
-              .text_size(10.5)
-              .font_semibold()
-              .text_color(t.muted)
-              .child("SORT AGENTS"),
+              .text_size(11.5)
+              .font_medium()
+              .text_color(p.inkMuted)
+              .child("Sort agents"),
           ),
       )
       .child(
         v_flex()
-          .py(4)
+          .p(4)
+          .gap(1)
           .children(
             AGENT_SORTS.map((s) => {
               const selected = s.id === activeSort;
@@ -1394,25 +1428,27 @@ export default class FoundrySidebar extends View {
                 .id(`sort-${s.id}`)
                 .relative()
                 .h(28)
-                .px(10)
+                .px(8)
                 .gap(8)
+                .rounded(RADIUS_XS)
                 .items_center()
                 .cursor_pointer()
-                .text_color(t.foreground)
+                .text_color(p.inkPrimary)
                 .when(selected, (el) =>
                   el
-                    .bg(t.selected)
+                    .bg(p.recessed)
+                    .font_semibold()
                     .child(
                       div()
                         .absolute()
                         .left(0)
-                        .top(0)
-                        .bottom(0)
+                        .top(4)
+                        .bottom(4)
                         .w(2)
-                        .bg(t.accent),
+                        .bg(p.signalRed),
                     ),
                 )
-                .hover((el) => el.bg(t.hover))
+                .hover((el) => el.bg(p.recessed))
                 .on_click(() => {
                   const prev = readSharedObject("foundry.agentsState");
                   setShared("foundry.agentsState", { ...prev, sort: s.id });
@@ -1424,12 +1460,12 @@ export default class FoundrySidebar extends View {
                   svg(iconPath(s.icon))
                     .size(13)
                     .flex_none()
-                    .text_color(selected ? t.accent : t.muted),
+                    .text_color(selected ? p.inkPrimary : p.inkSecondary),
                 )
                 .child(div().flex_1().min_w(0).truncate().child(s.label))
                 .when(selected, (el) =>
                   el.child(
-                    svg(iconPath("check")).size(13).flex_none().text_color(t.accent),
+                    svg(iconPath("check")).size(13).flex_none().text_color(p.instrumentGreen),
                   ),
                 );
             }),
@@ -1438,62 +1474,62 @@ export default class FoundrySidebar extends View {
   }
 
   renderAgentStatus(t, status, compact = false) {
-    const color = t[status] ?? t.dim;
+    const p = resolveEditorialPalette(t);
     if (status === "working") {
       return svg(iconPath("spinner"))
         .size(12)
         .mx(1)
         .flex_none()
-        .text_color(t.working)
+        .text_color(p.signalRed)
         .spin(900);
     }
     if (status === "blocked" && compact) {
       return div()
         .size(14)
         .flex_none()
-        .rounded(4)
-        .bg(withAlpha(t.blocked, "26"))
+        .rounded(RADIUS_XS)
+        .bg(p.signalRedSoft)
+        .border_1()
+        .border_color(p.signalRedLine)
         .text_size(10)
         .font_bold()
-        .text_color(t.blocked)
+        .text_color(p.signalRedInk)
         .flex()
         .items_center()
         .justify_center()
         .child("!");
     }
     if (status === "blocked") {
-      return div()
+      return h_flex()
         .flex_none()
         .px(5)
         .h(17)
-        .rounded(4)
-        .bg(withAlpha(t.blocked, "26"))
+        .gap(4)
+        .rounded(RADIUS_XS)
+        .bg(p.signalRedSoft)
+        .border_1()
+        .border_color(p.signalRedLine)
         .text_size(10)
-        .font_semibold()
-        .text_color(t.blocked)
-        .flex()
+        .font_medium()
+        .text_color(p.signalRedInk)
         .items_center()
+        .child(renderHardwareLed({ tone: "red", size: 6, palette: p }))
         .child("Needs you");
     }
     if (status === "idle") {
-      return div()
-        .size(7)
-        .mx(3)
-        .flex_none()
-        .rounded(4)
-        .border(1.5)
-        .border_color(t.idle ?? t.dim);
+      return div().mx(3).flex_none().child(renderHardwareLed({ tone: "hollow", size: 7, palette: p }));
     }
     if (status === "done") {
-      return div().size(7).mx(3).flex_none().rounded(4).bg(color);
+      return div().mx(3).flex_none().child(renderHardwareLed({ tone: "green", size: 7, palette: p }));
     }
     return div().size(7).mx(3).flex_none();
   }
 
   renderSubAgentRow(t, sub, shownAgent, listedMap, compact) {
+    const p = resolveEditorialPalette(t);
     const k = sub.t;
     const st = resolveSubAgentStatus(k, listedMap);
-    const pic = renderProgramIcon(k.program, 13, t.foreground);
+    const pic = renderProgramIcon(k.program, 13, p.inkPrimary);
     const on = Boolean(shownAgent && k.address === shownAgent);
 
     return h_flex()
@@ -1508,13 +1544,13 @@ export default class FoundrySidebar extends View {
           .h(24)
           .pl(32)
           .pr(8)
-          .rounded(5)
+          .rounded(RADIUS_SM)
           .gap(0)
           .items_center()
           .text_size(12)
           .cursor_pointer()
-          .when(on, (el) => el.bg(t.raised))
-          .hover((s) => s.bg(t.hover))
+          .when(on, (el) => el.bg(p.surface).border_1().border_color(p.line))
+          .hover((s) => s.bg(p.recessed))
           .on_click(() =>
             listedMap.has(k.address)
               ? run("pane.focus", { terminal: k.address })
@@ -1529,8 +1565,8 @@ export default class FoundrySidebar extends View {
                 .h(16)
                 .mr(4)
                 .flex_none()
-                .when(Boolean(l), (el) => el.border_l(1.5).border_color(t.border))
-                .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(5)),
+                .when(Boolean(l), (el) => el.border_l(1.5).border_color(p.lineStrong))
+                .when(l === "└" || l === "├", (el) => el.border_b(1.5).rounded_bl(4)),
             ),
           )
           .when(Boolean(pic), (el) => el.child(div().mr(6).child(pic)))
@@ -1539,7 +1575,7 @@ export default class FoundrySidebar extends View {
               .flex_1()
               .min_w(0)
               .truncate()
-              .text_color(on ? t.foreground : t.muted)
+              .text_color(on ? p.inkPrimary : p.inkSecondary)
               .child(k.name || k.template || k.program?.name || k.address),
           )
           .child(this.renderAgentStatus(t, st, compact)),
@@ -1547,12 +1583,19 @@ export default class FoundrySidebar extends View {
   }
 
   renderAgentGroupHeader(group, t, byPriority) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const open = !this.foldedGroups.has(group.id);
     const top = group.members.reduce(
       (best, a) =>
         (AGENT_RANK[a.status] ?? 0) > (AGENT_RANK[best] ?? 0) ? a.status : best,
       null,
     );
+    const labelColor = group.status === "blocked" || group.status === "working"
+      ? p.signalRedInk
+      : group.status === "done"
+        ? p.instrumentGreenInk
+        : p.inkMuted;
 
     return h_flex()
       .w_full()
@@ -1561,10 +1604,10 @@ export default class FoundrySidebar extends View {
       .pt(4)
       .gap(6)
       .items_center()
-      .text_size(10.5)
-      .font_semibold()
+      .text_size(11.5)
+      .font_medium()
       .cursor_pointer()
-      .hover((s) => s.text_color(t.foreground))
+      .hover((s) => s.text_color(p.inkPrimary))
       .id(group.id)
       .on_click((_e, cx) => {
         if (open) this.foldedGroups.add(group.id);
@@ -1575,11 +1618,11 @@ export default class FoundrySidebar extends View {
       .child(
         div()
           .truncate()
-          .text_color(t[group.status] ?? t.dim)
+          .text_color(labelColor)
           .child(group.label),
       )
       .when(byPriority || !open, (el) =>
-        el.child(div().text_color(t.dim).child(String(group.members.length))),
+        el.child(div().font_family(fonts.mono).text_size(10).text_color(p.inkMuted).child(String(group.members.length))),
       )
       .child(div().flex_1())
       .when(!open, (el) =>
@@ -1587,13 +1630,15 @@ export default class FoundrySidebar extends View {
           .when(!byPriority && Boolean(top) && top !== "idle", (inner) =>
             inner.child(this.renderAgentStatus(t, top, true)),
           )
-          .child(svg(iconPath("chevron-right")).size(11).flex_none().text_color(t.dim)),
+          .child(svg(iconPath("chevron-right")).size(11).flex_none().text_color(p.inkMuted)),
       );
   }
 
   renderAgentRow(item, t, listedMap, labels, details, now) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const { agent: a, subs, byPriority } = item;
-    const pic = renderProgramIcon(a.program, 15, t.foreground);
+    const pic = renderProgramIcon(a.program, 15, p.inkPrimary);
     const labelText = labels.get(a.address) ?? "";
     const more = details.get(a.address);
     const machine = extractRemoteMachine(a.address);
@@ -1612,6 +1657,13 @@ export default class FoundrySidebar extends View {
         null,
       );
       const open = !this.foldedAgents.has(a.address);
+      const badgeColor = open
+        ? p.inkMuted
+        : top === "blocked" || top === "working"
+          ? p.signalRedInk
+          : top === "done"
+            ? p.instrumentGreenInk
+            : p.inkMuted;
       return div()
         .id(`fold-${a.address}`)
         .h(18)
@@ -1619,11 +1671,12 @@ export default class FoundrySidebar extends View {
         .gap(3)
         .flex()
         .items_center()
-        .rounded(4)
-        .text_size(10.5)
-        .text_color(open ? t.dim : t[top] ?? t.dim)
+        .rounded(RADIUS_XS)
+        .font_family(fonts.mono)
+        .text_size(10)
+        .text_color(badgeColor)
         .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
         .on_click((_e, cx) => {
           cx.stop_propagation();
           if (open) this.foldedAgents.add(a.address);
@@ -1638,11 +1691,11 @@ export default class FoundrySidebar extends View {
       .id(`pin-${a.address}`)
       .flex_none()
       .p(2)
-      .rounded(4)
-      .text_color(t.dim)
+      .rounded(RADIUS_XS)
+      .text_color(p.inkMuted)
       .cursor_pointer()
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(isPinned ? "Unpin" : "Pin to the top")
+      .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
+      .tooltip(isPinned ? "Unpin" : "Pin to top")
       .on_click((_e, cx) => {
         cx.stop_propagation();
         run("terminal.pin", { terminal: a.address, pinned: !isPinned });
@@ -1651,27 +1704,28 @@ export default class FoundrySidebar extends View {
       })
       .child(svg(iconPath(isPinned ? "pin-off" : "pin")).size(12));
 
-    const p = resolveEditorialPalette(t);
-    const isWorking = a.status === "working";
+    const isBlocked = a.status === "blocked";
+    const rowBg = isBlocked ? p.signalRedSoft : a.focused ? p.surface : p.canvas;
+    const rowBorder = isBlocked ? p.signalRedLine : a.focused ? p.line : p.canvas;
     return h_flex()
       .w_full()
       .h(32)
-      .px(8)
+      .px(6)
       .items_center()
       .child(
         h_flex()
           .id(`ag-${a.address}`)
           .w_full()
           .h(30)
-          .px(9)
-          .rounded(9)
+          .px(8)
+          .rounded(RADIUS_SM)
           .border_1()
-          .border_color(isWorking ? p.accentBorder : a.focused ? p.borderStrong : p.surface)
+          .border_color(rowBorder)
           .items_center()
           .gap(7)
           .cursor_pointer()
-          .bg(a.focused ? p.elevated : isWorking ? p.accentSoft : p.surface)
-          .when(!a.focused && !isWorking, (el) => el.hover((s) => s.bg(p.hover)))
+          .bg(rowBg)
+          .when(!a.focused && !isBlocked, (el) => el.hover((s) => s.bg(p.recessed)))
           .on_hover((on, cx) => {
             if (on) this.hoveredAgent = a.address;
             else if (this.hoveredAgent === a.address) this.hoveredAgent = null;
@@ -1697,7 +1751,7 @@ export default class FoundrySidebar extends View {
             h_flex()
               .flex_1()
               .min_w(0)
-              .gap(4)
+              .gap(5)
               .items_center()
               .child(
                 div()
@@ -1705,7 +1759,8 @@ export default class FoundrySidebar extends View {
                   .max_w(full && more ? 115 : 190)
                   .truncate()
                   .text_size(12.5)
-                  .text_color(idle ? t.muted : t.foreground)
+                  .when(a.focused, (el) => el.font_medium())
+                  .text_color(idle ? p.inkSecondary : p.inkPrimary)
                   .child(displayName),
               )
               .when(full && Boolean(more), (el) =>
@@ -1715,13 +1770,13 @@ export default class FoundrySidebar extends View {
                     .min_w(0)
                     .truncate()
                     .text_size(11.5)
-                    .text_color(t.dim)
-                    .child(`· ${more}`),
+                    .text_color(p.inkMuted)
+                    .child(String(more)),
                 ),
               ),
           )
           .when(Boolean(machine), (el) =>
-            el.child(div().flex_none().text_size(10).text_color(t.dim).child(machine)),
+            el.child(div().flex_none().font_family(fonts.mono).text_size(10).text_color(p.inkMuted).child(machine)),
           )
           .when(subs.length > 0, (el) => el.child(renderFoldBadge()))
           .when(this.hoveredAgent === a.address, (el) => el.child(pinButton))
@@ -1729,8 +1784,9 @@ export default class FoundrySidebar extends View {
             el.child(
               div()
                 .flex_none()
-                .text_size(10.5)
-                .text_color(t.dim)
+                .font_family(fonts.mono)
+                .text_size(10)
+                .text_color(p.inkMuted)
                 .child(formatDuration(now - when)),
             ),
           )
@@ -1739,6 +1795,8 @@ export default class FoundrySidebar extends View {
   }
 
   renderCompactAgentRow(item, t) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const { agent: a, index } = item;
     return h_flex()
       .w_full()
@@ -1752,13 +1810,15 @@ export default class FoundrySidebar extends View {
           .w_full()
           .h(24)
           .px(3)
-          .rounded(5)
+          .rounded(RADIUS_SM)
+          .border_1()
+          .border_color(a.focused ? p.line : p.canvas)
           .items_center()
           .gap(3)
           .cursor_pointer()
           .tooltip(a.space_name || a.title || a.address)
-          .when(a.focused, (el) => el.bg(t.selected))
-          .when(!a.focused, (el) => el.hover((s) => s.bg(t.hover)))
+          .when(a.focused, (el) => el.bg(p.surface))
+          .when(!a.focused, (el) => el.hover((s) => s.bg(p.recessed)))
           .on_click(() => run("pane.focus", { pane: a.pane }))
           .child(
             div()
@@ -1766,8 +1826,9 @@ export default class FoundrySidebar extends View {
               .min_w(0)
               .whitespace_nowrap()
               .text_right()
-              .text_size(11.5)
-              .text_color(a.focused ? t.foreground : t.muted)
+              .font_family(fonts.mono)
+              .text_size(11)
+              .text_color(a.focused ? p.inkPrimary : p.inkSecondary)
               .child(String(index + 1)),
           )
           .child(
@@ -1836,12 +1897,15 @@ export default class FoundrySidebar extends View {
       return this.renderCompactAgentRow(item, t);
     });
 
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     return v_flex()
       .size_full()
       .min_h(0)
-      .bg(t.chrome)
+      .bg(p.canvas)
       .border_t(1)
-      .border_color(t.border)
+      .border_color(p.line)
+      .font_family(fonts.sans)
       .when(!collapsed, (el) =>
         el.child(
           h_flex()
@@ -1856,21 +1920,24 @@ export default class FoundrySidebar extends View {
                 .items_center()
                 .child(
                   div()
-                    .text_size(11.5)
+                    .text_size(12)
                     .font_medium()
-                    .text_color(t.muted)
+                    .text_color(p.inkMuted)
                     .child("Agents"),
                 )
                 .child(
                   div()
                     .px(5)
                     .h(16)
-                    .rounded(4)
-                    .bg(t.raised)
+                    .rounded(RADIUS_XS)
+                    .bg(p.recessed)
+                    .border_1()
+                    .border_color(p.line)
                     .flex()
                     .items_center()
+                    .font_family(fonts.mono)
                     .text_size(10)
-                    .text_color(t.dim)
+                    .text_color(p.inkSecondary)
                     .child(String(ordered.length)),
                 ),
             )
@@ -1882,10 +1949,10 @@ export default class FoundrySidebar extends View {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(4)
-                .text_color(t.muted)
+                .rounded(RADIUS_SM)
+                .text_color(p.inkSecondary)
                 .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                 .tooltip(`Sort agents: ${sort.label}`)
                 .on_click(() =>
                   openOverlay({
@@ -1907,7 +1974,7 @@ export default class FoundrySidebar extends View {
             .px(12)
             .py(6)
             .text_size(11.5)
-            .text_color(t.dim)
+            .text_color(p.inkMuted)
             .child(
               "No active agents yet. Agents appear here when they report status.",
             ),
@@ -1938,12 +2005,12 @@ export default class FoundrySidebar extends View {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(4)
+                .rounded(RADIUS_SM)
                 .text_size(13)
-                .text_color(t.dim)
+                .text_color(p.inkMuted)
                 .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Expand Sidebar")
+                .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
+                .tooltip("Expand sidebar")
                 .on_click(toggleSidebarWidth)
                 .child("»"),
             ),
@@ -1956,6 +2023,8 @@ export default class FoundrySidebar extends View {
   // -------------------------------------------------------------------------
 
   renderFooter(t, collapsed) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const hasUpdate = Boolean(updates()?.app?.ready);
 
     if (collapsed) {
@@ -1964,9 +2033,9 @@ export default class FoundrySidebar extends View {
         .h(36)
         .px(2)
         .gap(2)
-        .bg(t.chrome)
+        .bg(p.canvas)
         .border_t(1)
-        .border_color(t.border)
+        .border_color(p.line)
         .items_center()
         .justify_center()
         .child(
@@ -1978,15 +2047,15 @@ export default class FoundrySidebar extends View {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(4)
-            .text_color(t.muted)
+            .rounded(RADIUS_SM)
+            .text_color(p.inkSecondary)
             .cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
             .tooltip("Settings")
             .on_click(() => run("app.settings"))
             .child(svg(iconPath("settings")).size(12))
             .when(hasUpdate, (el) =>
-              el.child(div().absolute().top(1).right(1).size(5).rounded_full().bg(t.accent)),
+              el.child(div().absolute().top(1).right(1).size(5).rounded_full().bg(p.signalRed)),
             ),
         )
         .child(
@@ -1997,27 +2066,24 @@ export default class FoundrySidebar extends View {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(4)
-            .text_color(t.dim)
+            .rounded(RADIUS_SM)
+            .text_color(p.inkMuted)
             .cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip("Add Machine")
+            .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
+            .tooltip("Add machine")
             .on_click(() => run("mod.open", { name: "machine-add" }))
             .child(svg(iconPath("plus")).size(12)),
         );
     }
-
-    const p = resolveEditorialPalette(t);
-    const fonts = resolveEditorialFonts(settings?.());
 
     return h_flex()
       .size_full()
       .h(46)
       .px(10)
       .gap(6)
-      .bg(p.surface)
+      .bg(p.canvas)
       .border_t(1)
-      .border_color(p.borderHairline)
+      .border_color(p.line)
       .items_center()
       .child(
         h_flex()
@@ -2025,18 +2091,19 @@ export default class FoundrySidebar extends View {
           .h(28)
           .px(8)
           .gap(6)
-          .rounded(8)
+          .rounded(RADIUS_SM)
           .items_center()
           .font_family(fonts.sans)
           .text_size(12)
+          .font_medium()
           .text_color(p.inkSecondary)
           .cursor_pointer()
-          .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+          .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
           .on_click(() => run("app.settings"))
           .child(svg(iconPath("settings")).size(13.5).flex_none())
           .child("Settings")
           .when(hasUpdate, (el) =>
-            el.child(div().size(6).rounded_full().flex_none().bg(p.accent)),
+            el.child(renderHardwareLed({ tone: "red", size: 6, palette: p })),
           ),
       );
   }

@@ -1,13 +1,18 @@
-// Pure editorial design-system logic for Herdr Foundry ("Herdr Editorial + Nodo Antena").
+// Pure design-system logic for Herdr Foundry (Open Factory / Teenage Engineering Instrument System).
+// Four voices only: matte Black & White chassis punctuated by Signal Red and Instrument Green.
 // Zero host imports (no gpui-kit, gpui-base, or herdr) so Node --test exercises it cleanly.
 // Zero hardcoded hex colors: all palette tones derive from Herdr's active theme() tokens.
 
 export const EDITORIAL_THEME_DARK = "foundry-editorial-dark";
 export const EDITORIAL_THEME_LIGHT = "foundry-editorial-light";
 
-export const EDITORIAL_SERIF_FONT = "Liberation Serif";
-export const EDITORIAL_SANS_FALLBACK = "Noto Sans";
-export const EDITORIAL_MONO_FALLBACK = "JetBrainsMono Nerd Font";
+export const RADIUS_XS = 3;
+export const RADIUS_SM = 4;
+export const RADIUS_MD = 6;
+
+export const EDITORIAL_SERIF_FONT = "IBM Plex Sans";
+export const EDITORIAL_SANS_FALLBACK = "IBM Plex Sans";
+export const EDITORIAL_MONO_FALLBACK = "IBM Plex Mono";
 
 export const SIGNAL_PET_IDLE_FRAMES = Object.freeze([
   "signal-pet-idle.svg",
@@ -36,7 +41,7 @@ export const SIGNAL_PET_ICON_FILES = Object.freeze([
 ]);
 
 /**
- * Append an 8-digit hex alpha suffix cleanly to any #RGB / #RRGGBB / #RRGGBBAA color token.
+ * Append an 8-digit hex alpha suffix cleanly to any RGB / RRGGBB / RRGGBBAA color token.
  * Returns the input unchanged if it is not a hex color.
  */
 export function withHexAlpha(color, alphaHex) {
@@ -71,69 +76,113 @@ export function computeHexLuma(hex) {
 }
 
 /**
- * Resolve triple typographic hierarchy: editorial serif, reading/controls sans, metadata/code mono.
+ * Resolve industrial dual typography: sans for UI/headings, mono strictly for code/logs/numbers.
+ * Preserves `serif` property aliased to `sans` for backward compatibility.
  */
 export function resolveEditorialFonts(settingsObj = {}, overrides = {}) {
   const s = settingsObj && typeof settingsObj === "object" ? settingsObj : {};
   const o = overrides && typeof overrides === "object" ? overrides : {};
-  const serif = (typeof o.serif === "string" && o.serif.trim())
-    || EDITORIAL_SERIF_FONT;
   const sans = (typeof o.sans === "string" && o.sans.trim())
     || (typeof s.ui_font === "string" && s.ui_font.trim())
     || EDITORIAL_SANS_FALLBACK;
   const mono = (typeof o.mono === "string" && o.mono.trim())
     || (typeof s.font_family === "string" && s.font_family.trim())
     || EDITORIAL_MONO_FALLBACK;
+  const serif = (typeof o.serif === "string" && o.serif.trim())
+    || sans;
   return { serif, sans, mono };
 }
 
 /**
- * Derive semantic editorial palette tokens strictly from Herdr's live theme() object.
+ * Derive semantic Open Factory instrument palette tokens strictly from Herdr's live theme() object.
  */
 export function resolveEditorialPalette(t = {}) {
   const src = t && typeof t === "object" ? t : {};
-  const canvas = src.background || src.canvas;
-  const surface = src.chrome || src.surface || canvas;
-  const elevated = src.raised || src.popover || surface;
-  const hover = src.hover || elevated;
-  const selected = src.selected || src.selection || hover;
+  const canvas = src.canvas || src.chrome || src.background;
+  const surface = src.surface || src.background || canvas;
+  const recessed = src.raised || src.hover || canvas;
+  const elevated = recessed;
+  const popover = src.popover || surface;
+  const hover = src.hover || recessed;
+  const selected = src.selected || recessed;
   const inkPrimary = src.foreground;
   const inkBody = src.foreground;
   const inkSecondary = src.muted || inkPrimary;
   const inkMuted = src.dim || inkSecondary;
-  const accent = src.accent || src.working || inkPrimary;
-  const accentForeground = src.accent_foreground || src.solid_foreground || canvas;
-  const working = src.working || accent;
-  const blocked = src.blocked || src.ansi3 || accent;
-  const done = src.done || src.ansi2 || accent;
-  const error = src.ansi1 || blocked;
 
   const isDark = typeof src.is_dark === "boolean"
     ? src.is_dark
-    : computeHexLuma(canvas) < 0.5;
+    : computeHexLuma(surface || canvas) < 0.5;
 
-  const borderHairline = src.border || withHexAlpha(inkPrimary, isDark ? "18" : "1a");
-  const borderStrong = withHexAlpha(inkPrimary, isDark ? "2e" : "33");
-  const accentSoft = withHexAlpha(accent, isDark ? "24" : "1a");
-  const accentBorder = withHexAlpha(accent, isDark ? "66" : "55");
+  const screenBg = src.ansi0 || (isDark ? canvas : inkPrimary);
+  const screenFg = isDark ? inkPrimary : surface;
+
+  const line = src.border || withHexAlpha(inkPrimary, isDark ? "18" : "1a");
+  const borderHairline = line;
+  const lineStrong = withHexAlpha(inkPrimary, isDark ? "38" : "36");
+  const borderStrong = lineStrong;
+  const lineInk = inkPrimary;
+
+  const signalRed = src.accent || src.working || inkPrimary;
+  const signalRedInk = isDark ? (src.ansi9 || signalRed) : (src.ansi1 || signalRed);
+  const signalRedSoft = withHexAlpha(signalRed, isDark ? "22" : "14");
+  const signalRedLine = withHexAlpha(signalRed, isDark ? "55" : "4d");
+
+  const instrumentGreen = src.done || src.ansi2 || inkPrimary;
+  const instrumentGreenInk = src.ansi10 || instrumentGreen;
+  const instrumentGreenSoft = withHexAlpha(instrumentGreen, isDark ? "20" : "14");
+  const instrumentGreenLine = withHexAlpha(instrumentGreen, isDark ? "55" : "4d");
+
+  const diffAddBg = instrumentGreenSoft;
+  const diffAddFg = instrumentGreenInk;
+  const diffDelBg = signalRedSoft;
+  const diffDelFg = signalRedInk;
+
+  const accent = signalRed;
+  const accentForeground = src.accent_foreground || src.solid_foreground || surface;
+  const accentSoft = signalRedSoft;
+  const accentBorder = signalRedLine;
+  const working = signalRed;
+  const blocked = signalRed;
+  const done = instrumentGreen;
+  const error = signalRedInk;
 
   return {
     isDark,
     canvas,
     surface,
+    recessed,
     elevated,
+    popover,
     hover,
     selected,
+    screenBg,
+    screenFg,
     inkPrimary,
     inkBody,
     inkSecondary,
     inkMuted,
+    line,
+    lineStrong,
+    lineInk,
+    borderHairline,
+    borderStrong,
+    signalRed,
+    signalRedInk,
+    signalRedSoft,
+    signalRedLine,
+    instrumentGreen,
+    instrumentGreenInk,
+    instrumentGreenSoft,
+    instrumentGreenLine,
+    diffAddBg,
+    diffAddFg,
+    diffDelBg,
+    diffDelFg,
     accent,
     accentForeground,
     accentSoft,
     accentBorder,
-    borderHairline,
-    borderStrong,
     working,
     blocked,
     done,
@@ -142,12 +191,12 @@ export function resolveEditorialPalette(t = {}) {
 }
 
 /**
- * Determine the next editorial theme when toggling between Light and Dark modes.
+ * Determine the next Foundry theme when toggling between Field Chalk (Light) and Obsidian Chassis (Dark).
  */
 export function nextEditorialThemeName(t = {}) {
   const isDark = typeof t?.is_dark === "boolean"
     ? t.is_dark
-    : computeHexLuma(t?.background) < 0.5;
+    : computeHexLuma(t?.surface || t?.background) < 0.5;
   return isDark ? EDITORIAL_THEME_LIGHT : EDITORIAL_THEME_DARK;
 }
 
@@ -167,14 +216,22 @@ export function resolveSignalPetFrame(state = "idle", tick = 0) {
 }
 
 /**
- * Format an uppercase editorial section label.
+ * Format a calm sentence-case section label (no tracked-out ALL-CAPS eyebrows).
+ * Pure ALL-CAPS inputs (e.g. "ACTIONS", "REMOTE MACHINES") are normalized to sentence case;
+ * mixed-case inputs preserve intentional casing cleanly.
  */
 export function formatSectionLabel(text) {
-  return String(text || "").trim().toUpperCase();
+  const cleaned = String(text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  const hasLetters = /[A-Za-z]/.test(cleaned);
+  if (hasLetters && cleaned === cleaned.toUpperCase()) {
+    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
+  }
+  return cleaned;
 }
 
 /**
- * Format a compact editorial query title cleanly on a single or multi-line display.
+ * Format a compact query title cleanly on a single or multi-line display.
  */
 export function formatEditorialQueryTitle(text, maxChars = 240) {
   const cleaned = String(text || "").replace(/\s+/g, " ").trim();
@@ -184,7 +241,7 @@ export function formatEditorialQueryTitle(text, maxChars = 240) {
 }
 
 /**
- * Extract compact Perplexity-style source card descriptors from a tool group's items.
+ * Extract compact verified source / tool card descriptors from a tool group's items.
  */
 export function extractSourceCardsFromTools(tools = [], maxCards = 6) {
   if (!Array.isArray(tools) || tools.length === 0) return [];

@@ -7,6 +7,9 @@ import { fileURLToPath } from "node:url";
 import {
   EDITORIAL_THEME_DARK,
   EDITORIAL_THEME_LIGHT,
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
   SIGNAL_PET_ICON_FILES,
   withHexAlpha,
   computeHexLuma,
@@ -65,30 +68,72 @@ test("shared editorial-ui modules and Nodo Antena SVGs stay byte-identical acros
   }
 });
 
-test("editorial themes match Perplexity Light & Dark palette specification", () => {
+test("foundry themes match Open Factory Obsidian Chassis Dark & Field Chalk Light specification", () => {
   const dark = JSON.parse(readFileSync(resolve(ROOT, "themes/foundry-editorial-dark.json"), "utf8"));
   const light = JSON.parse(readFileSync(resolve(ROOT, "themes/foundry-editorial-light.json"), "utf8"));
 
-  assert.equal(dark.colors.background, "#191A1A");
-  assert.equal(dark.colors.surface, "#202222");
-  assert.equal(dark.colors.raised, "#262828");
-  assert.equal(dark.colors.foreground, "#ECECE9");
-  assert.equal(dark.colors.accent, "#2FB8C6");
+  assert.equal(dark.colors.canvas, "#111110");
+  assert.equal(dark.colors.background, "#191918");
+  assert.equal(dark.colors.surface, "#191918");
+  assert.equal(dark.colors.raised, "#222220");
+  assert.equal(dark.colors.foreground, "#F3F3EE");
+  assert.equal(dark.colors.accent, "#FF4D1A");
+  assert.equal(dark.colors.done, "#18C964");
 
-  assert.equal(light.colors.background, "#FCFCF9");
-  assert.equal(light.colors.surface, "#F3F3EE");
-  assert.equal(light.colors.raised, "#FFFFFF");
-  assert.equal(light.colors.foreground, "#13343B");
-  assert.equal(light.colors.accent, "#20808D");
+  assert.equal(light.colors.canvas, "#F5F5F2");
+  assert.equal(light.colors.background, "#FFFFFF");
+  assert.equal(light.colors.surface, "#FFFFFF");
+  assert.equal(light.colors.raised, "#EAEAE4");
+  assert.equal(light.colors.foreground, "#141413");
+  assert.equal(light.colors.accent, "#FF3B00");
+  assert.equal(light.colors.done, "#009E4F");
 
-  const darkPalette = resolveEditorialPalette(dark.colors);
+  const darkPalette = resolveEditorialPalette({
+    ...dark.colors,
+    ansi0: dark.ansi[0],
+    ansi1: dark.ansi[1],
+    ansi2: dark.ansi[2],
+    ansi9: dark.ansi[9],
+    ansi10: dark.ansi[10],
+  });
   assert.equal(darkPalette.isDark, true);
-  assert.equal(darkPalette.accent, "#2FB8C6");
+  assert.equal(darkPalette.canvas, "#111110");
+  assert.equal(darkPalette.surface, "#191918");
+  assert.equal(darkPalette.recessed, "#222220");
+  assert.equal(darkPalette.screenBg, "#0A0A09");
+  assert.equal(darkPalette.screenFg, "#F3F3EE");
+  assert.equal(darkPalette.line, "#2B2B28");
+  assert.equal(darkPalette.lineInk, "#F3F3EE");
+  assert.equal(darkPalette.signalRed, "#FF4D1A");
+  assert.equal(darkPalette.signalRedInk, "#FF7A52");
+  assert.equal(darkPalette.instrumentGreen, "#18C964");
+  assert.equal(darkPalette.instrumentGreenInk, "#4BE38A");
+  assert.equal(darkPalette.diffAddFg, "#4BE38A");
+  assert.equal(darkPalette.diffDelFg, "#FF7A52");
   assert.equal(nextEditorialThemeName(dark.colors), EDITORIAL_THEME_LIGHT);
 
-  const lightPalette = resolveEditorialPalette(light.colors);
+  const lightPalette = resolveEditorialPalette({
+    ...light.colors,
+    ansi0: light.ansi[0],
+    ansi1: light.ansi[1],
+    ansi2: light.ansi[2],
+    ansi9: light.ansi[9],
+    ansi10: light.ansi[10],
+  });
   assert.equal(lightPalette.isDark, false);
-  assert.equal(lightPalette.accent, "#20808D");
+  assert.equal(lightPalette.canvas, "#F5F5F2");
+  assert.equal(lightPalette.surface, "#FFFFFF");
+  assert.equal(lightPalette.recessed, "#EAEAE4");
+  assert.equal(lightPalette.screenBg, "#151514");
+  assert.equal(lightPalette.screenFg, "#FFFFFF");
+  assert.equal(lightPalette.line, "#DCDCD5");
+  assert.equal(lightPalette.lineInk, "#141413");
+  assert.equal(lightPalette.signalRed, "#FF3B00");
+  assert.equal(lightPalette.signalRedInk, "#C72E00");
+  assert.equal(lightPalette.instrumentGreen, "#009E4F");
+  assert.equal(lightPalette.instrumentGreenInk, "#00753A");
+  assert.equal(lightPalette.diffAddFg, "#00753A");
+  assert.equal(lightPalette.diffDelFg, "#C72E00");
   assert.equal(nextEditorialThemeName(light.colors), EDITORIAL_THEME_DARK);
 });
 
@@ -113,18 +158,30 @@ test("resolveSignalPetFrame handles idle and thinking 2-state animation cleanly"
   assert.equal(fallback.file, "signal-pet-idle.svg");
 });
 
-test("typography, hex alpha, section label, and source card helpers work cleanly", () => {
+test("radii, typography, hex alpha, sentence-case section labels, and source card helpers work cleanly", () => {
+  assert.equal(RADIUS_XS, 3);
+  assert.equal(RADIUS_SM, 4);
+  assert.equal(RADIUS_MD, 6);
+
+  const defaultFonts = resolveEditorialFonts();
+  assert.equal(defaultFonts.sans, "IBM Plex Sans");
+  assert.equal(defaultFonts.mono, "IBM Plex Mono");
+  assert.equal(defaultFonts.serif, "IBM Plex Sans");
+
   const fonts = resolveEditorialFonts({ ui_font: "Inter", font_family: "JetBrains Mono" });
   assert.equal(fonts.sans, "Inter");
   assert.equal(fonts.mono, "JetBrains Mono");
-  assert.ok(fonts.serif.length > 0);
+  assert.equal(fonts.serif, "Inter");
 
-  assert.equal(withHexAlpha("#20808D", "1a"), "#20808D1a");
+  assert.equal(withHexAlpha("#FF3B00", "1a"), "#FF3B001a");
   assert.equal(withHexAlpha("#abc", "20"), "#aabbcc20");
-  assert.ok(computeHexLuma("#FCFCF9") > 0.9);
-  assert.ok(computeHexLuma("#191A1A") < 0.2);
+  assert.ok(computeHexLuma("#F5F5F2") > 0.9);
+  assert.ok(computeHexLuma("#111110") < 0.15);
 
-  assert.equal(formatSectionLabel("  Sources & Activity "), "SOURCES & ACTIVITY");
+  assert.equal(formatSectionLabel("  Sources & Activity "), "Sources & Activity");
+  assert.equal(formatSectionLabel("ACTIONS"), "Actions");
+  assert.equal(formatSectionLabel("REMOTE MACHINES"), "Remote machines");
+  assert.equal(formatSectionLabel("PR Review"), "PR Review");
   assert.equal(formatEditorialQueryTitle("  Hello   world  ", 20), "Hello world");
   assert.equal(formatEditorialQueryTitle("abcdefghij", 5), "abcd…");
 
@@ -137,4 +194,29 @@ test("typography, hex alpha, section label, and source card helpers work cleanly
   assert.equal(cards[0].title, "main.js");
   assert.equal(cards[0].domain, "mods/agent-chat");
   assert.equal(cards[1].status, "running");
+});
+
+test("regression: no mod or shared UI file passes CSS transparent string to GPUI color setters", () => {
+  const uiFiles = [
+    "shared/editorial-ui.js",
+    "shared/dropdown.js",
+    "shared/markdown-view.js",
+    "shared/diagnostics.js",
+    "mods/foundry-tabs/main.js",
+    "mods/foundry-sidebar/main.js",
+    "mods/foundry-status/main.js",
+    "mods/foundry-modals/main.js",
+    "mods/agent-chat/main.js",
+    "mods/files-search/overlay-controller.js",
+    "mods/files-search/panel-controller.js",
+    "mods/files-search/viewer-controller.js",
+    "mods/files-search/code-viewer.js",
+    "mods/changes-review/main.js",
+    "mods/pr-review/main.js",
+    "mods/git-history/main.js",
+  ];
+  for (const rel of uiFiles) {
+    const src = readFileSync(resolve(ROOT, rel), "utf8");
+    assert.equal(/["']transparent["']/.test(src), false, `${rel} must not use invalid GPUI color string "transparent"`);
+  }
 });

@@ -13,6 +13,14 @@ import {
   computeScrollbarMetrics,
   resolveWheelLineDelta,
 } from "./search-logic.js";
+import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  resolveEditorialFonts,
+  formatSectionLabel,
+} from "./editorial-ui.js";
 
 export const CODE_VIEWER_LINE_HEIGHT = 20;
 let pendingTokenPointerDown = null;
@@ -25,7 +33,8 @@ export function computeCodeGutterWidth(totalLines = 1) {
   return Math.max(40, digits * 8 + 18);
 }
 
-function appendQueryMatchedChunks(targetChildren, text, query, style, t, monoFont, isTargetSymbolMatch) {
+function appendQueryMatchedChunks(targetChildren, text, query, style, t, monoFont, isTargetSymbolMatch, palette = null) {
+  const p = palette || resolveEditorialPalette(t);
   if (!query || !text) {
     targetChildren.push(
       div()
@@ -34,8 +43,8 @@ function appendQueryMatchedChunks(targetChildren, text, query, style, t, monoFon
         .text_size(11.5)
         .font_family(monoFont)
         .when(Boolean(style.bold), el => el.font_semibold())
-        .when(isTargetSymbolMatch, el => el.bg(t.selected).rounded(3).px(1))
         .text_color(style.color)
+        .when(isTargetSymbolMatch, el => el.bg(p.signalRed).text_color(p.accentForeground).rounded(2).px(1).font_semibold())
         .child(text)
     );
     return;
@@ -67,8 +76,8 @@ function appendQueryMatchedChunks(targetChildren, text, query, style, t, monoFon
         .text_size(11.5)
         .font_family(monoFont)
         .when(Boolean(style.bold), el => el.font_semibold())
-        .when(isTargetSymbolMatch, el => el.bg(t.selected).rounded(3).px(1))
         .text_color(style.color)
+        .when(isTargetSymbolMatch, el => el.bg(p.signalRed).text_color(p.accentForeground).rounded(2).px(1).font_semibold())
         .child(text)
     );
     return;
@@ -95,8 +104,8 @@ function appendQueryMatchedChunks(targetChildren, text, query, style, t, monoFon
         .font_family(monoFont)
         .font_semibold()
         .rounded(2)
-        .bg(t.accent)
-        .text_color(t.background)
+        .bg(p.signalRed)
+        .text_color(p.accentForeground)
         .child(text.slice(matchIdx, matchIdx + lowerQuery.length))
     );
     cursor = matchIdx + lowerQuery.length;
@@ -138,6 +147,7 @@ export function renderInteractiveTokenSegments({
   onTokenHover = null,
   onTokenClick = null,
 }) {
+  const p = resolveEditorialPalette(t);
   const rowChildren = [];
   if (!Array.isArray(segments) || segments.length === 0) {
     rowChildren.push(div().flex_none().whitespace_nowrap().text_size(11.5).font_family(monoFont).child("\u00a0"));
@@ -163,7 +173,7 @@ export function renderInteractiveTokenSegments({
       );
 
       if (!isNavigable) {
-        appendQueryMatchedChunks(rowChildren, segText, query, style, t, monoFont, isNavTargetMatch);
+        appendQueryMatchedChunks(rowChildren, segText, query, style, t, monoFont, isNavTargetMatch, p);
         continue;
       }
 
@@ -177,8 +187,8 @@ export function renderInteractiveTokenSegments({
         .when(Boolean(style.bold) && !isNavTargetMatch, el => el.font_semibold())
         .when(isNavTargetMatch && !isHoveredNav, el =>
           el
-            .bg(t.accent)
-            .text_color(t.background)
+            .bg(p.signalRed)
+            .text_color(p.accentForeground)
             .rounded(2)
             .font_semibold()
         )
@@ -186,7 +196,7 @@ export function renderInteractiveTokenSegments({
           el
             .cursor_pointer()
             .underline()
-            .text_color(t.ansi4)
+            .text_color(p.signalRedInk)
         )
         .on_hover((hovered, cx) => {
           onTokenHover?.(hovered ? tokenKey : null, tokenKey, cx);
@@ -219,12 +229,12 @@ export function renderInteractiveTokenSegments({
         });
 
       const innerStyle = isHoveredNav
-        ? { ...style, color: t.ansi4 }
+        ? { ...style, color: p.signalRedInk }
         : isNavTargetMatch
-          ? { ...style, color: t.background, bold: true }
+          ? { ...style, color: p.accentForeground, bold: true }
           : style;
       const innerChunks = [];
-      appendQueryMatchedChunks(innerChunks, segText, query, innerStyle, t, monoFont, false);
+      appendQueryMatchedChunks(innerChunks, segText, query, innerStyle, t, monoFont, false, p);
       rowChildren.push(tokenEl.children(innerChunks));
     }
   }
@@ -250,6 +260,7 @@ export function renderViewerNavToolbar({
   onCopyFile = null,
   onToggleSelectText = null,
 }) {
+  const p = resolveEditorialPalette(t);
   return h_flex()
     .flex_none()
     .items_center()
@@ -257,25 +268,26 @@ export function renderViewerNavToolbar({
     .child(
       h_flex()
         .items_center()
-        .gap(2)
+        .gap(3)
         .child(
           div()
             .id("viewer-nav-back")
             .h(22)
             .px(7)
-            .rounded(4)
+            .rounded(RADIUS_SM)
             .flex()
             .items_center()
             .justify_center()
             .border_1()
-            .border_color(t.border)
-            .bg(t.background)
+            .border_color(p.lineStrong)
+            .bg(p.surface)
             .text_size(11.5)
-            .text_color(canBack ? t.foreground : t.dim)
+            .text_color(canBack ? p.inkPrimary : p.inkMuted)
+            .when(!canBack, el => el.opacity(0.45))
             .when(canBack && typeof onBack === "function", el =>
               el
                 .cursor_pointer()
-                .hover(s => s.bg(t.hover).border_color(t.accent))
+                .hover(s => s.border_color(p.lineInk).bg(p.surface))
                 .on_click((_e, cx) => onBack(cx))
             )
             .child("←")
@@ -285,19 +297,20 @@ export function renderViewerNavToolbar({
             .id("viewer-nav-forward")
             .h(22)
             .px(7)
-            .rounded(4)
+            .rounded(RADIUS_SM)
             .flex()
             .items_center()
             .justify_center()
             .border_1()
-            .border_color(t.border)
-            .bg(t.background)
+            .border_color(p.lineStrong)
+            .bg(p.surface)
             .text_size(11.5)
-            .text_color(canForward ? t.foreground : t.dim)
+            .text_color(canForward ? p.inkPrimary : p.inkMuted)
+            .when(!canForward, el => el.opacity(0.45))
             .when(canForward && typeof onForward === "function", el =>
               el
                 .cursor_pointer()
-                .hover(s => s.bg(t.hover).border_color(t.accent))
+                .hover(s => s.border_color(p.lineInk).bg(p.surface))
                 .on_click((_e, cx) => onForward(cx))
             )
             .child("→")
@@ -310,17 +323,17 @@ export function renderViewerNavToolbar({
             .id("viewer-copy-file-btn")
             .h(22)
             .px(8)
-            .rounded(4)
+            .rounded(RADIUS_SM)
             .flex()
             .items_center()
             .border_1()
-            .border_color(copiedFile ? t.ansi2 : t.border)
-            .bg(t.background)
+            .border_color(copiedFile ? p.instrumentGreenLine : p.lineStrong)
+            .bg(copiedFile ? p.instrumentGreenSoft : p.surface)
             .text_size(11)
             .font_medium()
-            .text_color(copiedFile ? t.ansi2 : t.dim)
+            .text_color(copiedFile ? p.instrumentGreenInk : p.inkPrimary)
             .cursor_pointer()
-            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .hover(s => s.border_color(copiedFile ? p.instrumentGreen : p.lineInk))
             .on_click((_e, cx) => onCopyFile?.(cx))
             .child(copiedFile ? "Copied ✓" : "Copy")
         )
@@ -329,17 +342,18 @@ export function renderViewerNavToolbar({
             .id("viewer-select-text-toggle")
             .h(22)
             .px(8)
-            .rounded(4)
+            .rounded(RADIUS_SM)
             .flex()
             .items_center()
             .border_1()
-            .border_color(selectTextMode ? t.accent : t.border)
-            .bg(selectTextMode ? t.selected : t.background)
+            .border_color(selectTextMode ? p.lineInk : p.lineStrong)
+            .bg(selectTextMode ? p.recessed : p.surface)
             .text_size(11)
-            .font_medium()
-            .text_color(selectTextMode ? t.accent : t.dim)
+            .when(selectTextMode, b => b.font_semibold())
+            .when(!selectTextMode, b => b.font_medium())
+            .text_color(p.inkPrimary)
             .cursor_pointer()
-            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .hover(s => s.border_color(p.lineInk))
             .on_click((_e, cx) => onToggleSelectText?.(cx))
             .child("Select Text")
         )
@@ -374,6 +388,7 @@ export function renderCodeViewerBody({
   onScrollDelta = null,
   onSizeChange = null,
 }) {
+  const p = resolveEditorialPalette(t);
   const rows = doc?.rows || [];
   const gutterW = computeCodeGutterWidth(doc?.totalLines || 1);
   const vpH = Math.max(120, Number(viewportHeight) || 560);
@@ -397,22 +412,29 @@ export function renderCodeViewerBody({
         .flex_none()
         .items_center()
         .pr(16)
-        .when(isTargetLine, el => el.bg(t.selected).border_l(2).border_color(t.accent))
+        .when(isTargetLine, el => el.bg(p.signalRedSoft).border_l(2).border_color(p.signalRed))
         .when(!isTargetLine, el => el.pl(2))
         .child(
           div()
             .id(`${idPrefix}-lnum-${row.rowIndex}`)
             .w(gutterW)
+            .h_full()
             .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
             .pr(10)
+            .when(!blameEnabled, el => el.mr(10))
+            .border_r(1)
+            .border_color(p.line)
             .text_size(11)
             .font_family(monoFont)
             .text_right()
-            .text_color(isCopiedLine ? t.ansi2 : (isTargetLine ? t.accent : t.dim))
+            .text_color(isCopiedLine ? p.instrumentGreenInk : (isTargetLine ? p.signalRedInk : p.inkMuted))
             .when(row.isFirstWrap && typeof onCopyLine === "function", el =>
               el
                 .cursor_pointer()
-                .hover(s => s.text_color(t.foreground))
+                .hover(s => s.text_color(p.inkPrimary))
                 .on_click((_e, cx) => {
                   cx?.stop_propagation?.();
                   onCopyLine(row.lineNum, cx);
@@ -434,7 +456,7 @@ export function renderCodeViewerBody({
               .gap(4)
               .items_center()
               .border_r(1)
-              .border_color(t.border)
+              .border_color(p.line)
               .font_family(monoFont)
               .text_size(10.5)
               .when(row.isFirstWrap && Boolean(formatted), bEl =>
@@ -444,18 +466,18 @@ export function renderCodeViewerBody({
                       .flex_1()
                       .min_w(0)
                       .truncate()
-                      .text_color(formatted.uncommitted ? (t.yellow || t.accent) : t.muted)
+                      .text_color(formatted.uncommitted ? p.signalRedInk : p.inkSecondary)
                       .child(formatted.author)
                   )
                   .child(
                     div()
                       .flex_none()
-                      .text_color(t.dim)
+                      .text_color(p.inkMuted)
                       .child(formatted.date)
                   )
               )
               .when(row.isFirstWrap && !formatted && Boolean(blameLoading), bEl =>
-                bEl.child(div().text_color(t.dim).child("…"))
+                bEl.child(div().text_color(p.inkMuted).child("…"))
               )
           );
         })
@@ -490,6 +512,7 @@ export function renderCodeViewerBody({
     .w_full()
     .min_w(0)
     .relative()
+    .bg(p.surface)
     .overflow_hidden()
     .when(typeof onSizeChange === "function", el =>
       el.on_size_change((size, cx) => onSizeChange(size?.width || 0, size?.height || 0, cx))
@@ -550,9 +573,9 @@ export function renderCodeViewerBody({
               .w(6)
               .h(scrollbar.thumbHeight)
               .flex_none()
-              .rounded(3)
-              .bg(t.border)
-              .hover(s => s.bg(t.muted))
+              .rounded(RADIUS_XS)
+              .bg(p.lineStrong)
+              .hover(s => s.bg(p.inkMuted))
           )
           .child(
             div()
@@ -583,6 +606,7 @@ export function renderNavToastBanner({
   onDismiss = null,
 }) {
   if (!notice || !notice.message) return null;
+  const p = resolveEditorialPalette(t);
   const isWarn = notice.level === "warn";
   return h_flex()
     .id(id)
@@ -590,28 +614,29 @@ export function renderNavToastBanner({
     .py(5)
     .gap(8)
     .items_center()
-    .rounded(6)
-    .bg(t.raised)
+    .rounded(RADIUS_SM)
+    .bg(p.screenBg)
     .border_1()
-    .border_color(isWarn ? t.ansi3 : t.ansi4)
+    .border_color(p.lineStrong)
     .text_size(11.5)
-    .text_color(t.foreground)
+    .text_color(p.screenFg)
     .child(
       div()
         .w(6)
         .h(6)
-        .rounded(3)
+        .rounded_full()
         .flex_none()
-        .bg(isWarn ? t.ansi3 : t.ansi4)
+        .bg(isWarn ? p.signalRed : p.instrumentGreen)
     )
     .child(div().flex_1().min_w(0).truncate().child(notice.message))
     .when(typeof onDismiss === "function", el =>
       el.child(
         div()
           .text_size(11)
-          .text_color(t.dim)
+          .text_color(p.screenFg)
+          .opacity(0.75)
           .cursor_pointer()
-          .hover(s => s.text_color(t.foreground))
+          .hover(s => s.opacity(1))
           .on_click((_e, cx) => {
             cx?.stop_propagation?.();
             onDismiss(cx);
@@ -709,7 +734,8 @@ export function renderNavDisambiguationPopover({
     }
   };
 
-  const themeObj = t || {};
+  const p = resolveEditorialPalette(t);
+  const fonts = resolveEditorialFonts();
   const headerEl = h_flex()
     .h(headerHeight)
     .w_full()
@@ -717,31 +743,33 @@ export function renderNavDisambiguationPopover({
     .px(8)
     .gap(6)
     .items_center()
-    .bg(themeObj.chrome || themeObj.raised || themeObj.background)
+    .bg(p.canvas)
     .border_b(1)
-    .border_color(themeObj.border)
-    .child(div().w(6).h(6).rounded_full().flex_none().bg(themeObj.accent || themeObj.foreground))
+    .border_color(p.line)
+    .child(div().w(6).h(6).rounded_full().flex_none().bg(p.signalRed))
     .child(
       div()
         .flex_1()
         .min_w(0)
         .truncate()
-        .text_size(10.5)
+        .font_family(fonts.sans)
+        .text_size(11.5)
         .font_semibold()
-        .text_color(themeObj.muted || themeObj.foreground)
-        .child(String(headerMeta.title || "").toUpperCase())
+        .text_color(p.inkPrimary)
+        .child(formatSectionLabel(headerMeta.title || ""))
     )
     .child(
       div()
         .flex_none()
         .px(5)
         .py(0.5)
-        .rounded(4)
-        .bg(themeObj.raised || themeObj.background)
+        .rounded(RADIUS_XS)
+        .bg(p.recessed)
         .border_1()
-        .border_color(themeObj.border)
+        .border_color(p.line)
+        .font_family(monoFont)
         .text_size(10)
-        .text_color(themeObj.dim || themeObj.muted)
+        .text_color(p.inkSecondary)
         .child(headerMeta.countText)
     )
     .child(
@@ -749,14 +777,15 @@ export function renderNavDisambiguationPopover({
         .flex_none()
         .px(5)
         .py(1)
-        .rounded(4)
-        .bg(themeObj.raised || themeObj.background)
+        .rounded(RADIUS_XS)
+        .bg(p.recessed)
         .border_1()
-        .border_color(themeObj.border)
+        .border_color(p.lineStrong)
+        .font_family(monoFont)
         .text_size(10)
-        .text_color(themeObj.dim)
+        .text_color(p.inkSecondary)
         .cursor_pointer()
-        .hover((s) => s.bg(themeObj.hover).text_color(themeObj.foreground))
+        .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((e, cx) => {
           cx.stop_propagation();

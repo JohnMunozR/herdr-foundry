@@ -3,6 +3,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
+import { RADIUS_SM, resolveEditorialPalette } from "./editorial-ui.js";
 import * as fsPromises from "fs/promises";
 import { join } from "path";
 import { appHome, window as herdrWindow, spaces, shared, setShared, notify } from "herdr";
@@ -685,7 +686,7 @@ export function createModLogger(modName, opts = {}) {
  * letting the user retry or export a merged JSON diagnostic report with one click.
  */
 export function renderErrorFallbackCard({ modName = "mod", errorSummary = "Unexpected render error", t = {}, onRetry = null, onExport = null } = {}) {
-  const errColor = t.blocked || t.ansi1 || t.foreground;
+  const p = resolveEditorialPalette(t || {});
   return v_flex()
     .id(`diag-fallback-${safeModSlug(modName)}`)
     .size_full()
@@ -693,29 +694,35 @@ export function renderErrorFallbackCard({ modName = "mod", errorSummary = "Unexp
     .gap(8)
     .items_start()
     .justify_center()
-    .bg(t.background)
-    .text_color(t.foreground)
+    .bg(p.surface)
+    .text_color(p.inkPrimary)
     .child(
       v_flex()
         .w_full()
         .p(12)
         .gap(8)
-        .rounded(8)
+        .rounded(RADIUS_SM)
         .border_1()
-        .border_color(t.border)
-        .bg(t.raised || t.background)
+        .border_color(p.signalRedLine)
+        .bg(p.signalRedSoft)
         .child(
-          div()
-            .text_size(12)
-            .font_semibold()
-            .text_color(errColor)
-            .child(`View render error (${modName})`),
+          h_flex()
+            .items_center()
+            .gap(8)
+            .child(div().w(8).h(8).rounded_full().flex_none().bg(p.signalRed))
+            .child(
+              div()
+                .text_size(12.5)
+                .font_semibold()
+                .text_color(p.inkPrimary)
+                .child(`View render error (${modName})`),
+            ),
         )
         .child(
           div()
             .w_full()
-            .text_size(11)
-            .text_color(t.muted || t.foreground)
+            .text_size(11.5)
+            .text_color(p.inkSecondary)
             .child(String(errorSummary || "Unexpected render error")),
         )
         .child(
@@ -726,31 +733,34 @@ export function renderErrorFallbackCard({ modName = "mod", errorSummary = "Unexp
             .when(typeof onRetry === "function", (el) => el.child(
               div()
                 .id(`diag-retry-${safeModSlug(modName)}`)
-                .px(8)
+                .px(10)
                 .py(4)
-                .rounded(5)
+                .rounded(RADIUS_SM)
                 .border_1()
-                .border_color(t.border)
-                .bg(t.background)
-                .text_size(11)
+                .border_color(p.lineStrong)
+                .bg(p.surface)
+                .text_size(11.5)
                 .font_medium()
-                .text_color(t.foreground)
+                .text_color(p.inkPrimary)
                 .cursor_pointer()
-                .hover((s) => s.bg(t.hover || t.raised))
+                .hover((s) => s.border_color(p.lineInk))
                 .on_click((_e, cx) => onRetry(cx))
                 .child("Retry"),
             ))
             .when(typeof onExport === "function", (el) => el.child(
               div()
                 .id(`diag-export-${safeModSlug(modName)}`)
-                .px(8)
+                .px(10)
                 .py(4)
-                .rounded(5)
-                .bg(t.solid || t.accent || t.raised)
-                .text_size(11)
-                .font_medium()
-                .text_color(t.solid_foreground || t.foreground)
+                .rounded(RADIUS_SM)
+                .border_1()
+                .border_color(p.signalRed)
+                .bg(p.signalRed)
+                .text_size(11.5)
+                .font_semibold()
+                .text_color(p.accentForeground)
                 .cursor_pointer()
+                .hover((s) => s.opacity(0.92))
                 .on_click((_e, cx) => onExport(cx))
                 .child("Export diagnostic JSON"),
             )),

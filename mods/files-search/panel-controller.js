@@ -7,9 +7,12 @@ import {
   theme, settings, window, openOverlay, shared, setShared,
 } from "herdr";
 import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
   resolveEditorialPalette,
   resolveEditorialFonts,
-  renderEditorialEmptyState,
+  formatSectionLabel,
 } from "./editorial-ui.js";
 import {
   INDEX_REBUILD_DEBOUNCE_MS,
@@ -1546,18 +1549,21 @@ export class PanelController {
   }
 
   button(id, icon, action) {
-    const t = theme();
+    const p = resolveEditorialPalette(theme());
     return div()
       .id(id)
-      .size(22)
+      .size(24)
       .flex_none()
       .flex()
       .items_center()
       .justify_center()
-      .rounded(4)
+      .rounded(RADIUS_SM)
+      .bg(p.surface)
+      .border_1()
+      .border_color(p.lineStrong)
       .cursor_pointer()
-      .text_color(t.muted)
-      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .text_color(p.inkSecondary)
+      .hover(s => s.border_color(p.lineInk).text_color(p.inkPrimary))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click(action)
       .child(icon);
@@ -1618,8 +1624,17 @@ export class PanelController {
     this.toggle(row.path, cx);
   }
 
-  renderTreeRow(row, t, selectedKey = "") {
+  renderTreeRow(row, t, selectedKey = "", palette = null, fonts = null) {
+    const p = palette || resolveEditorialPalette(t);
+    const f = fonts || resolveEditorialFonts(settings?.());
     const isWin = Boolean(this.context?.isWindows);
+    const resolveMarkColor = (mark) =>
+      mark === "A"
+        ? p.instrumentGreenInk
+        : (mark === "D" || mark === "U")
+          ? p.signalRedInk
+          : p.inkPrimary;
+
     if (row.kind === "sibling") {
       const siblingIcon = resolveFileIcon(row.path || row.name, t);
       const rowKey = selectedKey ? buildFileViewerKey(this.root, row.fullPath, isWin) : "";
@@ -1633,14 +1648,22 @@ export class PanelController {
         .pr(10)
         .gap(6)
         .items_center()
-        .rounded(4)
+        .rounded(RADIUS_SM)
         .cursor_pointer()
-        .when(isSelected, el => el.bg(t.selected))
-        .hover(s => s.bg(isSelected ? t.selected : t.hover))
+        .when(isSelected, el => el.bg(p.surface).border_1().border_color(p.line))
+        .when(!isSelected, el => el.hover(s => s.bg(p.recessed)))
         .child(div().w(11).flex_none())
         .child(svg(siblingIcon.path).size(13).flex_none().text_color(siblingIcon.color))
-        .child(div().flex_1().min_w(0).truncate().text_size(12).child(row.name))
-        .child(div().flex_none().text_size(10.5).font_medium().text_color(t.blocked).child(row.mark));
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(p.inkPrimary).child(row.name))
+        .child(
+          div()
+            .flex_none()
+            .font_family(f.mono)
+            .text_size(10.5)
+            .font_medium()
+            .text_color(resolveMarkColor(row.mark))
+            .child(row.mark)
+        );
     }
 
     const { path, depth, entry, open, isLoadingFolder, isRepo, dirCount, mark } = row;
@@ -1656,12 +1679,12 @@ export class PanelController {
       .pr(10)
       .gap(6)
       .items_center()
-      .rounded(4)
+      .rounded(RADIUS_SM)
       .cursor_pointer()
-      .when(isSelected, el => el.bg(t.selected))
-      .hover(s => s.bg(isSelected ? t.selected : t.hover))
-      .child(entry.dir ? svg(`mods/files-search/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
-      .child(svg(entry.dir ? "mods/files-search/folder.svg" : entryIcon.path).size(13).flex_none().text_color(entry.dir ? t.muted : entryIcon.color))
+      .when(isSelected, el => el.bg(p.surface).border_1().border_color(p.line))
+      .when(!isSelected, el => el.hover(s => s.bg(p.recessed)))
+      .child(entry.dir ? svg(`mods/files-search/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(p.inkMuted) : div().w(11).flex_none())
+      .child(svg(entry.dir ? "mods/files-search/folder.svg" : entryIcon.path).size(13).flex_none().text_color(entry.dir ? p.inkSecondary : entryIcon.color))
       .child(
         h_flex()
           .flex_1()
@@ -1669,20 +1692,21 @@ export class PanelController {
           .overflow_hidden()
           .gap(5)
           .items_center()
-          .child(div().min_w(0).truncate().text_size(12).child(entry.name))
+          .child(div().min_w(0).truncate().text_size(12).text_color(p.inkPrimary).child(entry.name))
           .when(isRepo, el =>
             el.child(
               div()
                 .flex_none()
                 .px(4)
                 .py(0.5)
-                .rounded(3)
-                .bg(t.selected)
+                .rounded(RADIUS_XS)
+                .bg(p.recessed)
                 .border_1()
-                .border_color(t.accent)
+                .border_color(p.line)
+                .font_family(f.mono)
                 .text_size(9)
                 .font_medium()
-                .text_color(t.accent)
+                .text_color(p.inkSecondary)
                 .child("repo")
             )
           )
@@ -1693,10 +1717,12 @@ export class PanelController {
             .flex_none()
             .px(4)
             .py(0.5)
-            .rounded(3)
-            .bg(t.raised)
+            .rounded(RADIUS_XS)
+            .bg(p.signalRedSoft)
+            .font_family(f.mono)
             .text_size(9.5)
-            .text_color(t.blocked)
+            .font_medium()
+            .text_color(p.signalRedInk)
             .child(String(dirCount))
         )
       )
@@ -1704,8 +1730,10 @@ export class PanelController {
         el.child(
           div()
             .flex_none()
+            .font_family(f.mono)
             .text_size(10.5)
-            .text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked)
+            .font_medium()
+            .text_color(resolveMarkColor(mark))
             .child(mark)
         )
       )
@@ -1714,7 +1742,7 @@ export class PanelController {
           svg("mods/files-search/spinner.svg")
             .size(11)
             .flex_none()
-            .text_color(t.working || t.accent || t.muted)
+            .text_color(p.signalRed)
             .spin(900)
         )
       );
@@ -1796,9 +1824,9 @@ export class PanelController {
       .min_h(0)
       .rounded(0)
       .overflow_hidden()
-      .bg(p.surface)
+      .bg(p.canvas)
       .border_l(1)
-      .border_color(p.borderHairline)
+      .border_color(p.line)
       .font_family(fonts.sans)
       .text_color(p.inkPrimary)
       .text_size(12.5)
@@ -1831,8 +1859,8 @@ export class PanelController {
           .items_center()
           .bg(p.canvas)
           .border_b(1)
-          .border_color(p.borderHairline)
-          .child(div().font_family(fonts.serif).text_size(17).text_color(p.inkPrimary).child("Files"))
+          .border_color(p.line)
+          .child(div().font_family(fonts.sans).text_size(15).font_semibold().text_color(p.inkPrimary).child("Files"))
           .child(
             div()
               .flex_1()
@@ -1852,33 +1880,32 @@ export class PanelController {
           h_flex()
             .h(30)
             .px(10)
-            .gap(5)
+            .gap(4)
             .items_center()
             .border_b(1)
-            .border_color(p.borderHairline)
-            .bg(p.surface)
+            .border_color(p.line)
+            .bg(p.canvas)
             .overflow_x_scroll()
-            // Pill 'All'
+            // Segmented tab 'All'
             .child(
               h_flex()
                 .flex_none()
-                .px(8)
+                .px(7)
                 .py(2)
-                .rounded_full()
+                .rounded(RADIUS_XS)
                 .cursor_pointer()
                 .font_family(fonts.mono)
-                .text_size(10)
-                .font_medium()
-                .when(this.serviceFilter === "all" || !this.serviceFilter, pill =>
-                  pill.bg(p.accentSoft).text_color(p.accent).border_1().border_color(p.accentBorder)
+                .text_size(10.5)
+                .when(this.serviceFilter === "all" || !this.serviceFilter, tab =>
+                  tab.bg(p.surface).border_1().border_color(p.lineInk).font_semibold().text_color(p.inkPrimary)
                 )
-                .when(this.serviceFilter !== "all" && Boolean(this.serviceFilter), pill =>
-                  pill.bg(p.elevated).text_color(p.inkSecondary).border_1().border_color(p.borderHairline).hover(s => s.bg(p.hover).text_color(p.inkPrimary))
+                .when(this.serviceFilter !== "all" && Boolean(this.serviceFilter), tab =>
+                  tab.font_medium().text_color(p.inkSecondary).hover(s => s.bg(p.recessed).text_color(p.inkPrimary))
                 )
                 .on_click((_e, cx) => this.resetServiceFilter(cx))
                 .child("All")
             )
-            // Pill for each discovered service
+            // Segmented tab for each discovered service
             .children(
               (this.services || []).map(s => {
                 const isSelected = this.serviceFilter === s.id;
@@ -1886,32 +1913,33 @@ export class PanelController {
                 return h_flex()
                   .id(`svc-pill-${s.id}`)
                   .flex_none()
-                  .px(8)
+                  .px(7)
                   .py(2)
                   .gap(4)
                   .items_center()
-                  .rounded_full()
+                  .rounded(RADIUS_XS)
                   .cursor_pointer()
                   .font_family(fonts.mono)
-                  .text_size(10)
-                  .font_medium()
-                  .when(isSelected, pill =>
-                    pill.bg(p.accentSoft).text_color(p.accent).border_1().border_color(p.accentBorder)
+                  .text_size(10.5)
+                  .when(isSelected, tab =>
+                    tab.bg(p.surface).border_1().border_color(p.lineInk).font_semibold().text_color(p.inkPrimary)
                   )
-                  .when(!isSelected, pill =>
-                    pill.bg(p.elevated).text_color(p.inkSecondary).border_1().border_color(p.borderHairline).hover(st => st.bg(p.hover).text_color(p.inkPrimary))
+                  .when(!isSelected, tab =>
+                    tab.font_medium().text_color(p.inkSecondary).hover(st => st.bg(p.recessed).text_color(p.inkPrimary))
                   )
                   .on_click((_e, cx) => this.selectService(s.id, cx))
                   .child(div().child(s.name))
-                  .when(count > 0, pill =>
-                    pill.child(
+                  .when(count > 0, tab =>
+                    tab.child(
                       div()
                         .px(4)
                         .py(0.5)
-                        .rounded_full()
-                        .bg(p.surface)
-                        .text_size(9)
-                        .text_color(p.accent)
+                        .rounded(RADIUS_XS)
+                        .bg(p.signalRedSoft)
+                        .font_family(fonts.mono)
+                        .text_size(9.5)
+                        .font_medium()
+                        .text_color(p.signalRedInk)
                         .child(String(count))
                     )
                   );
@@ -1927,6 +1955,7 @@ export class PanelController {
           .min_w(0)
           .px(5)
           .py(4)
+          .bg(p.canvas)
           .when(visibleRows.length > 0, treeWrap =>
             treeWrap.child(
               div()
@@ -1944,7 +1973,7 @@ export class PanelController {
                     range => {
                       const items = [];
                       for (let i = range.start; i < range.end; i++) {
-                        items.push(this.renderTreeRow(visibleRows[i], t, selectedKey));
+                        items.push(this.renderTreeRow(visibleRows[i], t, selectedKey, p, fonts));
                       }
                       return items;
                     },
@@ -1962,7 +1991,7 @@ export class PanelController {
                 .p(8)
                 .flex_none()
                 .text_size(11.5)
-                .text_color(t.dim)
+                .text_color(p.inkMuted)
                 .child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))
             )
           )
@@ -1972,7 +2001,7 @@ export class PanelController {
                 .p(8)
                 .flex_none()
                 .text_size(10.5)
-                .text_color(t.dim)
+                .text_color(p.inkMuted)
                 .child("File list limited to 500 entries per folder and 5,000 total")
             )
           )

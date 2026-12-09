@@ -71,67 +71,77 @@ function readSharedObject(key) {
   }
 }
 
-import { resolveEditorialFonts } from "./editorial-ui.js";
+import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  resolveEditorialFonts,
+  formatSectionLabel,
+  renderHardwareLed,
+} from "./editorial-ui.js";
 
 function renderKbdChip(t, label) {
+  const p = resolveEditorialPalette(t);
   const { mono } = resolveEditorialFonts(settings?.());
   return h_flex()
     .h(18)
-    .px(6)
+    .px(5)
     .flex_none()
     .items_center()
     .justify_center()
-    .rounded_full()
-    .bg(t.raised)
+    .rounded(RADIUS_XS)
+    .bg(p.recessed)
     .border_1()
-    .border_color(t.border)
+    .border_color(p.line)
     .font_family(mono)
     .text_size(9.5)
     .font_medium()
-    .text_color(t.dim)
+    .text_color(p.inkMuted)
     .child(label);
 }
 
 function renderEyebrow(t, label) {
-  const { mono } = resolveEditorialFonts(settings?.());
+  const p = resolveEditorialPalette(t);
+  const { sans } = resolveEditorialFonts(settings?.());
   return div()
-    .font_family(mono)
-    .text_size(10.5)
+    .font_family(sans)
+    .text_size(11.5)
     .font_medium()
-    .text_color(t.muted)
-    .child(label);
+    .text_color(p.inkMuted)
+    .child(formatSectionLabel(label));
 }
 
 function renderDivider(t, mx = 0, my = 3) {
-  return div().mx(mx).my(my).h(1).flex_none().bg(t.border);
-}
-
-function renderAccentTopLine(color) {
-  return div().w_full().h(1.5).flex_none().bg(color);
+  const p = resolveEditorialPalette(t);
+  return div().mx(mx).my(my).h(1).flex_none().bg(p.line);
 }
 
 function renderLeftIndicator(color) {
   return div()
     .absolute()
     .left(0)
-    .top(0)
-    .bottom(0)
+    .top(3)
+    .bottom(3)
     .w(2)
     .bg(color);
 }
 
 function renderFooterHint(t, key, label) {
+  const p = resolveEditorialPalette(t);
   return h_flex()
-    .gap(4)
+    .gap(5)
     .flex_none()
     .items_center()
     .child(renderKbdChip(t, key))
-    .child(div().text_size(10.5).text_color(t.dim).child(label));
+    .child(div().text_size(11).text_color(p.inkMuted).child(label));
 }
 
-function renderPrimaryButton(t, { id, label, kbd, destructive = false, onClick }) {
-  const fill = destructive ? t.blocked : t.solid;
-  const fg = t.solid_foreground;
+function renderPrimaryButton(t, { id, label, kbd, destructive = false, confirmGreen = false, onClick }) {
+  const p = resolveEditorialPalette(t);
+  const { sans, mono } = resolveEditorialFonts(settings?.());
+  const fill = destructive ? p.signalRed : confirmGreen ? p.instrumentGreen : p.signalRed;
+  const fg = p.accentForeground;
   return h_flex()
     .id(id)
     .h(28)
@@ -140,13 +150,16 @@ function renderPrimaryButton(t, { id, label, kbd, destructive = false, onClick }
     .flex_none()
     .items_center()
     .justify_center()
-    .rounded_full()
+    .rounded(RADIUS_SM)
     .bg(fill)
+    .border_1()
+    .border_color(fill)
+    .font_family(sans)
     .text_color(fg)
-    .font_medium()
+    .font_semibold()
     .text_size(12)
     .cursor_pointer()
-    .hover((s) => s.opacity(0.9))
+    .hover((s) => s.opacity(0.92))
     .on_click(onClick)
     .child(label)
     .when(Boolean(kbd), (el) =>
@@ -157,10 +170,11 @@ function renderPrimaryButton(t, { id, label, kbd, destructive = false, onClick }
           .flex_none()
           .items_center()
           .justify_center()
-          .rounded(3)
+          .rounded(RADIUS_XS)
           .border_1()
           .border_color(fg)
-          .opacity(0.8)
+          .opacity(0.85)
+          .font_family(mono)
           .text_size(9.5)
           .text_color(fg)
           .child(kbd),
@@ -169,22 +183,26 @@ function renderPrimaryButton(t, { id, label, kbd, destructive = false, onClick }
 }
 
 function renderSecondaryButton(t, { id, label, kbd, onClick }) {
+  const p = resolveEditorialPalette(t);
+  const { sans } = resolveEditorialFonts(settings?.());
   return h_flex()
     .id(id)
-    .h(26)
-    .px(10)
+    .h(28)
+    .px(11)
     .gap(6)
     .flex_none()
     .items_center()
     .justify_center()
-    .rounded(4)
-    .bg(t.raised)
+    .rounded(RADIUS_SM)
+    .bg(p.surface)
     .border_1()
-    .border_color(t.border)
-    .text_color(t.foreground)
+    .border_color(p.lineStrong)
+    .font_family(sans)
+    .text_color(p.inkPrimary)
+    .font_medium()
     .text_size(12)
     .cursor_pointer()
-    .hover((s) => s.bg(t.hover))
+    .hover((s) => s.border_color(p.lineInk))
     .on_click(onClick)
     .child(label)
     .when(Boolean(kbd), (el) => el.child(renderKbdChip(t, kbd)));
@@ -525,35 +543,31 @@ export default class FoundryModals extends View {
       .min_h(0)
       .p(0)
       .gap(0)
-      .rounded(12)
+      .rounded(RADIUS_MD)
       .border_1()
-      .border_color(t.border)
+      .border_color(resolveEditorialPalette(t).lineStrong)
       .shadow_lg()
       .overflow_hidden()
-      .bg(t.background)
-      .text_color(t.foreground)
+      .bg(resolveEditorialPalette(t).surface)
+      .font_family(resolveEditorialFonts(settings?.()).sans)
+      .text_color(resolveEditorialPalette(t).inkPrimary)
       .child(
         h_flex()
-          .h(30)
-          .px(10)
+          .h(32)
+          .px(12)
           .gap(6)
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(resolveEditorialPalette(t).canvas)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(resolveEditorialPalette(t).line)
           .child(
             h_flex()
-              .gap(6)
+              .gap(7)
               .items_center()
-              .child(
-                svg(iconPath(destructive ? "alert" : "info"))
-                  .size(13)
-                  .flex_none()
-                  .text_color(accentColor),
-              )
-              .child(renderEyebrow(t, "CONFIRM")),
+              .child(renderHardwareLed({ tone: destructive ? "red" : "green", size: 7, t }))
+              .child(renderEyebrow(t, "Confirm")),
           )
           .child(
             div()
@@ -567,16 +581,16 @@ export default class FoundryModals extends View {
         v_flex()
           .flex_1()
           .min_h(0)
-          .bg(t.background)
+          .bg(resolveEditorialPalette(t).surface)
           .px(14)
           .py(12)
           .gap(5)
           .child(
             div()
               .flex_none()
-              .text_size(13)
-              .font_bold()
-              .text_color(t.foreground)
+              .text_size(13.5)
+              .font_semibold()
+              .text_color(resolveEditorialPalette(t).inkPrimary)
               .child(title),
           )
           .when(Boolean(detail), (el) =>
@@ -586,23 +600,23 @@ export default class FoundryModals extends View {
                 .min_h(0)
                 .overflow_y_scrollbar()
                 .track_scroll(this.confirmScroll)
-                .text_size(12)
-                .text_color(t.muted)
+                .text_size(12.5)
+                .text_color(resolveEditorialPalette(t).inkSecondary)
                 .child(detail),
             ),
           ),
       )
       .child(
         h_flex()
-          .h(38)
-          .px(10)
-          .gap(6)
+          .h(42)
+          .px(12)
+          .gap(8)
           .flex_none()
           .items_center()
           .justify_end()
-          .bg(t.chrome)
+          .bg(resolveEditorialPalette(t).canvas)
           .border_t(1)
-          .border_color(t.border)
+          .border_color(resolveEditorialPalette(t).line)
           .child(
             renderSecondaryButton(t, {
               id: "cm-confirm-cancel",
@@ -616,6 +630,7 @@ export default class FoundryModals extends View {
               label: confirmLabel,
               kbd: "↵",
               destructive,
+              confirmGreen: !destructive,
               onClick: () => this.submitConfirm(p),
             }),
           ),
@@ -644,6 +659,8 @@ export default class FoundryModals extends View {
     const confirmLabel = p.confirmLabel ?? "Save";
     const cancelLabel = p.cancelLabel ?? "Cancel";
 
+    const pal = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     return v_flex()
       .id("cm-prompt")
       .track_focus(this.handle)
@@ -657,25 +674,25 @@ export default class FoundryModals extends View {
       .min_h(0)
       .p(0)
       .gap(0)
-      .rounded(12)
+      .rounded(RADIUS_MD)
       .border_1()
-      .border_color(t.border)
+      .border_color(pal.lineStrong)
       .shadow_lg()
       .overflow_hidden()
-      .bg(t.background)
-      .text_color(t.foreground)
-      .child(renderAccentTopLine(t.accent))
+      .bg(pal.surface)
+      .font_family(fonts.sans)
+      .text_color(pal.inkPrimary)
       .child(
         h_flex()
-          .h(30)
-          .px(10)
+          .h(32)
+          .px(12)
           .gap(6)
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(pal.canvas)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(pal.line)
           .child(
             h_flex()
               .gap(6)
@@ -684,7 +701,7 @@ export default class FoundryModals extends View {
                 svg(iconPath("rename"))
                   .size(13)
                   .flex_none()
-                  .text_color(t.accent),
+                  .text_color(pal.inkSecondary),
               )
               .child(renderEyebrow(t, eyebrow)),
           )
@@ -700,43 +717,43 @@ export default class FoundryModals extends View {
         v_flex()
           .flex_1()
           .min_h(0)
-          .bg(t.background)
+          .bg(pal.surface)
           .px(14)
           .py(10)
           .gap(6)
           .child(
             div()
-              .text_size(12.5)
+              .text_size(13)
               .font_semibold()
-              .text_color(t.foreground)
+              .text_color(pal.inkPrimary)
               .child(title),
           )
           .child(
             Input.new(this.promptInput)
               .h(32)
               .px(8)
-              .rounded(4)
-              .bg(t.chrome)
+              .rounded(RADIUS_SM)
+              .bg(pal.surface)
               .border_1()
-              .border_color(this.promptFocused ? t.accent : t.border)
+              .border_color(this.promptFocused ? pal.lineInk : pal.lineStrong)
               .text_size(12.5)
-              .text_color(t.foreground),
+              .text_color(pal.inkPrimary),
           )
           .when(Boolean(p.hint), (el) =>
-            el.child(div().text_size(11.5).text_color(t.muted).child(p.hint)),
+            el.child(div().text_size(11.5).text_color(pal.inkSecondary).child(p.hint)),
           ),
       )
       .child(
         h_flex()
-          .h(38)
-          .px(10)
-          .gap(6)
+          .h(42)
+          .px(12)
+          .gap(8)
           .flex_none()
           .items_center()
           .justify_end()
-          .bg(t.chrome)
+          .bg(pal.canvas)
           .border_t(1)
-          .border_color(t.border)
+          .border_color(pal.line)
           .child(
             renderSecondaryButton(t, {
               id: "cm-prompt-cancel",
@@ -759,9 +776,14 @@ export default class FoundryModals extends View {
   // Role: toast
   // ---------------------------------------------------------------------------
   renderToast(t, p) {
+    const pal = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const accentToken = resolveToastAccentToken(p.level);
-    const accentColor = t[accentToken] ?? t.accent;
-    const iconName = resolveToastIconName(p.level);
+    const ledTone = accentToken === "done"
+      ? "green"
+      : (accentToken === "blocked" || accentToken === "working")
+        ? "red"
+        : "hollow";
     const login = parseMachineLoginToast(p.body);
     const fitHeight = Boolean(p.fitHeight);
 
@@ -781,138 +803,126 @@ export default class FoundryModals extends View {
 
     return h_flex()
       .id("cm-toast")
-      .when(fitHeight, (el) => el.w_full().min_h(58).flex_none())
+      .when(fitHeight, (el) => el.w_full().min_h(52).flex_none())
       .when(!fitHeight, (el) => el.size_full())
-      .p(0)
-      .gap(0)
-      .items_stretch()
-      .rounded(4)
+      .px(12)
+      .py(9)
+      .gap(10)
+      .items_center()
+      .rounded(RADIUS_SM)
       .overflow_hidden()
-      .bg(t.chrome)
+      .bg(pal.screenBg)
       .border_1()
-      .border_color(t.border)
-      .text_color(t.foreground)
+      .border_color(pal.lineStrong)
+      .shadow_lg()
+      .font_family(fonts.sans)
+      .text_color(pal.screenFg)
       .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
       .on_click(() => runActionAndDismiss())
-      .child(div().w(3).flex_none().bg(accentColor))
       .child(
-        h_flex()
+        p.icon
+          ? image(p.icon).w(15).h(15).flex_none()
+          : renderHardwareLed({ tone: ledTone, size: 8, palette: pal }),
+      )
+      .child(
+        v_flex()
           .flex_1()
           .min_w(0)
-          .px(10)
-          .py(8)
-          .gap(8)
-          .items_center()
+          .gap(2)
+          .overflow_hidden()
           .child(
-            p.icon
-              ? image(p.icon).w(15).h(15).flex_none()
-              : svg(iconPath(iconName))
-                  .size(14)
-                  .flex_none()
-                  .text_color(accentColor),
+            textBlock(
+              login ? `${login.machine} needs a login: run` : p.title ?? "",
+            )
+              .text_size(12.5)
+              .font_medium()
+              .text_color(pal.screenFg),
           )
-          .child(
-            v_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(2)
-              .overflow_hidden()
-              .child(
-                textBlock(
-                  login ? `${login.machine} needs a login: run` : p.title ?? "",
-                )
-                  .text_size(12)
-                  .font_semibold()
-                  .text_color(t.foreground),
-              )
-              .when(!login && Boolean(p.body), (el) =>
-                el.child(
-                  textBlock(p.body).text_size(11.5).text_color(t.muted),
-                ),
-              )
-              .when(Boolean(login), (el) =>
-                el.child(
-                  h_flex()
-                    .gap(6)
-                    .items_center()
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .truncate()
-                        .tooltip(login.command)
-                        .text_size(11.5)
-                        .text_color(t.muted)
-                        .child(login.command),
-                    )
-                    .child(
-                      h_flex()
-                        .id("cm-toast-copy")
-                        .h(20)
-                        .px(6)
-                        .flex_none()
-                        .items_center()
-                        .rounded(4)
-                        .bg(t.raised)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_size(10.5)
-                        .text_color(t.foreground)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(t.selected))
-                        .on_click((_e, clickCx) => {
-                          clickCx.stop_propagation();
-                          clickCx.write_to_clipboard(login.command);
-                          this.toastCopied = true;
-                          clickCx.notify();
-                        })
-                        .child(this.toastCopied ? "Copied" : "Copy"),
-                    ),
-                ),
-              ),
-          )
-          .when(Boolean(p.action?.name), (el) =>
+          .when(!login && Boolean(p.body), (el) =>
             el.child(
-              h_flex()
-                .id("cm-toast-action")
-                .h(22)
-                .px(8)
-                .flex_none()
-                .items_center()
-                .rounded(4)
-                .bg(t.raised)
-                .border_1()
-                .border_color(t.border)
-                .text_size(11)
-                .font_medium()
-                .text_color(t.foreground)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.selected))
-                .on_click((_e, clickCx) => {
-                  clickCx.stop_propagation();
-                  runActionAndDismiss();
-                })
-                .child(p.action.label || "Open"),
+              textBlock(p.body).text_size(11.5).text_color(pal.screenFg).opacity(0.76),
             ),
           )
-          .child(
-            h_flex()
-              .id("cm-toast-close")
-              .size(20)
-              .flex_none()
-              .items_center()
-              .justify_center()
-              .rounded(4)
-              .text_color(t.dim)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.raised).text_color(t.foreground))
-              .on_click((_e, clickCx) => {
-                clickCx.stop_propagation();
-                this.dismissOverlay(p);
-              })
-              .child(svg(iconPath("x")).size(12)),
+          .when(Boolean(login), (el) =>
+            el.child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .tooltip(login.command)
+                    .font_family(fonts.mono)
+                    .text_size(11)
+                    .text_color(pal.screenFg)
+                    .opacity(0.8)
+                    .child(login.command),
+                )
+                .child(
+                  h_flex()
+                    .id("cm-toast-copy")
+                    .h(20)
+                    .px(6)
+                    .flex_none()
+                    .items_center()
+                    .rounded(RADIUS_XS)
+                    .border_1()
+                    .border_color(pal.lineStrong)
+                    .text_size(10.5)
+                    .text_color(pal.screenFg)
+                    .cursor_pointer()
+                    .on_click((_e, clickCx) => {
+                      clickCx.stop_propagation();
+                      clickCx.write_to_clipboard(login.command);
+                      this.toastCopied = true;
+                      clickCx.notify();
+                    })
+                    .child(this.toastCopied ? "Copied" : "Copy"),
+                ),
+            ),
           ),
+      )
+      .when(Boolean(p.action?.name), (el) =>
+        el.child(
+          h_flex()
+            .id("cm-toast-action")
+            .h(22)
+            .px(8)
+            .flex_none()
+            .items_center()
+            .rounded(RADIUS_XS)
+            .border_1()
+            .border_color(pal.lineStrong)
+            .text_size(11)
+            .font_medium()
+            .text_color(pal.screenFg)
+            .cursor_pointer()
+            .on_click((_e, clickCx) => {
+              clickCx.stop_propagation();
+              runActionAndDismiss();
+            })
+            .child(p.action.label || "Open"),
+        ),
+      )
+      .child(
+        h_flex()
+          .id("cm-toast-close")
+          .size(20)
+          .flex_none()
+          .items_center()
+          .justify_center()
+          .rounded(RADIUS_XS)
+          .text_color(pal.screenFg)
+          .opacity(0.7)
+          .cursor_pointer()
+          .hover((s) => s.opacity(1))
+          .on_click((_e, clickCx) => {
+            clickCx.stop_propagation();
+            this.dismissOverlay(p);
+          })
+          .child(svg(iconPath("x")).size(12)),
       );
   }
 
@@ -997,12 +1007,14 @@ export default class FoundryModals extends View {
   }
 
   renderContextMenu(t, { id, eyebrow, list, onChoose, p, frameless = true }) {
+    const pal = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const applyChrome = (el) =>
       frameless
         ? el
-            .rounded(4)
+            .rounded(RADIUS_MD)
             .border_1()
-            .border_color(t.border)
+            .border_color(pal.lineStrong)
             .shadow_lg()
             .overflow_hidden()
         : el;
@@ -1014,18 +1026,19 @@ export default class FoundryModals extends View {
           .w_full()
           .p(0)
           .gap(0)
-          .bg(t.chrome)
+          .bg(pal.surface)
+          .font_family(fonts.sans)
           .text_size(12)
-          .text_color(t.dim)
+          .text_color(pal.inkMuted)
           .child(
             h_flex()
               .h(26)
               .px(10)
               .flex_none()
               .items_center()
-              .bg(t.chrome)
+              .bg(pal.canvas)
               .border_b(1)
-              .border_color(t.border)
+              .border_color(pal.line)
               .child(renderEyebrow(t, eyebrow)),
           )
           .child(div().px(10).py(8).child("No actions available")),
@@ -1043,8 +1056,9 @@ export default class FoundryModals extends View {
         .min_h(0)
         .p(0)
         .gap(0)
-        .bg(t.chrome)
-        .text_color(t.foreground)
+        .bg(pal.surface)
+        .font_family(fonts.sans)
+        .text_color(pal.inkPrimary)
         .on_key_down((e, keyCx) => {
           if (e.key === "down" || e.key === "ArrowDown") {
             this.menuAt = stepSelectableIndex(list, this.menuAt, 1);
@@ -1071,39 +1085,41 @@ export default class FoundryModals extends View {
             .flex_none()
             .items_center()
             .justify_between()
-            .bg(t.chrome)
+            .bg(pal.canvas)
             .border_b(1)
-            .border_color(t.border)
+            .border_color(pal.line)
             .child(renderEyebrow(t, eyebrow)),
         )
         .child(
           v_flex()
-            .py(3)
+            .p(4)
+            .gap(1)
             .children(
               list.map((entry, idx) => {
                 const selected = idx === this.menuAt;
                 return v_flex()
                   .when(idx > 0 && entry.dividerBefore, (el) =>
-                    el.child(renderDivider(t, 0, 3)),
+                    el.child(renderDivider(t, 4, 3)),
                   )
                   .child(
                     h_flex()
                       .id(`${id}-${entry.id}`)
                       .relative()
                       .h(28)
-                      .px(10)
+                      .px(8)
                       .gap(8)
+                      .rounded(RADIUS_XS)
                       .items_center()
                       .justify_between()
                       .text_size(12)
                       .cursor_pointer()
-                      .text_color(entry.destructive ? t.blocked : t.foreground)
+                      .text_color(entry.destructive ? pal.signalRedInk : pal.inkPrimary)
                       .when(selected, (el) =>
                         el
-                          .bg(t.selected)
-                          .child(renderLeftIndicator(t.accent)),
+                          .bg(pal.recessed)
+                          .child(renderLeftIndicator(pal.signalRed)),
                       )
-                      .hover((s) => s.bg(t.hover))
+                      .hover((s) => s.bg(pal.recessed))
                       .on_hover((on, hoverCx) => {
                         if (on && this.menuAt !== idx) {
                           this.menuAt = idx;
@@ -1115,7 +1131,7 @@ export default class FoundryModals extends View {
                         svg(iconPath(entry.icon))
                           .size(13)
                           .flex_none()
-                          .text_color(entry.destructive ? t.blocked : t.muted),
+                          .text_color(entry.destructive ? pal.signalRedInk : pal.inkSecondary),
                       )
                       .child(div().flex_1().min_w(0).truncate().child(entry.label))
                       .when(Boolean(entry.shortcut), (el) =>
@@ -1216,6 +1232,8 @@ export default class FoundryModals extends View {
       maxHeight: 396,
     });
 
+    const pal = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     return v_flex()
       .id("cm-new-menu")
       .track_focus(this.handle)
@@ -1224,13 +1242,14 @@ export default class FoundryModals extends View {
       .min_h(0)
       .p(0)
       .gap(0)
-      .rounded(4)
+      .rounded(RADIUS_MD)
       .border_1()
-      .border_color(t.border)
+      .border_color(pal.lineStrong)
       .shadow_lg()
       .overflow_hidden()
-      .bg(t.chrome)
-      .text_color(t.foreground)
+      .bg(pal.surface)
+      .font_family(fonts.sans)
+      .text_color(pal.inkPrimary)
       .on_key_down((e, keyCx) => {
         if (e.key === "down" || e.key === "ArrowDown") {
           this.newMenuAt = stepSelectableIndex(
@@ -1291,17 +1310,18 @@ export default class FoundryModals extends View {
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(pal.canvas)
           .border_b(1)
-          .border_color(t.border)
-          .child(renderEyebrow(t, "NEW")),
+          .border_color(pal.line)
+          .child(renderEyebrow(t, "New")),
       )
       .child(
         v_flex()
           .id("cm-new-menu-list")
           .flex_1()
           .min_h(0)
-          .py(3)
+          .p(4)
+          .gap(1)
           .overflow_y_scrollbar()
           .track_scroll(this.newMenuScroll)
           .children(
@@ -1309,11 +1329,11 @@ export default class FoundryModals extends View {
               if (entry.kind === "section") {
                 return v_flex()
                   .when(idx > 0 && entry.dividerBefore, (el) =>
-                    el.child(renderDivider(t, 0, 3)),
+                    el.child(renderDivider(t, 4, 3)),
                   )
                   .child(
                     div()
-                      .px(10)
+                      .px(8)
                       .pt(4)
                       .pb(3)
                       .child(renderEyebrow(t, entry.label)),
@@ -1321,10 +1341,10 @@ export default class FoundryModals extends View {
               }
               if (entry.kind === "status") {
                 return div()
-                  .px(10)
+                  .px(8)
                   .py(5)
                   .text_size(11.5)
-                  .text_color(t.dim)
+                  .text_color(pal.inkMuted)
                   .child(entry.label);
               }
               const enabled = entry.enabled !== false;
@@ -1334,31 +1354,32 @@ export default class FoundryModals extends View {
                   ? svg(entry.agentIcon)
                       .size(13)
                       .flex_none()
-                      .text_color(enabled ? t.foreground : t.dim)
+                      .text_color(enabled ? pal.inkPrimary : pal.inkMuted)
                   : image(entry.agentIcon).w(13).h(13).flex_none()
                 : svg(iconPath(entry.icon))
                     .size(13)
                     .flex_none()
-                    .text_color(enabled ? t.muted : t.dim);
+                    .text_color(enabled ? pal.inkSecondary : pal.inkMuted);
 
               return h_flex()
                 .id(`cm-nm-${entry.id}`)
                 .relative()
                 .h(28)
-                .px(10)
+                .px(8)
                 .gap(8)
+                .rounded(RADIUS_XS)
                 .flex_none()
                 .items_center()
                 .justify_between()
                 .text_size(12)
-                .text_color(enabled ? t.foreground : t.dim)
+                .text_color(enabled ? pal.inkPrimary : pal.inkMuted)
                 .when(enabled, (el) =>
                   el
                     .cursor_pointer()
                     .when(selected, (s) =>
-                      s.bg(t.selected).child(renderLeftIndicator(t.accent)),
+                      s.bg(pal.recessed).child(renderLeftIndicator(pal.signalRed)),
                     )
-                    .hover((s) => s.bg(t.hover))
+                    .hover((s) => s.bg(pal.recessed))
                     .on_hover((on, hoverCx) => {
                       if (on && this.newMenuAt !== idx) {
                         this.newMenuAt = idx;
@@ -1376,8 +1397,9 @@ export default class FoundryModals extends View {
                   el.child(
                     div()
                       .flex_none()
+                      .font_family(fonts.mono)
                       .text_size(10.5)
-                      .text_color(t.dim)
+                      .text_color(pal.inkMuted)
                       .child(entry.shortcut),
                   ),
                 );
@@ -1425,21 +1447,25 @@ export default class FoundryModals extends View {
   }
 
   renderStatusGlyph(t, status) {
+    const pal = resolveEditorialPalette(t);
     if (status === "working") {
       return svg(iconPath("spinner"))
         .size(12)
         .flex_none()
-        .text_color(t.working)
+        .text_color(pal.signalRed)
         .spin(900);
     }
-    const color = t[status] ?? t.dim;
-    const glyph = status === "idle" ? "○" : status ? "●" : "·";
-    return div()
+    const tone = status === "done"
+      ? "green"
+      : status === "blocked"
+        ? "red"
+        : "hollow";
+    return h_flex()
       .w(12)
       .flex_none()
-      .text_size(11)
-      .text_color(color)
-      .child(glyph);
+      .items_center()
+      .justify_center()
+      .child(renderHardwareLed({ tone, size: 7, palette: pal }));
   }
 
   renderPicker(t, p) {
@@ -1465,6 +1491,8 @@ export default class FoundryModals extends View {
 
     const sel = this.pickerAt >= 0 ? rows[this.pickerAt] : null;
 
+    const pal = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     return v_flex()
       .id("cm-picker")
       .track_focus(this.handle)
@@ -1473,13 +1501,14 @@ export default class FoundryModals extends View {
       .min_h(0)
       .p(0)
       .gap(0)
-      .rounded(12)
+      .rounded(RADIUS_MD)
       .border_1()
-      .border_color(t.border)
+      .border_color(pal.lineStrong)
       .shadow_lg()
       .overflow_hidden()
-      .bg(t.background)
-      .text_color(t.foreground)
+      .bg(pal.surface)
+      .font_family(fonts.sans)
+      .text_color(pal.inkPrimary)
       .on_key_down((e, keyCx) => {
         const k = e.key;
         if (k === "escape" || k === "Escape") {
@@ -1528,19 +1557,18 @@ export default class FoundryModals extends View {
           keyCx.stop_propagation();
         }
       })
-      .child(renderAccentTopLine(t.accent))
       .child(
         h_flex()
           .h(30)
-          .px(10)
+          .px(12)
           .gap(8)
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(pal.canvas)
           .border_b(1)
-          .border_color(t.border)
-          .child(renderEyebrow(t, "QUICK SWITCHER"))
+          .border_color(pal.line)
+          .child(renderEyebrow(t, "Quick switcher"))
           .child(
             div()
               .id("cm-picker-esc")
@@ -1552,25 +1580,25 @@ export default class FoundryModals extends View {
       .child(
         h_flex()
           .h(36)
-          .px(10)
+          .px(12)
           .gap(8)
           .flex_none()
           .items_center()
-          .bg(t.background)
+          .bg(pal.surface)
           .border_b(1)
-          .border_color(this.pickerFocused ? t.accent : t.border)
+          .border_color(this.pickerFocused ? pal.lineInk : pal.line)
           .child(
             svg(iconPath("search"))
               .size(14)
               .flex_none()
-              .text_color(this.pickerFocused ? t.accent : t.dim),
+              .text_color(this.pickerFocused ? pal.inkPrimary : pal.inkMuted),
           )
           .child(
             Input.new(this.pickerInput)
               .flex_1()
               .h_full()
               .text_size(12.5)
-              .text_color(t.foreground),
+              .text_color(pal.inkPrimary),
           ),
       )
       .child(
@@ -1578,22 +1606,17 @@ export default class FoundryModals extends View {
           .id("cm-picker-list")
           .flex_1()
           .min_h(0)
-          .py(4)
-          .bg(t.chrome)
+          .p(4)
+          .gap(1)
+          .bg(pal.canvas)
           .overflow_y_scrollbar()
           .track_scroll(this.pickerScroll)
           .children(
             rows.map((r, idx) => {
               if (r.kind === "head") {
                 const space = r.section.space;
-                const badgeToken = resolveSpaceColorToken(
-                  space,
-                  sharedColors,
-                  allSpaces,
-                );
-                const badgeBg = t[badgeToken] ?? t.accent;
                 return h_flex()
-                  .px(10)
+                  .px(8)
                   .pt(6)
                   .pb(3)
                   .gap(6)
@@ -1603,17 +1626,20 @@ export default class FoundryModals extends View {
                     h_flex()
                       .size(16)
                       .flex_none()
-                      .rounded(4)
-                      .bg(badgeBg)
+                      .rounded(RADIUS_XS)
+                      .bg(space?.active ? pal.signalRed : pal.recessed)
+                      .border_1()
+                      .border_color(space?.active ? pal.signalRed : pal.line)
                       .items_center()
                       .justify_center()
+                      .font_family(fonts.mono)
                       .text_size(9.5)
-                      .font_bold()
-                      .text_color(t.solid_foreground)
+                      .font_semibold()
+                      .text_color(space?.active ? pal.accentForeground : pal.inkSecondary)
                       .child(spaceAvatar(space?.name ?? "")),
                   )
                   .child(
-                    renderEyebrow(t, String(space?.name ?? "").toUpperCase()),
+                    renderEyebrow(t, String(space?.name ?? "")),
                   );
               }
 
@@ -1621,11 +1647,11 @@ export default class FoundryModals extends View {
                 return v_flex()
                   .flex_none()
                   .when(r.dividerBefore, (el) =>
-                    el.child(renderDivider(t, 0, 4)),
+                    el.child(renderDivider(t, 4, 4)),
                   )
                   .child(
                     div()
-                      .px(10)
+                      .px(8)
                       .pt(6)
                       .pb(3)
                       .child(renderEyebrow(t, r.label)),
@@ -1638,23 +1664,24 @@ export default class FoundryModals extends View {
                 const countLabel = `${r.count} quiet space${r.count === 1 ? "" : "s"}`;
                 return v_flex()
                   .flex_none()
-                  .child(renderDivider(t, 0, 4))
+                  .child(renderDivider(t, 4, 4))
                   .child(
                     h_flex()
                       .id("cm-pk-earlier")
                       .relative()
                       .h(28)
-                      .px(10)
+                      .px(8)
                       .gap(8)
+                      .rounded(RADIUS_XS)
                       .items_center()
                       .justify_between()
                       .text_size(12)
-                      .text_color(on ? t.foreground : t.muted)
+                      .text_color(on ? pal.inkPrimary : pal.inkSecondary)
                       .cursor_pointer()
                       .when(on, (el) =>
-                        el.bg(t.selected).child(renderLeftIndicator(t.accent)),
+                        el.bg(pal.surface).child(renderLeftIndicator(pal.signalRed)),
                       )
-                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .hover((s) => s.bg(pal.recessed).text_color(pal.inkPrimary))
                       .on_hover((hovered, hoverCx) => {
                         if (hovered && this.pickerAt !== idx) {
                           this.pickerAt = idx;
@@ -1675,7 +1702,7 @@ export default class FoundryModals extends View {
                         div()
                           .flex_none()
                           .text_size(11)
-                          .text_color(t.dim)
+                          .text_color(pal.inkMuted)
                           .child(r.expanded ? "▴" : "▾"),
                       ),
                   );
@@ -1686,17 +1713,18 @@ export default class FoundryModals extends View {
                   .id(`cm-pk-${r.id}`)
                   .relative()
                   .h(28)
-                  .px(10)
+                  .px(8)
                   .gap(8)
+                  .rounded(RADIUS_XS)
                   .flex_none()
                   .items_center()
                   .text_size(12)
-                  .text_color(t.foreground)
+                  .text_color(pal.inkPrimary)
                   .cursor_pointer()
                   .when(on, (el) =>
-                    el.bg(t.selected).child(renderLeftIndicator(t.accent)),
+                    el.bg(pal.surface).child(renderLeftIndicator(pal.signalRed)),
                   )
-                  .hover((s) => s.bg(t.hover))
+                  .hover((s) => s.bg(pal.recessed))
                   .on_hover((hovered, hoverCx) => {
                     if (hovered && this.pickerAt !== idx) {
                       this.pickerAt = idx;
@@ -1708,7 +1736,7 @@ export default class FoundryModals extends View {
                     svg(iconPath(r.icon || "plus"))
                       .size(13)
                       .flex_none()
-                      .text_color(t.muted),
+                      .text_color(pal.inkSecondary),
                   )
                   .child(div().flex_1().min_w(0).truncate().child(r.label));
               }
@@ -1718,16 +1746,17 @@ export default class FoundryModals extends View {
                 .id(`cm-pk-${r.id}`)
                 .relative()
                 .h(28)
-                .px(10)
+                .px(8)
                 .gap(8)
+                .rounded(RADIUS_XS)
                 .flex_none()
                 .items_center()
                 .text_size(12)
                 .cursor_pointer()
                 .when(on, (el) =>
-                  el.bg(t.selected).child(renderLeftIndicator(t.accent)),
+                  el.bg(pal.surface).child(renderLeftIndicator(pal.signalRed)),
                 )
-                .hover((s) => s.bg(t.hover))
+                .hover((s) => s.bg(pal.recessed))
                 .on_hover((hovered, hoverCx) => {
                   if (hovered && this.pickerAt !== idx) {
                     this.pickerAt = idx;
@@ -1741,7 +1770,7 @@ export default class FoundryModals extends View {
                     .flex_1()
                     .min_w(0)
                     .truncate()
-                    .text_color(t.foreground)
+                    .text_color(pal.inkPrimary)
                     .when(r.active, (el) => el.font_semibold())
                     .child(r.label),
                 )
@@ -1750,8 +1779,9 @@ export default class FoundryModals extends View {
                     div()
                       .flex_none()
                       .text_size(10.5)
-                      .text_color(t.blocked)
-                      .child("needs you"),
+                      .font_medium()
+                      .text_color(pal.signalRedInk)
+                      .child("Needs you"),
                   ),
                 )
                 .when(r.status === "done", (el) =>
@@ -1759,8 +1789,9 @@ export default class FoundryModals extends View {
                     div()
                       .flex_none()
                       .text_size(10.5)
-                      .text_color(t.done)
-                      .child("finished"),
+                      .font_medium()
+                      .text_color(pal.instrumentGreenInk)
+                      .child("Finished"),
                   ),
                 )
                 .when(Boolean(r.subtitle), (el) =>
@@ -1768,7 +1799,7 @@ export default class FoundryModals extends View {
                     div()
                       .flex_none()
                       .text_size(10.5)
-                      .text_color(t.dim)
+                      .text_color(pal.inkMuted)
                       .child(r.subtitle),
                   ),
                 );
@@ -1870,6 +1901,8 @@ export default class FoundryModals extends View {
   }
 
   renderLayoutSettings(t, p, cx) {
+    const pal = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const cfg = normalizeLayoutSettings(readSharedObject(LAYOUT_SETTINGS_KEY));
     const filtered = filterFontFamilies(this.installedFonts, this.fontFilter);
     const isChatTarget = this.fontTarget !== "ui";
@@ -1879,11 +1912,13 @@ export default class FoundryModals extends View {
 
     return v_flex()
       .size_full()
-      .bg(t.background)
+      .bg(pal.surface)
       .border_1()
-      .border_color(t.border)
-      .rounded(10)
+      .border_color(pal.lineStrong)
+      .rounded(RADIUS_MD)
+      .shadow_lg()
       .overflow_hidden()
+      .font_family(fonts.sans)
       .on_key_down((e) => {
         if (e.key === "escape") {
           this.dismissOverlay(p);
@@ -1895,15 +1930,15 @@ export default class FoundryModals extends View {
           .px(14)
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(pal.canvas)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(pal.line)
           .child(
             div()
-              .text_size(13)
+              .text_size(13.5)
               .font_semibold()
-              .text_color(t.foreground)
-              .child("Foundry Layout Settings"),
+              .text_color(pal.inkPrimary)
+              .child("Foundry layout settings"),
           )
           .child(
             h_flex()
@@ -1911,10 +1946,10 @@ export default class FoundryModals extends View {
               .size(24)
               .items_center()
               .justify_center()
-              .rounded(4)
+              .rounded(RADIUS_SM)
               .cursor_pointer()
-              .text_color(t.muted)
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .text_color(pal.inkSecondary)
+              .hover((s) => s.bg(pal.recessed).text_color(pal.inkPrimary))
               .on_click(() => this.dismissOverlay(p))
               .child(svg(`${ICON_DIR}/close.svg`).size(12)),
           ),
@@ -1927,7 +1962,7 @@ export default class FoundryModals extends View {
           .gap(12)
           .child(
             v_flex()
-              .gap(6)
+              .gap(8)
               .child(
                 h_flex()
                   .justify_between()
@@ -1935,75 +1970,65 @@ export default class FoundryModals extends View {
                   .gap(8)
                   .child(
                     h_flex()
-                      .gap(4)
+                      .p(2)
+                      .gap(2)
+                      .rounded(RADIUS_SM)
+                      .bg(pal.recessed)
+                      .border_1()
+                      .border_color(pal.line)
                       .child(
                         h_flex()
                           .id("font-target-chat")
-                          .h(24)
-                          .px(8)
+                          .h(22)
+                          .px(9)
                           .items_center()
-                          .rounded(4)
-                          .border_1()
-                          .border_color(isChatTarget ? (t.accent || t.border) : t.border)
-                          .bg(isChatTarget ? (t.selected || t.hover) : t.chrome)
+                          .rounded(RADIUS_XS)
                           .cursor_pointer()
-                          .hover((s) => s.bg(t.hover))
+                          .when(isChatTarget, (el) => el.bg(pal.surface).border_1().border_color(pal.line).font_semibold().text_color(pal.inkPrimary))
+                          .when(!isChatTarget, (el) => el.font_medium().text_color(pal.inkSecondary).hover((s) => s.text_color(pal.inkPrimary)))
                           .on_click((_e, clickCx) => {
                             this.fontTarget = "chat";
                             clickCx.notify();
                           })
-                          .child(
-                            div()
-                              .text_size(11)
-                              .font_semibold()
-                              .text_color(t.foreground)
-                              .child("Agent Chat Font"),
-                          ),
+                          .child(div().text_size(11.5).child("Agent chat font")),
                       )
                       .child(
                         h_flex()
                           .id("font-target-ui")
-                          .h(24)
-                          .px(8)
+                          .h(22)
+                          .px(9)
                           .items_center()
-                          .rounded(4)
-                          .border_1()
-                          .border_color(!isChatTarget ? (t.accent || t.border) : t.border)
-                          .bg(!isChatTarget ? (t.selected || t.hover) : t.chrome)
+                          .rounded(RADIUS_XS)
                           .cursor_pointer()
-                          .hover((s) => s.bg(t.hover))
+                          .when(!isChatTarget, (el) => el.bg(pal.surface).border_1().border_color(pal.line).font_semibold().text_color(pal.inkPrimary))
+                          .when(isChatTarget, (el) => el.font_medium().text_color(pal.inkSecondary).hover((s) => s.text_color(pal.inkPrimary)))
                           .on_click((_e, clickCx) => {
                             this.fontTarget = "ui";
                             clickCx.notify();
                           })
-                          .child(
-                            div()
-                              .text_size(11)
-                              .font_semibold()
-                              .text_color(t.foreground)
-                              .child("App UI Font"),
-                          ),
+                          .child(div().text_size(11.5).child("App UI font")),
                       ),
                   )
                   .child(
                     div()
+                      .font_family(fonts.mono)
                       .text_size(11)
-                      .text_color(t.muted)
+                      .text_color(pal.inkMuted)
                       .truncate()
-                      .child(activeFont || "Herdr / System Default"),
+                      .child(activeFont || "Herdr / System default"),
                   ),
               )
               .when(Boolean(this.fontSearchInput), (el) =>
                 el.child(
                   Input.new(this.fontSearchInput)
-                    .h(28)
+                    .h(30)
                     .px(8)
-                    .rounded(6)
-                    .bg(t.raised || t.chrome)
+                    .rounded(RADIUS_SM)
+                    .bg(pal.surface)
                     .border_1()
-                    .border_color(t.border)
+                    .border_color(pal.lineStrong)
                     .text_size(12)
-                    .text_color(t.foreground),
+                    .text_color(pal.inkPrimary),
                 ),
               )
               .child(
@@ -2011,10 +2036,10 @@ export default class FoundryModals extends View {
                   .id("layout-font-list")
                   .w_full()
                   .h(210)
-                  .rounded(6)
-                  .bg(t.chrome)
+                  .rounded(RADIUS_SM)
+                  .bg(pal.canvas)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(pal.line)
                   .overflow_y_scrollbar()
                   .track_scroll(this.fontScroll)
                   .p(4)
@@ -2026,29 +2051,30 @@ export default class FoundryModals extends View {
                       .px(8)
                       .items_center()
                       .justify_between()
-                      .rounded(4)
+                      .rounded(RADIUS_XS)
                       .cursor_pointer()
-                      .when(!activeFont, (el) => el.bg(t.selected || t.hover))
-                      .hover((s) => s.bg(t.hover))
+                      .when(!activeFont, (el) => el.bg(pal.surface).border_1().border_color(pal.line))
+                      .hover((s) => s.bg(pal.recessed))
                       .on_click((_e, clickCx) => applyFont("", clickCx))
                       .child(
                         div()
                           .text_size(12)
-                          .text_color(t.foreground)
-                          .child("Herdr / System Default"),
+                          .when(!activeFont, (el) => el.font_semibold())
+                          .text_color(pal.inkPrimary)
+                          .child("Herdr / System default"),
                       )
                       .when(!activeFont, (el) =>
-                        el.child(div().text_size(11).text_color(t.accent || t.foreground).child("✓")),
+                        el.child(div().text_size(11).text_color(pal.instrumentGreen).child("✓")),
                       ),
                   )
                   .when(this.fontsLoading, (el) =>
                     el.child(
-                      div().px(8).py(8).text_size(11.5).text_color(t.muted).child("Loading installed system fonts…"),
+                      div().px(8).py(8).text_size(11.5).text_color(pal.inkSecondary).child("Loading installed system fonts…"),
                     ),
                   )
                   .when(!this.fontsLoading && filtered.length === 0, (el) =>
                     el.child(
-                      div().px(8).py(8).text_size(11.5).text_color(t.dim).child("No matching fonts found"),
+                      div().px(8).py(8).text_size(11.5).text_color(pal.inkMuted).child("No matching fonts found"),
                     ),
                   )
                   .children(
@@ -2060,21 +2086,22 @@ export default class FoundryModals extends View {
                         .px(8)
                         .items_center()
                         .justify_between()
-                        .rounded(4)
+                        .rounded(RADIUS_XS)
                         .cursor_pointer()
-                        .when(isSel, (el) => el.bg(t.selected || t.hover))
-                        .hover((s) => s.bg(t.hover))
+                        .when(isSel, (el) => el.bg(pal.surface).border_1().border_color(pal.line))
+                        .hover((s) => s.bg(pal.recessed))
                         .on_click((_e, clickCx) => applyFont(family, clickCx))
                         .child(
                           div()
                             .font_family(family)
                             .text_size(12)
-                            .text_color(t.foreground)
+                            .when(isSel, (el) => el.font_semibold())
+                            .text_color(pal.inkPrimary)
                             .truncate()
                             .child(family),
                         )
                         .when(isSel, (el) =>
-                          el.child(div().text_size(11).text_color(t.accent || t.foreground).child("✓")),
+                          el.child(div().text_size(11).text_color(pal.instrumentGreen).child("✓")),
                         );
                     }),
                   ),
@@ -2084,35 +2111,36 @@ export default class FoundryModals extends View {
             v_flex()
               .p(10)
               .gap(4)
-              .rounded(6)
-              .bg(t.raised || t.chrome)
+              .rounded(RADIUS_SM)
+              .bg(pal.canvas)
               .border_1()
-              .border_color(t.border)
+              .border_color(pal.line)
               .when(Boolean(activeFont), (el) => el.font_family(activeFont))
               .child(
                 div()
-                  .text_size(10)
-                  .text_color(t.dim)
-                  .child("PREVIEW"),
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(pal.inkMuted)
+                  .child("Preview"),
               )
               .child(
                 div()
                   .text_size(cfg.chatFontSize)
-                  .text_color(t.foreground)
+                  .text_color(pal.inkPrimary)
                   .child("The quick brown fox jumps over 0123456789 — const ok = fn(x) => x !== null;"),
               ),
           ),
       )
       .child(
         h_flex()
-          .h(28)
+          .h(30)
           .px(12)
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(pal.canvas)
           .border_t(1)
-          .border_color(t.border)
-          .child(div().text_size(10.5).text_color(t.muted).child("Changes apply immediately"))
+          .border_color(pal.line)
+          .child(div().text_size(11).text_color(pal.inkMuted).child("Changes apply immediately"))
           .child(renderFooterHint(t, "Esc", "Close")),
       );
   }

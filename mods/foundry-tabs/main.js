@@ -24,7 +24,14 @@ import {
   toggleTabChatMode,
 } from "./tab-logic.js";
 import { createModLogger, renderErrorFallbackCard } from "./diagnostics.js";
-import { resolveEditorialPalette, resolveEditorialFonts } from "./editorial-ui.js";
+import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  resolveEditorialFonts,
+  renderHardwareLed,
+} from "./editorial-ui.js";
 
 const READ_GIT = [
   "--no-optional-locks",
@@ -401,6 +408,8 @@ export default class FoundryTabs extends View {
 
   renderTabContextMenu(cx) {
     const t = theme();
+    const pal = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const p = props() ?? {};
     const list = buildTabContextMenuItems({
       tabId: p.tabId,
@@ -470,14 +479,15 @@ export default class FoundryTabs extends View {
       .min_h(0)
       .p(0)
       .gap(0)
-      .rounded(4)
+      .rounded(RADIUS_MD)
       .border_1()
-      .border_color(t.border)
+      .border_color(pal.lineStrong)
       .shadow_lg()
       .overflow_hidden()
-      .bg(t.chrome)
+      .bg(pal.surface)
+      .font_family(fonts.sans)
       .text_size(12)
-      .text_color(t.foreground)
+      .text_color(pal.inkPrimary)
       .on_key_down((e, keyCx) => {
         if (e.key === "down" || e.key === "ArrowDown") {
           this.menuAt = (this.menuAt + 1) % list.length;
@@ -501,53 +511,55 @@ export default class FoundryTabs extends View {
           .flex_none()
           .items_center()
           .justify_between()
-          .bg(t.chrome)
+          .bg(pal.canvas)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(pal.line)
           .child(
             div()
-              .text_size(10.5)
-              .font_semibold()
-              .text_color(t.muted)
-              .child("TAB"),
+              .text_size(11.5)
+              .font_medium()
+              .text_color(pal.inkMuted)
+              .child("Tab"),
           ),
       )
       .child(
         v_flex()
-          .py(4)
+          .p(4)
+          .gap(1)
           .children(
             list.map((entry, idx) => {
               const selected = idx === this.menuAt;
               const destructive = entry.id === "close-tab" || entry.id === "close-pane";
               return v_flex()
                 .when(idx > 0 && entry.dividerBefore, (el) =>
-                  el.child(div().my(4).h(1).flex_none().bg(t.border)),
+                  el.child(div().my(3).mx(4).h(1).flex_none().bg(pal.line)),
                 )
                 .child(
                   h_flex()
                     .id(`ctm-${entry.id}`)
                     .relative()
                     .h(28)
-                    .px(10)
+                    .px(8)
                     .gap(8)
+                    .rounded(RADIUS_XS)
                     .items_center()
                     .justify_between()
                     .cursor_pointer()
-                    .text_color(destructive ? t.blocked : t.foreground)
+                    .text_color(destructive ? pal.signalRedInk : pal.inkPrimary)
                     .when(selected, (el) =>
                       el
-                        .bg(t.selected)
+                        .bg(pal.recessed)
                         .child(
                           div()
                             .absolute()
                             .left(0)
-                            .top(0)
-                            .bottom(0)
+                            .top(4)
+                            .bottom(4)
                             .w(2)
-                            .bg(t.accent),
+                            .bg(pal.signalRed),
                         ),
                     )
-                    .hover((s) => s.bg(t.hover))
+                    .hover((s) => s.bg(pal.recessed))
                     .on_hover((on, hoverCx) => {
                       if (on && this.menuAt !== idx) {
                         this.menuAt = idx;
@@ -559,7 +571,7 @@ export default class FoundryTabs extends View {
                       svg(`mods/foundry-tabs/icons/${entry.icon}.svg`)
                         .size(13)
                         .flex_none()
-                        .text_color(destructive ? t.blocked : t.muted),
+                        .text_color(destructive ? pal.signalRedInk : pal.inkSecondary),
                     )
                     .child(div().flex_1().min_w(0).truncate().child(entry.label))
                     .when(Boolean(entry.shortcut), (el) =>
@@ -568,15 +580,16 @@ export default class FoundryTabs extends View {
                           .flex_none()
                           .h(17)
                           .px(4.5)
-                          .rounded(3)
-                          .bg(t.raised)
+                          .rounded(RADIUS_XS)
+                          .bg(pal.recessed)
                           .border_1()
-                          .border_color(t.border)
+                          .border_color(pal.line)
                           .items_center()
                           .justify_center()
+                          .font_family(fonts.mono)
                           .text_size(9.5)
                           .font_medium()
-                          .text_color(t.dim)
+                          .text_color(pal.inkMuted)
                           .child(entry.shortcut),
                       ),
                     ),
@@ -718,21 +731,21 @@ export default class FoundryTabs extends View {
     const iconButton = (id, child, action, { activeTint = false, tooltip = null } = {}) =>
       div()
         .id(id)
-        .size(24)
+        .size(26)
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(4)
-        .text_color(activeTint ? t.foreground : t.muted)
+        .rounded(RADIUS_SM)
+        .text_color(activeTint ? p.inkPrimary : p.inkSecondary)
         .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
         .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
         .on_mouse_down("left", stop)
         .on_click(action)
         .child(child);
 
-    const sidebarIconColor = sidebarVisible ? t.foreground : t.muted;
+    const sidebarIconColor = sidebarVisible ? p.inkPrimary : p.inkSecondary;
     const sidebarToggleIcon = h_flex()
       .w(14)
       .h(11)
@@ -746,7 +759,7 @@ export default class FoundryTabs extends View {
           .h_full()
           .border_r(1)
           .border_color(sidebarIconColor)
-          .when(sidebarVisible, (el) => el.bg(t.selected)),
+          .when(sidebarVisible, (el) => el.bg(p.recessed)),
       );
 
     const gridDot = () =>
@@ -754,7 +767,7 @@ export default class FoundryTabs extends View {
         .size(4)
         .rounded(1)
         .border_1()
-        .border_color(t.muted);
+        .border_color(p.inkSecondary);
 
     const quickPickerIcon = v_flex()
       .gap(2)
@@ -775,8 +788,8 @@ export default class FoundryTabs extends View {
       const isHovered = this.hoveredTabId === c.id;
       const showClose = (c.active || isViewerTab || isHovered) && !isEditing;
       const modIconColor = usesAccentTint
-        ? (c.active ? (t.accent || t.foreground) : t.muted)
-        : (openFileEntry?.iconColor || (c.active ? t.foreground : t.muted));
+        ? (c.active ? p.signalRed : p.inkSecondary)
+        : (c.active ? p.inkPrimary : p.inkSecondary);
 
       return h_flex()
         .id(`tab-${c.id}`)
@@ -789,8 +802,11 @@ export default class FoundryTabs extends View {
         .rounded(0)
         .items_center()
         .flex_none()
+        .border_r(1)
+        .border_color(p.line)
         .text_size(12.2)
-        .when(c.active, (el) => el.font_medium())
+        .when(c.active, (el) => el.font_semibold())
+        .when(!c.active, (el) => el.font_medium())
         .when(Boolean(openFileEntry?.displayPath), (el) => el.tooltip(openFileEntry.displayPath))
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, (el) =>
@@ -799,9 +815,9 @@ export default class FoundryTabs extends View {
             cx.notify();
           }),
         )
-        .bg(c.active ? p.canvas : p.canvas)
-        .text_color(c.active ? p.inkPrimary : p.inkMuted)
-        .when(!c.active, (el) => el.hover((s) => s.text_color(p.inkPrimary)))
+        .bg(c.active ? p.surface : p.canvas)
+        .text_color(c.active ? p.inkPrimary : p.inkSecondary)
+        .when(!c.active, (el) => el.hover((s) => s.bg(p.recessed).text_color(p.inkPrimary)))
         .on_hover((hovered, cx) => {
           const next = hovered ? c.id : (this.hoveredTabId === c.id ? null : this.hoveredTabId);
           if (next !== this.hoveredTabId) {
@@ -857,17 +873,16 @@ export default class FoundryTabs extends View {
             div()
               .absolute()
               .bottom(0)
-              .left(10)
-              .right(10)
+              .left(0)
+              .right(0)
               .h(2)
-              .rounded_full()
-              .bg(p.inkPrimary),
+              .bg(p.signalRed),
           ),
         )
         .when(Boolean(program?.icon), (el) =>
           el.child(
             program.tint
-              ? svg(program.icon).size(13.5).flex_none().text_color(c.active ? t.foreground : t.muted)
+              ? svg(program.icon).size(13.5).flex_none().text_color(c.active ? p.inkPrimary : p.inkSecondary)
               : image(program.icon).size(13.5).flex_none(),
           ),
         )
@@ -883,10 +898,10 @@ export default class FoundryTabs extends View {
               .px(6)
               .flex()
               .items_center()
-              .rounded(4)
-              .bg(t.background)
+              .rounded(RADIUS_SM)
+              .bg(p.surface)
               .border_1()
-              .border_color(t.accent)
+              .border_color(p.lineInk)
               .on_mouse_down("left", stop)
               .on_mouse_up("left", stop)
               .on_key_down((e, cx) => {
@@ -900,7 +915,7 @@ export default class FoundryTabs extends View {
                   .w_full()
                   .h_full()
                   .text_size(12)
-                  .text_color(t.foreground),
+                  .text_color(p.inkPrimary),
               ),
           ),
         )
@@ -914,10 +929,13 @@ export default class FoundryTabs extends View {
           ),
         )
         .when(c.status === "working", (el) =>
-          el.child(svg("mods/foundry-tabs/icons/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)),
+          el.child(renderHardwareLed({ tone: "pulse", size: 6, palette: p })),
         )
-        .when(c.status === "blocked" || c.status === "done", (el) =>
-          el.child(div().size(6).rounded(3).flex_none().bg(t[c.status])),
+        .when(c.status === "blocked", (el) =>
+          el.child(renderHardwareLed({ tone: "red", size: 6, palette: p })),
+        )
+        .when(c.status === "done", (el) =>
+          el.child(renderHardwareLed({ tone: "green", size: 6, palette: p })),
         )
         .when(!isEditing, (el) =>
           el.child(
@@ -929,10 +947,10 @@ export default class FoundryTabs extends View {
                   .flex()
                   .items_center()
                   .justify_center()
-                  .rounded(3)
-                  .text_color(c.active ? t.muted : t.dim)
+                  .rounded(RADIUS_XS)
+                  .text_color(c.active ? p.inkSecondary : p.inkMuted)
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.selected).text_color(t.foreground))
+                  .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                   .on_mouse_down("left", stop)
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
@@ -952,18 +970,19 @@ export default class FoundryTabs extends View {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex()
         .id(`panel-${id}`)
-        .relative()
-        .h_full()
-        .px(10)
+        .h(24)
+        .px(9)
         .gap(5)
         .flex_none()
         .items_center()
+        .rounded(RADIUS_SM)
         .font_family(fonts.sans)
         .text_size(12)
-        .when(on, (el) => el.font_medium())
+        .when(on, (el) => el.bg(p.surface).border_1().border_color(p.line).font_semibold())
+        .when(!on, (el) => el.font_medium())
         .cursor_pointer()
-        .text_color(on ? p.inkPrimary : p.inkMuted)
-        .hover((s) => s.text_color(p.inkPrimary))
+        .text_color(on ? p.inkPrimary : p.inkSecondary)
+        .when(!on, (el) => el.hover((s) => s.text_color(p.inkPrimary)))
         .on_mouse_down("left", stop)
         .on_click(() => {
           if (on) {
@@ -973,19 +992,8 @@ export default class FoundryTabs extends View {
             run("layout.show", { id: "panel" });
           }
         })
-        .when(on, (el) =>
-          el.child(
-            div()
-              .absolute()
-              .bottom(0)
-              .left(8)
-              .right(8)
-              .h(2)
-              .rounded_full()
-              .bg(p.accent),
-          ),
-        )
-        .child(svg(icon).size(12.5).flex_none().text_color(on ? p.accent : p.inkMuted))
+        .when(on, (el) => el.child(renderHardwareLed({ tone: "red", size: 6, palette: p })))
+        .when(!on, (el) => el.child(svg(icon).size(12).flex_none().text_color(p.inkMuted)))
         .child(label);
     };
 
@@ -997,10 +1005,10 @@ export default class FoundryTabs extends View {
       .flex_none()
       .items_center()
       .justify_center()
-      .text_color(t.muted)
+      .text_color(p.inkSecondary)
       .cursor_pointer()
       .tooltip("New tab")
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
       .on_mouse_down("left", stop)
       .on_click(() =>
         openOverlay({
@@ -1017,50 +1025,93 @@ export default class FoundryTabs extends View {
         svg("mods/foundry-tabs/icons/chevron-down.svg")
           .size(10.5)
           .flex_none()
-          .text_color(t.dim),
+          .text_color(p.inkMuted),
       );
+
+    let panelStrip = h_flex()
+      .items_center()
+      .p(2)
+      .gap(2)
+      .rounded(RADIUS_MD)
+      .bg(p.recessed)
+      .border_1()
+      .border_color(p.line)
+      .flex_none();
+    for (const def of PANEL_DEFS) {
+      if (enabled.includes(def.id)) {
+        panelStrip = panelStrip.child(panelButton(def.id, def.label, def.icon));
+      }
+    }
 
     let rightCluster = h_flex()
       .h_full()
       .flex_none()
       .items_center()
       .px(8)
-      .gap(4)
+      .gap(6)
       .when(chatStack.eligible, (el) => {
         const inChat = (mainStack?.active ?? chatStack.target) === "main-chat";
+        const switchMode = (targetChild) => {
+          if (!activeTabObj?.id) return;
+          const currentChild = inChat ? "main-chat" : "main-terminal";
+          if (currentChild === targetChild) return;
+          const nextOverrides = toggleTabChatMode(
+            safeReadSharedObject("foundry.chatView"),
+            activeTabObj.id,
+            currentChild,
+          );
+          this.lastMainStackTarget = targetChild;
+          setShared("foundry.chatView", nextOverrides);
+          run("layout.select", { stack: "main-stack", child: targetChild });
+        };
         return el.child(
           h_flex()
             .id("toggle-agent-chat")
-            .h(26)
-            .px(10)
-            .gap(5)
-            .flex_none()
             .items_center()
-            .rounded_full()
+            .p(2)
+            .gap(2)
+            .flex_none()
+            .rounded(RADIUS_SM)
+            .bg(p.recessed)
             .border_1()
-            .border_color(inChat ? p.accentBorder : p.borderHairline)
-            .font_family(fonts.mono)
-            .text_size(11)
-            .font_medium()
-            .cursor_pointer()
-            .tooltip(inChat ? "Switch to raw terminal" : "Switch to Agent Chat view")
-            .when(inChat, (b) => b.bg(p.accentSoft).text_color(p.accent))
-            .when(!inChat, (b) => b.bg(p.elevated).text_color(p.inkSecondary).hover((s) => s.bg(p.hover).text_color(p.inkPrimary)))
+            .border_color(p.line)
             .on_mouse_down("left", stop)
-            .on_click(() => {
-              if (!activeTabObj?.id) return;
-              const nextOverrides = toggleTabChatMode(
-                safeReadSharedObject("foundry.chatView"),
-                activeTabObj.id,
-                inChat ? "main-chat" : "main-terminal",
-              );
-              const nextChild = inChat ? "main-terminal" : "main-chat";
-              this.lastMainStackTarget = nextChild;
-              setShared("foundry.chatView", nextOverrides);
-              run("layout.select", { stack: "main-stack", child: nextChild });
-            })
-            .child(svg(inChat ? "mods/foundry-tabs/icons/chat.svg" : "mods/foundry-tabs/icons/terminal.svg").size(12.5).flex_none())
-            .child(inChat ? "Chat" : "Term"),
+            .child(
+              h_flex()
+                .id("mode-chat")
+                .h(20)
+                .px(7)
+                .gap(4)
+                .items_center()
+                .rounded(RADIUS_XS)
+                .font_family(fonts.sans)
+                .text_size(11)
+                .cursor_pointer()
+                .tooltip("Switch to Agent Chat view")
+                .when(inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
+                .when(!inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
+                .on_click(() => switchMode("main-chat"))
+                .child(svg("mods/foundry-tabs/icons/chat.svg").size(11).flex_none().text_color(inChat ? p.signalRed : p.inkMuted))
+                .child("Chat"),
+            )
+            .child(
+              h_flex()
+                .id("mode-term")
+                .h(20)
+                .px(7)
+                .gap(4)
+                .items_center()
+                .rounded(RADIUS_XS)
+                .font_family(fonts.sans)
+                .text_size(11)
+                .cursor_pointer()
+                .tooltip("Switch to raw terminal")
+                .when(!inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
+                .when(inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
+                .on_click(() => switchMode("main-terminal"))
+                .child(svg("mods/foundry-tabs/icons/terminal.svg").size(11).flex_none().text_color(!inChat ? p.signalRed : p.inkMuted))
+                .child("Term"),
+            ),
         );
       })
       .child(
@@ -1071,17 +1122,12 @@ export default class FoundryTabs extends View {
           { tooltip: "Search everywhere" },
         ),
       )
-      .child(div().w(1).h(14).flex_none().bg(t.border));
-
-    for (const def of PANEL_DEFS) {
-      if (enabled.includes(def.id)) {
-        rightCluster = rightCluster.child(panelButton(def.id, def.label, def.icon));
-      }
-    }
+      .child(div().w(1).h(14).flex_none().bg(p.line))
+      .child(panelStrip);
 
     rightCluster = rightCluster.when(w?.buttons, (el) =>
       el
-        .child(div().w(1).h(14).flex_none().bg(t.border))
+        .child(div().w(1).h(14).flex_none().bg(p.line))
         .child(
           iconButton(
             "minimize",
@@ -1120,7 +1166,7 @@ export default class FoundryTabs extends View {
       .font_family(fonts.sans)
       .bg(p.canvas)
       .border_b(1)
-      .border_color(p.borderHairline)
+      .border_color(p.line)
       .on_mouse_up("left", () => {
         this.pressed = null;
       })
@@ -1160,7 +1206,7 @@ export default class FoundryTabs extends View {
             ),
           ),
       )
-      .child(div().w(1).h_full().flex_none().bg(t.border))
+      .child(div().w(1).h_full().flex_none().bg(p.line))
       .child(
         h_flex()
           .id("tab-scroll")

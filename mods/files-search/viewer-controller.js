@@ -73,6 +73,14 @@ import {
 } from "./markdown-view.js";
 import { computeWrapColumns } from "./code-wrap.js";
 import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  resolveEditorialFonts,
+  formatSectionLabel,
+} from "./editorial-ui.js";
+import {
   asPlainObject,
   ACTIVE_VIEWER_CLAIMS,
   PENDING_VIEWER_OPENS,
@@ -1151,7 +1159,7 @@ export class ViewerController {
       this.viewerRawText = null;
       this.viewerApproxLineCount = 0;
       this.viewerScrollTop = 0;
-      this.viewerError = "Binary file · no text preview";
+      this.viewerError = "Binary file — no text preview";
       return;
     }
 
@@ -1442,10 +1450,12 @@ export class ViewerController {
       this.scheduleViewerSync(cx, 0);
     }
 
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const activeLine = (sharedEntry && hasNewSharedUpdate ? sharedEntry.line : null) ?? this.viewerLine;
     const activeCol = (sharedEntry && hasNewSharedUpdate ? sharedEntry.column : null) ?? this.viewerColumn;
     const activeSym = (sharedEntry && hasNewSharedUpdate ? sharedEntry.highlightSymbol : null) ?? this.viewerHighlightSymbol;
-    const monoFont = settings()?.font_family || "monospace";
+    const monoFont = fonts.mono;
     const fileIcon = resolveFileIcon(this.viewerTargetPath || this.viewerPath || "file", t);
     const normDisplay = normPathStr(this.viewerDisplayPath || this.viewerPath || this.viewerTargetPath || "");
     const slashIdx = normDisplay.lastIndexOf("/");
@@ -1476,8 +1486,9 @@ export class ViewerController {
       .min_w(0)
       .rounded(0)
       .overflow_hidden()
-      .bg(t.background)
-      .text_color(t.foreground)
+      .bg(p.surface)
+      .font_family(fonts.sans)
+      .text_color(p.inkPrimary)
       .text_size(12.5)
       .on_mouse_down("left", (e, mouseCx) => {
         if (e?.bounds) this._viewerContainerBounds = e.bounds;
@@ -1592,14 +1603,14 @@ export class ViewerController {
       })
       .child(
         h_flex()
-          .h(34)
+          .h(36)
           .flex_none()
           .px(10)
           .gap(6)
           .items_center()
-          .bg(t.chrome)
+          .bg(p.canvas)
           .border_b(1)
-          .border_color(t.border)
+          .border_color(p.line)
           .child(svg(fileIcon.path).size(13).flex_none().text_color(fileIcon.color))
           .when(Boolean(this.viewerServiceName), el =>
             el.child(
@@ -1607,13 +1618,14 @@ export class ViewerController {
                 .flex_none()
                 .px(5)
                 .py(0.5)
-                .rounded(4)
-                .bg(t.raised)
+                .rounded(RADIUS_XS)
+                .bg(p.recessed)
                 .border_1()
-                .border_color(t.border)
+                .border_color(p.line)
+                .font_family(fonts.mono)
                 .text_size(10)
                 .font_medium()
-                .text_color(t.accent)
+                .text_color(p.inkSecondary)
                 .child(this.viewerServiceName)
             )
           )
@@ -1622,7 +1634,7 @@ export class ViewerController {
               .flex_1()
               .min_w(0)
               .overflow_hidden()
-              .gap(6)
+              .gap(5)
               .items_center()
               .child(
                 div()
@@ -1631,19 +1643,22 @@ export class ViewerController {
                   .truncate()
                   .font_semibold()
                   .text_size(12)
-                  .text_color(t.foreground)
+                  .text_color(p.inkPrimary)
                   .child(fileName)
               )
               .when(Boolean(parentDir), el =>
-                el.child(
-                  div()
-                    .flex_1()
-                    .min_w(0)
-                    .truncate()
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .child(parentDir)
-                )
+                el
+                  .child(div().flex_none().text_size(11).text_color(p.inkMuted).child("/"))
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .font_family(fonts.mono)
+                      .text_size(11)
+                      .text_color(p.inkMuted)
+                      .child(parentDir)
+                  )
               )
           )
           .when(Boolean(activeLine), el =>
@@ -1652,13 +1667,14 @@ export class ViewerController {
                 .flex_none()
                 .px(5)
                 .py(0.5)
-                .rounded(4)
-                .bg(t.selected)
+                .rounded(RADIUS_XS)
+                .bg(p.recessed)
                 .border_1()
-                .border_color(t.border)
+                .border_color(p.line)
+                .font_family(fonts.mono)
                 .text_size(10)
                 .font_medium()
-                .text_color(t.ansi3 || t.accent || t.foreground)
+                .text_color(p.inkSecondary)
                 .child(`Ln ${activeLine}`)
             )
           )
@@ -1687,7 +1703,7 @@ export class ViewerController {
                 active: Boolean(this.viewerMarkdownRendered),
                 disabled: Boolean(this.viewerError || (this.viewerLoading && typeof this.viewerRawText !== "string")),
                 height: 22,
-                rounded: 4,
+                rounded: RADIUS_SM,
                 icon: "mods/files-search/icons/file-types/markdown.svg",
                 t,
                 onClick: (_e, cx) => {
@@ -1702,19 +1718,20 @@ export class ViewerController {
             h_flex()
               .id("viewer-reload")
               .h(22)
-              .px(7)
+              .px(8)
               .gap(4)
               .flex_none()
               .items_center()
               .justify_center()
-              .rounded(4)
+              .rounded(RADIUS_SM)
               .cursor_pointer()
               .border_1()
-              .border_color(t.border)
-              .bg(t.raised)
+              .border_color(p.lineStrong)
+              .bg(p.surface)
               .text_size(11)
-              .text_color(t.muted)
-              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .font_medium()
+              .text_color(p.inkPrimary)
+              .hover(s => s.border_color(p.lineInk).bg(p.surface))
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => this.loadViewerFile(cx, { silent: false, forceRecreate: true }))
               .child(this.viewerLoading ? svg("mods/files-search/spinner.svg").size(11).spin(900) : div().child("↻"))
@@ -1732,21 +1749,22 @@ export class ViewerController {
                 .p(20)
                 .gap(10)
                 .items_start()
-                .child(div().text_size(12.5).text_color(t.dim).child(this.viewerError))
+                .child(div().text_size(12.5).text_color(p.inkSecondary).child(this.viewerError))
                 .when(Boolean(this.viewerTargetPath), el =>
                   el.child(
                     div()
                       .id("viewer-retry")
                       .px(10)
                       .py(4)
-                      .rounded(4)
+                      .rounded(RADIUS_SM)
                       .border_1()
-                      .border_color(t.border)
-                      .bg(t.raised)
+                      .border_color(p.lineStrong)
+                      .bg(p.surface)
                       .text_size(11.5)
-                      .text_color(t.foreground)
+                      .font_medium()
+                      .text_color(p.inkPrimary)
                       .cursor_pointer()
-                      .hover(s => s.bg(t.hover))
+                      .hover(s => s.border_color(p.lineInk))
                       .on_click((_e, cx) => this.loadViewerFile(cx, { silent: false, forceRecreate: true }))
                       .child("Retry")
                   )
@@ -1794,7 +1812,7 @@ export class ViewerController {
                     .gap(8)
                     .items_start()
                     .text_size(12.5)
-                    .text_color(t.dim)
+                    .text_color(p.inkMuted)
                     .child(svg("mods/files-search/spinner.svg").size(13).flex_none().spin(900))
                     .child("Loading file…")
       )
@@ -1873,21 +1891,21 @@ export class ViewerController {
                 .left(this.viewerContextMenu.left)
                 .w(196)
                 .p(4)
-                .rounded(6)
+                .rounded(RADIUS_MD)
                 .border_1()
-                .border_color(t.border)
-                .bg(t.raised || t.chrome || t.background)
-                .shadow_md()
+                .border_color(p.lineStrong)
+                .bg(p.surface)
+                .shadow_lg()
                 .child(
                   h_flex()
                     .id("viewer-context-menu-blame")
                     .h(28)
                     .px(8)
                     .gap(8)
-                    .rounded(4)
+                    .rounded(RADIUS_SM)
                     .items_center()
                     .cursor_pointer()
-                    .hover(s => s.bg(t.selected || t.hover))
+                    .hover(s => s.bg(p.recessed))
                     .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                     .on_click((_e, clickCx) => {
                       clickCx.stop_propagation();
@@ -1897,11 +1915,11 @@ export class ViewerController {
                       div()
                         .flex_1()
                         .text_size(11.5)
-                        .text_color(t.foreground)
+                        .text_color(p.inkPrimary)
                         .child(this.viewerBlameEnabled ? "Hide Git Blame" : "Show Git Blame")
                     )
                     .when(Boolean(this.viewerBlameEnabled), cEl =>
-                      cEl.child(div().text_size(11).text_color(t.accent).child("✓"))
+                      cEl.child(div().text_size(11).font_semibold().text_color(p.instrumentGreen).child("✓"))
                     )
                 )
             )

@@ -8,6 +8,13 @@ import {
   filterDropdownItems,
   shouldSuppressDropdownReopen,
 } from "./dropdown-logic.js";
+import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
+  resolveEditorialPalette,
+  formatSectionLabel,
+} from "./editorial-ui.js";
 
 const dismissedAtByKey = new Map();
 const MAX_DISMISS_TIMESTAMPS = 32;
@@ -38,8 +45,8 @@ function consumeRecentDismiss(guardKey) {
 }
 
 /**
- * Render a compact h(24) selector trigger button with optional icon, status dot,
- * truncated label, badge pill, and chevron.
+ * Render a compact h(24) selector trigger button with optional icon, status LED,
+ * truncated label, badge tag, and chevron.
  */
 export function renderDropdownTrigger({
   id,
@@ -60,6 +67,7 @@ export function renderDropdownTrigger({
   onClick,
 } = {}) {
   const themeObj = t || {};
+  const p = resolveEditorialPalette(themeObj);
   const hasBadge = hasValue(badge);
   const triggerKey = id || "dropdown-trigger";
 
@@ -74,12 +82,12 @@ export function renderDropdownTrigger({
     .when(Boolean(fullWidth), (el) => el.w_full())
     .when(typeof maxW === "number" && maxW > 0, (el) => el.max_w(maxW))
     .items_center()
-    .rounded(4)
+    .rounded(RADIUS_SM)
     .border_1()
-    .border_color(isOpen ? (themeObj.accent || themeObj.border) : themeObj.border)
-    .bg(isOpen ? (themeObj.selected || themeObj.hover) : (themeObj.raised || themeObj.background))
+    .border_color(isOpen ? p.lineInk : p.lineStrong)
+    .bg(p.surface)
     .cursor_pointer()
-    .hover((s) => s.bg(themeObj.hover))
+    .hover((s) => s.border_color(p.lineInk).bg(p.surface))
     .when(typeof onClick === "function", (el) =>
       el
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -94,7 +102,7 @@ export function renderDropdownTrigger({
         svg(leftIcon)
           .size(leftIconSize)
           .flex_none()
-          .text_color(leftIconColor || themeObj.muted || themeObj.foreground)
+          .text_color(leftIconColor || p.inkSecondary)
       )
     )
     .when(Boolean(dotColor), (el) =>
@@ -105,9 +113,9 @@ export function renderDropdownTrigger({
         .flex_1()
         .min_w(0)
         .truncate()
-        .text_size(11)
+        .text_size(11.5)
         .when(Boolean(fontMedium), (el) => el.font_medium())
-        .text_color(labelColor || themeObj.foreground)
+        .text_color(labelColor || p.inkPrimary)
         .child(String(label ?? ""))
     )
     .when(hasBadge, (el) =>
@@ -116,21 +124,23 @@ export function renderDropdownTrigger({
           .flex_none()
           .px(4)
           .py(0.5)
-          .rounded(3)
-          .bg(themeObj.raised || themeObj.chrome || themeObj.background)
+          .rounded(RADIUS_XS)
+          .bg(p.recessed)
+          .border_1()
+          .border_color(p.line)
           .text_size(9.5)
-          .text_color(themeObj.muted || themeObj.dim)
+          .text_color(p.inkSecondary)
           .child(String(badge))
       )
     )
     .child(
       chevronIcon
-        ? svg(chevronIcon).size(9).flex_none().text_color(themeObj.dim)
-        : div().flex_none().text_size(9).text_color(themeObj.dim).child("▾")
+        ? svg(chevronIcon).size(9).flex_none().text_color(p.inkMuted)
+        : div().flex_none().text_size(9).text_color(p.inkMuted).child("▾")
     );
 }
 
-function renderDropdownItem(item, index, monoFont, themeObj) {
+function renderDropdownItem(item, index, monoFont, themeObj, p) {
   if (!item || typeof item !== "object") return null;
   const kind = item.type || "option";
 
@@ -138,9 +148,9 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
     return div()
       .when(Boolean(item.id), (el) => el.id(item.id))
       .h(1)
-      .mx(6)
+      .mx(4)
       .my(3)
-      .bg(themeObj.border)
+      .bg(p.line)
       .flex_none();
   }
 
@@ -151,11 +161,11 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
       .pt(7)
       .pb(3)
       .flex_none()
-      .text_size(10.5)
-      .font_semibold()
-      .text_color(item.color || themeObj.muted)
+      .text_size(11)
+      .font_medium()
+      .text_color(item.color || p.inkMuted)
       .truncate()
-      .child(String(item.label || "").toUpperCase());
+      .child(formatSectionLabel(item.label));
   }
 
   if (kind === "empty") {
@@ -166,7 +176,7 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
       .flex_none()
       .items_center()
       .text_size(12)
-      .text_color(item.color || themeObj.dim)
+      .text_color(item.color || p.inkMuted)
       .child(div().flex_1().min_w(0).truncate().child(String(item.label ?? "No options")));
   }
 
@@ -177,6 +187,7 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
   const hasRightText = hasValue(item.rightText);
   const rowId = item.id || `dropdown-opt-${index}`;
   const isDisabled = Boolean(item.disabled);
+  const isSelected = Boolean(item.selected);
   const rowMinH = item.height || (hasSubline ? 42 : 31);
 
   const primaryRow = h_flex()
@@ -188,8 +199,9 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
         .min_w(0)
         .truncate()
         .text_size(12)
-        .when(Boolean(item.fontMedium), (el) => el.font_medium())
-        .text_color(isDisabled ? themeObj.dim : (item.labelColor || themeObj.foreground))
+        .when(isSelected, (el) => el.font_semibold())
+        .when(!isSelected && Boolean(item.fontMedium), (el) => el.font_medium())
+        .text_color(isDisabled ? p.inkMuted : (item.labelColor || p.inkPrimary))
         .child(String(item.label ?? ""))
     )
     .when(hasMeta, (el) =>
@@ -197,7 +209,7 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
         div()
           .flex_none()
           .text_size(11)
-          .text_color(item.metaColor || themeObj.dim)
+          .text_color(item.metaColor || p.inkMuted)
           .child(String(item.meta))
       )
     );
@@ -218,7 +230,7 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
                 .min_w(0)
                 .truncate()
                 .text_size(10.5)
-                .text_color(item.sublineColor || themeObj.dim)
+                .text_color(item.sublineColor || p.inkMuted)
                 .child(String(item.subline))
             )
             .when(hasSublineBadge, (el) =>
@@ -227,10 +239,12 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
                   .flex_none()
                   .px(5)
                   .py(0.5)
-                  .rounded(4)
-                  .bg(item.sublineBadgeBg || themeObj.raised || themeObj.background)
+                  .rounded(RADIUS_XS)
+                  .bg(item.sublineBadgeBg || p.recessed)
+                  .border_1()
+                  .border_color(p.line)
                   .text_size(9.5)
-                  .text_color(item.sublineBadgeColor || themeObj.dim)
+                  .text_color(item.sublineBadgeColor || p.inkSecondary)
                   .child(String(item.sublineBadge))
               )
             )
@@ -245,12 +259,12 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
     .py(hasSubline ? 4 : 0)
     .gap(8)
     .items_center()
-    .rounded(4)
+    .rounded(RADIUS_XS)
     .when(!isDisabled, (el) =>
       el
         .cursor_pointer()
-        .when(Boolean(item.selected), (s) => s.bg(themeObj.selected || themeObj.hover))
-        .hover((s) => s.bg(themeObj.selected || themeObj.hover))
+        .when(isSelected, (s) => s.bg(p.recessed))
+        .hover((s) => s.bg(p.recessed))
         .when(typeof item.onSelect === "function", (s) =>
           s.on_click((e, cx) => {
             cx.stop_propagation();
@@ -261,12 +275,15 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
     .when(Boolean(item.dotColor), (el) =>
       el.child(div().w(6).h(6).rounded_full().flex_none().bg(item.dotColor))
     )
+    .when(!item.dotColor && isSelected, (el) =>
+      el.child(div().w(6).h(6).rounded_full().flex_none().bg(p.instrumentGreen))
+    )
     .when(Boolean(item.icon), (el) =>
       el.child(
         svg(item.icon)
           .size(item.iconSize || 13)
           .flex_none()
-          .text_color(item.iconColor || themeObj.muted || themeObj.foreground)
+          .text_color(item.iconColor || p.inkSecondary)
       )
     )
     .child(centerNode)
@@ -276,10 +293,12 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
           .flex_none()
           .px(5)
           .py(0.5)
-          .rounded(4)
-          .bg(item.badgeBg || themeObj.raised || themeObj.chrome || themeObj.background)
+          .rounded(RADIUS_XS)
+          .bg(item.badgeBg || p.recessed)
+          .border_1()
+          .border_color(p.line)
           .text_size(10)
-          .text_color(item.badgeColor || themeObj.muted)
+          .text_color(item.badgeColor || p.inkSecondary)
           .child(String(item.badge))
       )
     )
@@ -289,7 +308,7 @@ function renderDropdownItem(item, index, monoFont, themeObj) {
           .flex_none()
           .when(item.rightMono !== false, (d) => d.font_family(monoFont))
           .text_size(11)
-          .text_color(item.rightColor || themeObj.dim)
+          .text_color(item.rightColor || p.inkMuted)
           .child(String(item.rightText))
       )
     );
@@ -323,6 +342,7 @@ export function renderDropdownPopover({
   onClose,
 } = {}) {
   const themeObj = t || {};
+  const p = resolveEditorialPalette(themeObj);
   const resolvedMenuId = menuId || "dropdown-menu";
   const rawItems = Array.isArray(items) ? items : [];
   const hasSearch = Boolean(search && search.inputState);
@@ -354,11 +374,11 @@ export function renderDropdownPopover({
   const children = [];
   if (listItems.length === 0) {
     children.push(
-      renderDropdownItem({ type: "empty", id: `${resolvedMenuId}-empty`, label: "No options" }, 0, monoFont, themeObj)
+      renderDropdownItem({ type: "empty", id: `${resolvedMenuId}-empty`, label: "No options" }, 0, monoFont, themeObj, p)
     );
   } else {
     for (let i = 0; i < listItems.length; i += 1) {
-      const node = renderDropdownItem(listItems[i], i, monoFont, themeObj);
+      const node = renderDropdownItem(listItems[i], i, monoFont, themeObj, p);
       if (node) children.push(node);
     }
   }
@@ -378,8 +398,9 @@ export function renderDropdownPopover({
         .px(5)
         .py(5)
         .items_center()
+        .bg(p.canvas)
         .border_b(1)
-        .border_color(themeObj.border)
+        .border_color(p.line)
         .child(
           h_flex()
             .id(`${resolvedMenuId}-search-box`)
@@ -389,10 +410,10 @@ export function renderDropdownPopover({
             .px(6)
             .gap(4)
             .items_center()
-            .rounded(4)
+            .rounded(RADIUS_SM)
             .border_1()
-            .border_color(search.focused ? (themeObj.accent || themeObj.border) : themeObj.border)
-            .bg(themeObj.background)
+            .border_color(search.focused ? p.lineInk : p.lineStrong)
+            .bg(p.surface)
             .cursor_text()
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .child(
@@ -401,7 +422,7 @@ export function renderDropdownPopover({
                 .min_w(0)
                 .h_full()
                 .text_size(11.5)
-                .text_color(themeObj.foreground)
+                .text_color(p.inkPrimary)
             )
             .when(hasSearchText && typeof search.onClear === "function", (el) =>
               el.child(
@@ -412,11 +433,11 @@ export function renderDropdownPopover({
                   .flex_none()
                   .items_center()
                   .justify_center()
-                  .rounded(3)
+                  .rounded(RADIUS_XS)
                   .text_size(11)
-                  .text_color(themeObj.dim)
+                  .text_color(p.inkMuted)
                   .cursor_pointer()
-                  .hover((s) => s.bg(themeObj.hover).text_color(themeObj.foreground))
+                  .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                   .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
                   .on_click((e, cx) => {
                     cx.stop_propagation();
@@ -447,10 +468,10 @@ export function renderDropdownPopover({
         .when(anchor === "right", (el) => el.right(right))
         .when(anchor !== "right", (el) => el.left(left))
         .w(metrics.width)
-        .rounded(8)
-        .bg(themeObj.popover || themeObj.raised || themeObj.chrome || themeObj.background)
+        .rounded(RADIUS_MD)
+        .bg(p.surface)
         .border_1()
-        .border_color(themeObj.border)
+        .border_color(p.lineStrong)
         .shadow_lg()
         .when(!hasTopChrome, (el) => el.p(4))
         .overflow_hidden()

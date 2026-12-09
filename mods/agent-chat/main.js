@@ -88,10 +88,15 @@ import { classifyMarkdownLink } from "./markdown-view-logic.js";
 import { computeDropdownMetrics } from "./dropdown-logic.js";
 import { createModLogger, renderErrorFallbackCard } from "./diagnostics.js";
 import {
+  RADIUS_XS,
+  RADIUS_SM,
+  RADIUS_MD,
   resolveEditorialPalette,
   resolveEditorialFonts,
+  renderHardwareLed,
   renderEditorialSectionLabel,
   renderSourceCard,
+  renderCitationPill,
   renderEditorialEmptyState,
   extractSourceCardsFromTools,
   withHexAlpha,
@@ -1435,68 +1440,51 @@ export default class AgentChat extends View {
     const status = agent?.status || "idle";
     const isThinking =
       status === "working" || this.sending || Date.now() < this.awaitingReplyUntil;
+    const ledTone = isThinking ? "pulse" : status === "blocked" ? "red" : "green";
     const statusLabel = isThinking
-      ? "Synthesizing..."
+      ? "Working"
       : status === "blocked"
         ? "Needs input"
         : status === "done"
           ? "Completed"
-          : "Standby";
+          : "Ready";
 
     const usage = this.parserState?.usage;
     const modelLabel = usage?.model || "";
     const tokenTotal = (usage?.inputTokens || 0) + (usage?.outputTokens || 0);
 
     return h_flex()
-      .h(40)
+      .h(44)
       .px(16)
       .gap(10)
       .items_center()
       .justify_between()
       .flex_none()
-      .bg(p.surface)
+      .bg(p.canvas)
       .border_b(1)
-      .border_color(p.borderHairline)
+      .border_color(p.line)
       .font_family(fonts.sans)
       .child(
         h_flex()
           .gap(10)
           .items_center()
           .min_w(0)
-          .child(svg(ICON.chat).size(14).flex_none().text_color(isThinking ? p.accent : p.inkSecondary))
+          .child(renderHardwareLed({ tone: ledTone, size: 8, palette: p }))
           .child(
             div()
-              .font_family(fonts.serif)
-              .text_size(15.5)
+              .font_family(fonts.sans)
+              .text_size(14)
+              .font_semibold()
               .text_color(p.inkPrimary)
               .child(name)
           )
           .child(
-            h_flex()
-              .h(22)
-              .px(9)
-              .gap(5)
-              .items_center()
-              .rounded_full()
-              .bg(isThinking ? p.accentSoft : p.elevated)
-              .border_1()
-              .border_color(isThinking ? p.accentBorder : p.borderHairline)
-              .child(
-                isThinking
-                  ? this.renderBreathingDot(p.accent, 12)
-                  : div()
-                      .w(6)
-                      .h(6)
-                      .rounded_full()
-                      .bg(status === "blocked" ? p.blocked : p.inkMuted)
-              )
-              .child(
-                div()
-                  .font_family(fonts.mono)
-                  .text_size(10.5)
-                  .text_color(isThinking ? p.accent : p.inkSecondary)
-                  .child(statusLabel)
-              )
+            div()
+              .font_family(fonts.sans)
+              .text_size(11.5)
+              .font_medium()
+              .text_color(isThinking || status === "blocked" ? p.signalRedInk : p.inkMuted)
+              .child(statusLabel)
           )
           .when(Boolean(modelLabel), (el) =>
             el.child(
@@ -1513,13 +1501,13 @@ export default class AgentChat extends View {
               div()
                 .px(6)
                 .py(1)
-                .rounded_full()
-                .bg(p.elevated)
+                .rounded(RADIUS_XS)
+                .bg(p.recessed)
                 .border_1()
-                .border_color(p.borderHairline)
+                .border_color(p.line)
                 .text_size(10)
                 .font_family(fonts.mono)
-                .text_color(p.inkMuted)
+                .text_color(p.inkSecondary)
                 .child(`${formatTokenCount(tokenTotal)} tok`)
             )
           )
@@ -1544,12 +1532,12 @@ export default class AgentChat extends View {
               .h(26)
               .px(10)
               .items_center()
-              .rounded_full()
+              .rounded(RADIUS_SM)
               .border_1()
-              .border_color(this.allToolsExpanded ? p.accentBorder : p.borderHairline)
-              .bg(this.allToolsExpanded ? p.accentSoft : p.elevated)
+              .border_color(this.allToolsExpanded ? p.lineInk : p.line)
+              .bg(this.allToolsExpanded ? p.recessed : p.surface)
               .cursor_pointer()
-              .hover((s) => s.bg(p.hover).border_color(p.borderStrong))
+              .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
               .on_click((_e, cx) => {
                 this.allToolsExpanded = !this.allToolsExpanded;
                 this.rebuildVisibleRows();
@@ -1557,9 +1545,10 @@ export default class AgentChat extends View {
               })
               .child(
                 div()
-                  .font_family(fonts.mono)
-                  .text_size(10.5)
-                  .text_color(this.allToolsExpanded ? p.accent : p.inkSecondary)
+                  .font_family(fonts.sans)
+                  .text_size(11.5)
+                  .font_medium()
+                  .text_color(this.allToolsExpanded ? p.inkPrimary : p.inkSecondary)
                   .child(this.allToolsExpanded ? "Hide sources" : "Expand sources")
               )
           )
@@ -1570,19 +1559,19 @@ export default class AgentChat extends View {
               .px(10)
               .gap(5)
               .items_center()
-              .rounded_full()
+              .rounded(RADIUS_SM)
               .border_1()
-              .border_color(p.borderHairline)
-              .bg(p.elevated)
+              .border_color(p.lineStrong)
+              .bg(p.surface)
               .cursor_pointer()
-              .hover((s) => s.bg(p.hover).border_color(p.borderStrong))
+              .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
               .tooltip("Switch to raw terminal view")
               .on_click((_e, cx) => this.switchToTerminal(cx))
               .child(svg(ICON.terminal).size(11).text_color(p.inkSecondary))
               .child(
                 div()
-                  .font_family(fonts.mono)
-                  .text_size(10.5)
+                  .font_family(fonts.sans)
+                  .text_size(11.5)
                   .font_medium()
                   .text_color(p.inkPrimary)
                   .child("Terminal")
@@ -1615,7 +1604,7 @@ export default class AgentChat extends View {
 
   renderRow(item, renderCtx, cx, isLast = false, rowIndex = 0) {
     if (!item) return div().w_full().flex_none();
-    const { t, pad, chatFont, chatFontSize } = renderCtx;
+    const { p, pad, chatFont, chatFontSize } = renderCtx;
     const enteredAt = item.id ? this.rowEnterTimes?.get(item.id) : null;
     const motion = enteredAt ? computeRowEnterMotion(enteredAt) : null;
     const rowId = item.id || `chat-row-${rowIndex}`;
@@ -1632,7 +1621,7 @@ export default class AgentChat extends View {
       .when(Boolean(chatFont), (el) => el.font_family(chatFont))
       .text_size(chatFontSize)
       .line_height(CHAT_BODY_LINE_HEIGHT_MULT)
-      .text_color(t.foreground)
+      .text_color(p.inkPrimary)
       .when(Boolean(motion && !motion.done), (el) =>
         el.opacity(motion.opacity).pt(5 + motion.offsetY),
       )
@@ -1663,33 +1652,26 @@ export default class AgentChat extends View {
     const bodyFont = chatFont || fonts.sans;
 
     if (item.kind === "user") {
-      const titleSize = Math.max(20, Math.min(28, chatFontSize + 7));
+      const titleSize = Math.max(19, Math.min(21, chatFontSize + 6));
       const prepared = this.getPreparedRow(item, resolvedRowId, scopeKey, widthBucket, chatFontSize);
       return v_flex()
         .w_full()
         .min_w(0)
-        .pt(12)
+        .pt(14)
         .pb(6)
-        .gap(5)
         .border_t(1)
-        .border_color(p.borderHairline)
-        .child(
-          div()
-            .font_family(fonts.mono)
-            .text_size(10)
-            .text_color(p.inkMuted)
-            .child("QUERY")
-        )
+        .border_color(p.line)
         .child(
           prepared?.scopedId
             ? this.renderSelectableMarkdown(
                 prepared.scopedId,
                 prepared.escaped,
                 {
-                  font: fonts.serif,
+                  font: fonts.sans,
                   fontSize: titleSize,
-                  lineHeight: 1.35,
+                  lineHeight: 1.32,
                   textColor: p.inkPrimary,
+                  bold: true,
                 },
               )
             : div().w_full()
@@ -1722,28 +1704,28 @@ export default class AgentChat extends View {
                 .items_center()
                 .gap(8)
                 .child(
-                  isStreaming
-                    ? this.renderBreathingDot(p.accent, 14)
-                    : div()
-                        .w(7)
-                        .h(7)
-                        .rounded_full()
-                        .bg(p.inkMuted)
+                  renderHardwareLed({
+                    tone: isStreaming ? "pulse" : "green",
+                    size: 8,
+                    palette: p,
+                  })
                 )
                 .child(
                   div()
-                    .font_family(fonts.mono)
-                    .text_size(11)
-                    .text_color(isStreaming ? p.accent : p.inkSecondary)
-                    .child(isStreaming ? "Synthesizing..." : "Answer")
+                    .font_family(fonts.sans)
+                    .text_size(12.5)
+                    .font_medium()
+                    .text_color(isStreaming ? p.signalRedInk : p.inkSecondary)
+                    .child(isStreaming ? "Working" : "Answer")
                 )
                 .when(copied, (el) =>
                   el.child(
                     div()
-                      .font_family(fonts.mono)
-                      .text_size(10)
-                      .text_color(p.accent)
-                      .child("· Copied")
+                      .font_family(fonts.sans)
+                      .text_size(11)
+                      .font_medium()
+                      .text_color(p.instrumentGreenInk)
+                      .child("Copied")
                   )
                 )
             )
@@ -1751,28 +1733,29 @@ export default class AgentChat extends View {
               el.child(
                 h_flex()
                   .id(`answer-copy-${resolvedRowId}`)
-                  .h(20)
+                  .h(22)
                   .px(8)
                   .gap(4)
                   .items_center()
-                  .rounded_full()
+                  .rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(copied ? p.accent : p.borderHairline)
-                  .bg(copied ? p.accentSoft : p.surface)
+                  .border_color(copied ? p.instrumentGreenLine : p.line)
+                  .bg(copied ? p.instrumentGreenSoft : p.surface)
                   .cursor_pointer()
                   .tooltip("Copy full answer")
-                  .hover((s) => s.bg(p.hover).border_color(p.accent))
+                  .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                   .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                   .on_click((_e, cCx) => {
                     cCx.stop_propagation();
                     this.copyText(item.id, item.markdown || "", cCx);
                   })
-                  .child(svg(ICON.copy).size(10).text_color(copied ? p.accent : p.inkMuted))
+                  .child(svg(ICON.copy).size(10).text_color(copied ? p.instrumentGreenInk : p.inkMuted))
                   .child(
                     div()
-                      .font_family(fonts.mono)
-                      .text_size(9.5)
-                      .text_color(copied ? p.accent : p.inkSecondary)
+                      .font_family(fonts.sans)
+                      .text_size(10.5)
+                      .font_medium()
+                      .text_color(copied ? p.instrumentGreenInk : p.inkSecondary)
                       .child(copied ? "Copied" : "Copy")
                   )
               )
@@ -1800,14 +1783,18 @@ export default class AgentChat extends View {
         : null;
       const segments = prepared?.segments || [];
       const isError = item.status === "failed" || item.status === "killed" || item.status === "error";
-      const badgeLabel = item.sourceKind === "teammate" ? "TEAMMATE" : "SUBAGENT";
+      const badgeLabel = item.sourceKind === "teammate" ? "Teammate" : "Subagent";
       const usageLabel = formatSubagentUsage(item.usage);
 
       return v_flex()
         .w_full()
         .min_w(0)
-        .gap(6)
+        .gap(0)
         .py(2)
+        .rounded(RADIUS_SM)
+        .border_1()
+        .border_color(isError ? p.signalRedLine : expanded ? p.lineStrong : p.line)
+        .overflow_hidden()
         .child(
           h_flex()
             .id(`subagent-hdr-${resolvedRowId}`)
@@ -1817,32 +1804,24 @@ export default class AgentChat extends View {
             .py(5)
             .gap(8)
             .items_center()
-            .rounded(10)
-            .bg(p.surface)
-            .border_1()
-            .border_color(isError ? p.error : expanded ? p.borderStrong : p.borderHairline)
+            .bg(p.canvas)
+            .when(expanded && segments.length > 0, (el) => el.border_b(1).border_color(p.line))
             .when(hasBody, (el) =>
               el
                 .cursor_pointer()
-                .hover((s) => s.bg(p.hover).border_color(isError ? p.error : p.borderStrong))
+                .hover((s) => s.bg(p.recessed))
                 .on_click((_e, clickCx) => this.toggleItemExpanded(item.id, clickCx))
             )
             .when(hasBody, (el) =>
               el.child(svg(expanded ? ICON.chevDown : ICON.chevRight).size(11).flex_none().text_color(p.inkMuted))
             )
+            .child(renderHardwareLed({ tone: isError ? "red" : "green", size: 6, palette: p }))
             .child(
               div()
-                .w(6)
-                .h(6)
-                .rounded_full()
-                .flex_none()
-                .bg(isError ? p.error : p.done)
-            )
-            .child(
-              div()
-                .font_family(fonts.mono)
-                .text_size(10)
-                .text_color(isError ? p.error : p.inkSecondary)
+                .font_family(fonts.sans)
+                .text_size(11.5)
+                .font_medium()
+                .text_color(isError ? p.signalRedInk : p.inkSecondary)
                 .flex_none()
                 .child(badgeLabel)
             )
@@ -1860,7 +1839,7 @@ export default class AgentChat extends View {
               el.child(
                 div()
                   .font_family(fonts.mono)
-                  .text_size(9.5)
+                  .text_size(10)
                   .text_color(p.inkMuted)
                   .flex_none()
                   .child(usageLabel)
@@ -1870,29 +1849,30 @@ export default class AgentChat extends View {
               el.child(
                 h_flex()
                   .id(`subagent-copy-${resolvedRowId}`)
-                  .h(18)
+                  .h(20)
                   .px(7)
                   .gap(4)
                   .items_center()
                   .flex_none()
-                  .rounded_full()
+                  .rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(copied ? p.accent : p.borderHairline)
-                  .bg(copied ? p.accentSoft : p.elevated)
+                  .border_color(copied ? p.instrumentGreenLine : p.line)
+                  .bg(copied ? p.instrumentGreenSoft : p.surface)
                   .cursor_pointer()
                   .tooltip("Copy subagent result")
-                  .hover((s) => s.bg(p.hover).border_color(p.accent))
+                  .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                   .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                   .on_click((_e, cCx) => {
                     cCx.stop_propagation();
                     this.copyText(item.id, item.markdown || "", cCx);
                   })
-                  .child(svg(ICON.copy).size(9.5).text_color(copied ? p.accent : p.inkMuted))
+                  .child(svg(ICON.copy).size(9.5).text_color(copied ? p.instrumentGreenInk : p.inkMuted))
                   .child(
                     div()
-                      .font_family(fonts.mono)
-                      .text_size(9.5)
-                      .text_color(copied ? p.accent : p.inkSecondary)
+                      .font_family(fonts.sans)
+                      .text_size(10)
+                      .font_medium()
+                      .text_color(copied ? p.instrumentGreenInk : p.inkSecondary)
                       .child(copied ? "Copied" : "Copy")
                   )
               )
@@ -1906,10 +1886,7 @@ export default class AgentChat extends View {
               .px(12)
               .py(10)
               .gap(7)
-              .rounded(10)
               .bg(p.surface)
-              .border_1()
-              .border_color(p.borderHairline)
               .font_family(bodyFont)
               .children(
                 segments.map((seg, segIdx) =>
@@ -1927,25 +1904,30 @@ export default class AgentChat extends View {
         : null;
       return v_flex()
         .w_full()
-        .gap(5)
+        .rounded(RADIUS_SM)
+        .border_1()
+        .border_color(p.line)
+        .overflow_hidden()
         .child(
           h_flex()
             .id(`thinking-hdr-${resolvedRowId}`)
-            .h(24)
-            .px(6)
+            .h(28)
+            .px(10)
             .gap(6)
             .items_center()
-            .rounded(6)
+            .bg(p.canvas)
+            .when(expanded, (el) => el.border_b(1).border_color(p.line))
             .cursor_pointer()
-            .hover((s) => s.bg(p.hover))
+            .hover((s) => s.bg(p.recessed))
             .on_click((_e, clickCx) => this.toggleItemExpanded(item.id, clickCx))
             .child(svg(expanded ? ICON.chevDown : ICON.chevRight).size(11).text_color(p.inkMuted))
             .child(
               div()
-                .font_family(fonts.mono)
-                .text_size(10.5)
+                .font_family(fonts.sans)
+                .text_size(11.5)
+                .font_medium()
                 .text_color(p.inkSecondary)
-                .child("REASONING")
+                .child("Reasoning")
             )
         )
         .when(expanded, (el) =>
@@ -1955,10 +1937,7 @@ export default class AgentChat extends View {
               .min_w(0)
               .px(12)
               .py(9)
-              .rounded(10)
               .bg(p.surface)
-              .border_1()
-              .border_color(p.borderHairline)
               .child(
                 prepared?.scopedId
                   ? this.renderSelectableMarkdown(
@@ -1992,19 +1971,20 @@ export default class AgentChat extends View {
           .px(11)
           .gap(8)
           .items_center()
-          .rounded(10)
-          .bg(p.surface)
+          .rounded(RADIUS_SM)
+          .bg(p.canvas)
           .border_1()
-          .border_color(anyError ? p.error : p.borderHairline)
+          .border_color(anyError ? p.signalRedLine : p.line)
           .cursor_pointer()
-          .hover((s) => s.bg(p.hover).border_color(p.borderStrong))
+          .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
           .child(
             div()
-              .font_family(fonts.mono)
-              .text_size(10)
+              .font_family(fonts.sans)
+              .text_size(11.5)
+              .font_medium()
               .text_color(p.inkSecondary)
               .flex_none()
-              .child("SOURCES")
+              .child("Sources")
           )
           .child(
             h_flex()
@@ -2013,20 +1993,11 @@ export default class AgentChat extends View {
               .flex_none()
               .children(
                 Array.from({ length: badgeCount }, (_v, idx) =>
-                  div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(15)
-                    .h(15)
-                    .rounded(4)
-                    .bg(p.elevated)
-                    .border_1()
-                    .border_color(p.borderStrong)
-                    .font_family(fonts.mono)
-                    .text_size(9.5)
-                    .text_color(p.inkPrimary)
-                    .child(String(idx + 1))
+                  renderCitationPill({
+                    index: idx + 1,
+                    palette: p,
+                    monoFont: fonts.mono,
+                  })
                 )
               )
           )
@@ -2061,9 +2032,10 @@ export default class AgentChat extends View {
         .py(2)
         .child(
           renderEditorialSectionLabel({
-            text: anyRunning ? "Inspecting sources" : "Sources & activity",
+            text: anyRunning ? "Inspecting sources" : "Sources and activity",
             count: calls.length,
             palette: p,
+            sansFont: fonts.sans,
             monoFont: fonts.mono,
             rightEl: h_flex()
               .items_center()
@@ -2071,8 +2043,9 @@ export default class AgentChat extends View {
               .cursor_pointer()
               .child(
                 div()
-                  .font_family(fonts.mono)
-                  .text_size(10)
+                  .font_family(fonts.sans)
+                  .text_size(11)
+                  .font_medium()
                   .text_color(p.inkMuted)
                   .child(extraCount > 0 && !expanded ? `+${extraCount} more` : expanded ? "Hide details" : "Details")
               )
@@ -2105,7 +2078,7 @@ export default class AgentChat extends View {
               .w_full()
               .gap(6)
               .pt(2)
-              .children(calls.map((c) => this.renderToolDetail(c, t, mono)))
+              .children(calls.map((c) => this.renderToolDetail(c, p, fonts)))
           )
         );
     }
@@ -2119,10 +2092,10 @@ export default class AgentChat extends View {
 
       return v_flex()
         .w_full()
-        .rounded(10)
+        .rounded(RADIUS_SM)
         .bg(p.surface)
         .border_1()
-        .border_color(item.isInteractiveMenu ? p.accentBorder : p.borderStrong)
+        .border_color(item.isInteractiveMenu ? p.signalRedLine : p.line)
         .overflow_hidden()
         .child(
           h_flex()
@@ -2131,21 +2104,21 @@ export default class AgentChat extends View {
             .gap(8)
             .items_center()
             .justify_between()
-            .bg(p.elevated)
+            .bg(p.canvas)
             .border_b(1)
-            .border_color(p.borderHairline)
+            .border_color(p.line)
             .child(
               h_flex()
                 .gap(7)
                 .items_center()
                 .min_w(0)
-                .child(svg(ICON.terminal).size(12).flex_none().text_color(p.accent))
+                .child(svg(ICON.terminal).size(12).flex_none().text_color(p.inkSecondary))
                 .child(
                   div()
                     .font_family(fonts.mono)
                     .text_size(11.5)
                     .font_semibold()
-                    .text_color(p.accent)
+                    .text_color(p.inkPrimary)
                     .truncate()
                     .child(item.command || "/command")
                 )
@@ -2154,14 +2127,15 @@ export default class AgentChat extends View {
                     div()
                       .px(6)
                       .py(0.5)
-                      .rounded_full()
-                      .bg(p.accentSoft)
+                      .rounded(RADIUS_XS)
+                      .bg(p.signalRedSoft)
                       .border_1()
-                      .border_color(p.accentBorder)
-                      .font_family(fonts.mono)
-                      .text_size(9.5)
-                      .text_color(p.accent)
-                      .child("INTERACTIVE")
+                      .border_color(p.signalRedLine)
+                      .font_family(fonts.sans)
+                      .text_size(10)
+                      .font_medium()
+                      .text_color(p.signalRedInk)
+                      .child("Interactive")
                   )
                 )
             )
@@ -2176,14 +2150,14 @@ export default class AgentChat extends View {
                     .h(22)
                     .px(8)
                     .items_center()
-                    .rounded_full()
+                    .rounded(RADIUS_SM)
                     .border_1()
-                    .border_color(p.borderHairline)
+                    .border_color(p.lineStrong)
                     .bg(p.surface)
                     .cursor_pointer()
-                    .hover((s) => s.bg(p.hover).border_color(p.accent))
+                    .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                     .on_click((_e, clickCx) => this.switchToTerminal(clickCx))
-                    .child(div().font_family(fonts.mono).text_size(10).text_color(p.inkPrimary).child("Terminal"))
+                    .child(div().font_family(fonts.sans).text_size(10.5).font_medium().text_color(p.inkPrimary).child("Terminal"))
                 )
                 .child(
                   h_flex()
@@ -2192,10 +2166,10 @@ export default class AgentChat extends View {
                     .h(20)
                     .items_center()
                     .justify_center()
-                    .rounded_full()
+                    .rounded(RADIUS_SM)
                     .cursor_pointer()
                     .text_color(p.inkMuted)
-                    .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+                    .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                     .on_click((_e, clickCx) => {
                       this.slashOutputs = (this.slashOutputs || []).filter((o) => o.id !== item.id);
                       this.rebuildVisibleRows();
@@ -2210,9 +2184,10 @@ export default class AgentChat extends View {
             .w_full()
             .px(12)
             .py(10)
+            .bg(p.screenBg)
             .font_family(fonts.mono)
             .text_size(11.5)
-            .text_color(item.pending || !item.output ? p.inkMuted : p.inkPrimary)
+            .text_color(item.pending || !item.output ? p.inkMuted : p.screenFg)
             .child(bodyText)
         )
         .when(item.isInteractiveMenu && Boolean(addr), (el) =>
@@ -2221,10 +2196,11 @@ export default class AgentChat extends View {
               .w_full()
               .px(12)
               .pb(10)
-              .pt(6)
+              .pt(8)
               .gap(6)
+              .bg(p.surface)
               .border_t(1)
-              .border_color(p.borderHairline)
+              .border_color(p.line)
               .when(opts.length > 0, (wrap) =>
                 wrap.child(
                   h_flex()
@@ -2238,17 +2214,17 @@ export default class AgentChat extends View {
                           .px(10)
                           .gap(5)
                           .items_center()
-                          .rounded_full()
+                          .rounded(RADIUS_SM)
                           .border_1()
-                          .border_color(opt.selected ? p.accentBorder : p.borderStrong)
-                          .bg(opt.selected ? p.accentSoft : p.elevated)
+                          .border_color(opt.selected ? p.lineInk : p.lineStrong)
+                          .bg(opt.selected ? p.recessed : p.surface)
                           .cursor_pointer()
-                          .hover((s) => s.bg(p.hover).border_color(p.accent))
+                          .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                           .on_click((_e, clickCx) => {
                             this.sendSlashTerminalKeys(addr, opt.submitKeys || ["Enter"], item.id, item.beforeLines || [], item.command, clickCx);
                           })
-                          .child(div().font_family(fonts.mono).text_size(10).text_color(p.accent).child(String(opt.index)))
-                          .child(div().text_size(11).text_color(p.inkPrimary).truncate().max_w(260).child(opt.label))
+                          .child(div().font_family(fonts.mono).text_size(10).text_color(p.inkMuted).child(String(opt.index)))
+                          .child(div().font_family(fonts.sans).text_size(11.5).text_color(p.inkPrimary).truncate().max_w(260).child(opt.label))
                       )
                     )
                 )
@@ -2269,12 +2245,12 @@ export default class AgentChat extends View {
                         .h(22)
                         .px(8)
                         .items_center()
-                        .rounded_full()
+                        .rounded(RADIUS_SM)
                         .border_1()
-                        .border_color(p.borderHairline)
-                        .bg(p.elevated)
+                        .border_color(p.lineStrong)
+                        .bg(p.surface)
                         .cursor_pointer()
-                        .hover((s) => s.bg(p.hover).border_color(p.borderStrong))
+                        .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                         .on_click((_e, clickCx) => {
                           this.sendSlashTerminalKeys(addr, ctl.keys, item.id, item.beforeLines || [], item.command, clickCx);
                         })
@@ -2295,44 +2271,69 @@ export default class AgentChat extends View {
             : [];
       return v_flex()
         .w_full()
-        .p(12)
-        .gap(10)
-        .rounded(10)
+        .rounded(RADIUS_SM)
         .bg(p.surface)
         .border_1()
-        .border_color(p.borderHairline)
-        .children(
-          questions.map((q) =>
-            v_flex()
-              .w_full()
-              .gap(5)
-              .child(
-                div()
-                  .font_family(fonts.serif)
-                  .text_size(15)
-                  .text_color(p.inkPrimary)
-                  .child(q?.prompt || "Question")
+        .border_color(p.line)
+        .overflow_hidden()
+        .child(
+          h_flex()
+            .h(28)
+            .px(12)
+            .items_center()
+            .bg(p.canvas)
+            .border_b(1)
+            .border_color(p.line)
+            .child(
+              div()
+                .font_family(fonts.sans)
+                .text_size(11.5)
+                .font_medium()
+                .text_color(p.inkSecondary)
+                .child("Question")
+            )
+        )
+        .child(
+          v_flex()
+            .w_full()
+            .p(12)
+            .gap(10)
+            .children(
+              questions.map((q) =>
+                v_flex()
+                  .w_full()
+                  .gap(5)
+                  .child(
+                    div()
+                      .font_family(fonts.sans)
+                      .text_size(14)
+                      .font_semibold()
+                      .text_color(p.inkPrimary)
+                      .child(q?.prompt || "Question")
+                  )
+                  .children(
+                    (q?.options || []).map((opt) => {
+                      const isChosen = Boolean(q?.answered && opt.selected);
+                      return div()
+                        .font_family(fonts.sans)
+                        .text_size(12)
+                        .when(isChosen, (el) => el.font_semibold())
+                        .text_color(isChosen ? p.instrumentGreenInk : (q?.answered ? p.inkMuted : p.inkSecondary))
+                        .child(`${isChosen ? "✓ " : ""}${opt.index}. ${opt.label}`);
+                    })
+                  )
+                  .when(Boolean(q?.customAnswer), (el) =>
+                    el.child(
+                      div()
+                        .font_family(fonts.sans)
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(p.instrumentGreenInk)
+                        .child(`✓ ${q.customAnswer}`)
+                    )
+                  )
               )
-              .children(
-                (q?.options || []).map((opt) => {
-                  const isChosen = Boolean(q?.answered && opt.selected);
-                  return div()
-                    .text_size(12)
-                    .when(isChosen, (el) => el.font_semibold())
-                    .text_color(isChosen ? p.accent : (q?.answered ? p.inkMuted : p.inkSecondary))
-                    .child(`${isChosen ? "✓ " : ""}${opt.index}. ${opt.label}`);
-                })
-              )
-              .when(Boolean(q?.customAnswer), (el) =>
-                el.child(
-                  div()
-                    .text_size(12)
-                    .font_semibold()
-                    .text_color(p.accent)
-                    .child(`✓ ${q.customAnswer}`)
-                )
-              )
-          )
+            )
         );
     }
 
@@ -2346,7 +2347,7 @@ export default class AgentChat extends View {
   }
 
   renderMarkdownSegment(seg, segIdx, rowId, renderCtx) {
-    const { t, p, fonts, mono, chatFont, chatFontSize: fontSize } = renderCtx;
+    const { p, fonts, mono, chatFont, chatFontSize: fontSize } = renderCtx;
     const bodyFont = chatFont || fonts.sans;
     const codeFont = fonts.mono || mono;
 
@@ -2357,10 +2358,10 @@ export default class AgentChat extends View {
       return v_flex()
         .w_full()
         .min_w(0)
-        .rounded(10)
-        .bg(p.surface)
+        .rounded(RADIUS_SM)
+        .bg(p.screenBg)
         .border_1()
-        .border_color(p.borderHairline)
+        .border_color(p.line)
         .overflow_hidden()
         .child(
           h_flex()
@@ -2368,10 +2369,10 @@ export default class AgentChat extends View {
             .items_center()
             .justify_between()
             .px(12)
-            .py(4)
-            .bg(p.elevated)
+            .py(5)
+            .bg(p.canvas)
             .border_b(1)
-            .border_color(p.borderHairline)
+            .border_color(p.line)
             .child(
               div()
                 .font_family(codeFont)
@@ -2382,16 +2383,16 @@ export default class AgentChat extends View {
             .child(
               h_flex()
                 .id(`code-copy-${rowId}-${segIdx}`)
-                .h(18)
+                .h(20)
                 .px(7)
                 .gap(4)
                 .items_center()
-                .rounded_full()
+                .rounded(RADIUS_SM)
                 .border_1()
-                .border_color(codeCopied ? p.accent : p.borderHairline)
-                .bg(codeCopied ? p.accentSoft : p.surface)
+                .border_color(codeCopied ? p.instrumentGreenLine : p.line)
+                .bg(codeCopied ? p.instrumentGreenSoft : p.surface)
                 .cursor_pointer()
-                .hover((s) => s.bg(p.hover).border_color(p.accent))
+                .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                 .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                 .on_click((_e, cCx) => {
                   cCx.stop_propagation();
@@ -2399,9 +2400,10 @@ export default class AgentChat extends View {
                 })
                 .child(
                   div()
-                    .font_family(codeFont)
-                    .text_size(9.5)
-                    .text_color(codeCopied ? p.accent : p.inkSecondary)
+                    .font_family(fonts.sans)
+                    .text_size(10)
+                    .font_medium()
+                    .text_color(codeCopied ? p.instrumentGreenInk : p.inkSecondary)
                     .child(codeCopied ? "Copied" : "Copy")
                 )
             )
@@ -2413,6 +2415,7 @@ export default class AgentChat extends View {
                 .min_w(0)
                 .px(8)
                 .py(6)
+                .bg(p.screenBg)
                 .child(
                   this.renderSelectableMarkdown(
                     seg.scopedId,
@@ -2421,11 +2424,11 @@ export default class AgentChat extends View {
                       font: codeFont,
                       fontSize: Math.max(11, fontSize - 1.5),
                       lineHeight: 1.45,
-                      textColor: p.inkPrimary,
+                      textColor: p.screenFg,
                     },
                   )
                 )
-            : div().px(12).py(8)
+            : div().px(12).py(8).bg(p.screenBg)
         );
     }
 
@@ -2442,19 +2445,20 @@ export default class AgentChat extends View {
           .py(isHeader ? 7 : 6)
           .justify_center()
           .overflow_hidden()
-          .when(colIdx > 0, (el) => el.border_l(1).border_color(p.borderHairline))
+          .when(colIdx > 0, (el) => el.border_l(1).border_color(p.line))
+          .when(isHeader, (el) => el.font_medium())
           .child(
             cellId
               ? this.renderSelectableMarkdown(
                   cellId,
                   cellText,
                   {
-                    font: bodyFont,
-                    fontSize: isHeader ? Math.max(11, fontSize - 0.5) : fontSize,
+                    font: isHeader ? fonts.sans : bodyFont,
+                    fontSize: isHeader ? 11.5 : fontSize,
                     lineHeight: CHAT_BODY_LINE_HEIGHT_MULT,
-                    textColor: isHeader ? p.inkPrimary : t.foreground,
+                    textColor: isHeader ? p.inkMuted : p.inkPrimary,
                     align,
-                    bold: isHeader,
+                    bold: false,
                   },
                 )
               : div().w_full()
@@ -2464,9 +2468,9 @@ export default class AgentChat extends View {
       return v_flex()
         .w_full()
         .min_w(0)
-        .rounded(8)
+        .rounded(RADIUS_SM)
         .border_1()
-        .border_color(p.borderHairline)
+        .border_color(p.line)
         .bg(p.surface)
         .overflow_hidden()
         .child(
@@ -2474,9 +2478,9 @@ export default class AgentChat extends View {
             .w_full()
             .min_w(0)
             .items_stretch()
-            .bg(p.elevated)
+            .bg(p.canvas)
             .border_b(1)
-            .border_color(p.borderHairline)
+            .border_color(p.lineStrong)
             .children(
               Array.from({ length: colCount }, (_, cIdx) =>
                 renderCell(headers[cIdx] || "", headerIds[cIdx] || "", cIdx, true)
@@ -2490,8 +2494,8 @@ export default class AgentChat extends View {
               .w_full()
               .min_w(0)
               .items_stretch()
-              .when(rIdx > 0, (el) => el.border_t(1).border_color(p.borderHairline))
-              .when(rIdx % 2 === 1, (el) => el.bg(p.elevated))
+              .when(rIdx > 0, (el) => el.border_t(1).border_color(p.line))
+              .when(rIdx % 2 === 1, (el) => el.bg(p.canvas))
               .children(
                 Array.from({ length: colCount }, (_, cIdx) =>
                   renderCell(Array.isArray(row) ? row[cIdx] || "" : "", ids[cIdx] || "", cIdx, false)
@@ -2506,28 +2510,23 @@ export default class AgentChat extends View {
       font: bodyFont,
       fontSize,
       lineHeight: CHAT_BODY_LINE_HEIGHT_MULT,
-      textColor: t.foreground,
+      textColor: p.inkPrimary,
     });
   }
 
-  renderToolDetail(call, t, mono) {
-    const statusColor =
-      call.status === "error"
-        ? (t.ansi1 || t.foreground)
-        : call.status === "denied"
-          ? (t.ansi3 || t.muted)
-          : call.status === "running"
-            ? (t.accent || t.foreground)
-            : (t.ansi2 || t.muted);
+  renderToolDetail(call, p, fonts) {
+    const isErrorOrActive =
+      call.status === "error" || call.status === "denied" || call.status === "running";
+    const statusColor = isErrorOrActive ? p.signalRedInk : p.instrumentGreenInk;
 
     return v_flex()
       .w_full()
-      .p(8)
-      .gap(4)
-      .rounded(6)
-      .bg(t.chrome || t.background)
+      .p(9)
+      .gap(6)
+      .rounded(RADIUS_SM)
+      .bg(p.canvas)
       .border_1()
-      .border_color(t.border)
+      .border_color(isErrorOrActive ? p.signalRedLine : p.line)
       .child(
         h_flex()
           .justify_between()
@@ -2539,8 +2538,22 @@ export default class AgentChat extends View {
               .items_center()
               .min_w(0)
               .child(svg(toolCategoryIcon(call.category)).size(11).text_color(statusColor))
-              .child(div().text_size(11.5).font_medium().text_color(t.foreground).truncate().child(call.summary || call.toolName))
-              .child(div().text_size(10).text_color(statusColor).child(call.status))
+              .child(
+                div()
+                  .font_family(fonts.sans)
+                  .text_size(11.5)
+                  .font_medium()
+                  .text_color(p.inkPrimary)
+                  .truncate()
+                  .child(call.summary || call.toolName)
+              )
+              .child(
+                div()
+                  .font_family(fonts.mono)
+                  .text_size(10)
+                  .text_color(statusColor)
+                  .child(call.status)
+              )
           )
           .when(Boolean(call.filePath), (el) =>
             el.child(
@@ -2549,14 +2562,15 @@ export default class AgentChat extends View {
                 .px(7)
                 .gap(4)
                 .items_center()
-                .rounded(4)
+                .rounded(RADIUS_XS)
                 .border_1()
-                .border_color(t.border)
-                .bg(t.raised || t.background)
+                .border_color(p.line)
+                .bg(p.surface)
                 .child(
                   div()
+                    .font_family(fonts.mono)
                     .text_size(10)
-                    .text_color(t.accent || t.foreground)
+                    .text_color(p.inkSecondary)
                     .child(call.category === "edit" ? `Diff ${basenameOf(call.filePath)} (right-click)` : `Open ${basenameOf(call.filePath)} (right-click)`)
                 )
             )
@@ -2565,24 +2579,28 @@ export default class AgentChat extends View {
       .when(Boolean(call.inputPreview), (el) =>
         el.child(
           div()
-            .p(6)
-            .rounded(4)
-            .bg(t.background)
-            .font_family(mono)
+            .p(8)
+            .rounded(RADIUS_SM)
+            .bg(p.screenBg)
+            .border_1()
+            .border_color(p.line)
+            .font_family(fonts.mono)
             .text_size(10.5)
-            .text_color(t.muted)
+            .text_color(p.screenFg)
             .child(call.inputPreview)
         )
       )
       .when(Boolean(call.outputPreview), (el) =>
         el.child(
           div()
-            .p(6)
-            .rounded(4)
-            .bg(t.background)
-            .font_family(mono)
+            .p(8)
+            .rounded(RADIUS_SM)
+            .bg(p.screenBg)
+            .border_1()
+            .border_color(call.status === "error" ? p.signalRedLine : p.line)
+            .font_family(fonts.mono)
             .text_size(10.5)
-            .text_color(call.status === "error" ? (t.ansi1 || t.foreground) : t.dim || t.muted)
+            .text_color(call.status === "error" ? p.signalRedInk : p.screenFg)
             .child(call.outputPreview)
         )
       );
@@ -2620,10 +2638,11 @@ export default class AgentChat extends View {
           .items_center()
           .child(
             div()
-              .font_family(fonts.mono)
-              .text_size(10)
+              .font_family(fonts.sans)
+              .text_size(11)
+              .font_medium()
               .text_color(p.inkMuted)
-              .child("Links:")
+              .child("Links")
           )
           .children(
             links.map((lk, idx) => {
@@ -2634,22 +2653,22 @@ export default class AgentChat extends View {
                 .px(8)
                 .gap(4)
                 .items_center()
-                .rounded_full()
-                .bg(p.surface)
+                .rounded(RADIUS_SM)
+                .bg(p.recessed)
                 .border_1()
-                .border_color(p.borderHairline)
+                .border_color(p.line)
                 .cursor_pointer()
                 .tooltip(lk.url)
-                .hover((s) => s.bg(p.hover).border_color(p.accent))
+                .hover((s) => s.bg(p.surface).border_color(p.lineInk))
                 .on_click((_e, clickCx) => this.handleMarkdownLinkClick(lk.url, clickCx))
                 .child(
                   div()
                     .font_family(fonts.mono)
                     .text_size(10.5)
-                    .text_color(p.accent)
+                    .text_color(p.inkPrimary)
                     .max_w(200)
                     .truncate()
-                    .child(`${isFile ? "📄 " : "↗ "}${lk.label}`)
+                    .child(`${isFile ? "file: " : "↗ "}${lk.label}`)
                 );
             })
           )
@@ -2699,35 +2718,36 @@ export default class AgentChat extends View {
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
     const pad = this.columnPad();
-    const dimDot = p.borderStrong;
+    const dimDot = p.lineStrong;
 
     return div()
       .w_full()
       .pl(pad)
       .pr(pad)
-      .pt(12)
-      .pb(10)
+      .pt(10)
+      .pb(8)
       .flex_none()
       .child(
         h_flex()
           .w_full()
           .h(34)
-          .px(14)
+          .px(12)
           .gap(10)
           .items_center()
-          .rounded(12)
-          .bg(withHexAlpha(p.surface, "dd"))
+          .rounded(RADIUS_SM)
+          .bg(p.canvas)
           .border_1()
-          .border_color(p.accentBorder)
-          .child(this.renderBreathingDot(p.accent, 16))
+          .border_color(p.line)
+          .child(this.renderBreathingDot(p.signalRed, 14))
           .child(
             div()
               .flex_1()
               .min_w(0)
               .truncate()
-              .font_family(fonts.mono)
-              .text_size(11.5)
-              .text_color(p.accent)
+              .font_family(fonts.sans)
+              .text_size(12)
+              .font_medium()
+              .text_color(p.inkPrimary)
               .child(activity.label),
           )
           .child(
@@ -2735,9 +2755,9 @@ export default class AgentChat extends View {
               .gap(4)
               .items_center()
               .flex_none()
-              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 0 ? p.accent : dimDot))
-              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 1 ? p.accent : dimDot))
-              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 2 ? p.accent : dimDot)),
+              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 0 ? p.signalRed : dimDot))
+              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 1 ? p.signalRed : dimDot))
+              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 2 ? p.signalRed : dimDot)),
           )
           .when(activity.elapsedSec > 0, (el) =>
             el.child(
@@ -2755,40 +2775,52 @@ export default class AgentChat extends View {
   renderBlockedCard(t, mono, cx) {
     const card = this.blockedCard;
     if (!card) return null;
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const pad = this.columnPad();
+    const isApproval = card.kind === "approval";
 
     return div()
       .w_full()
       .pl(pad)
       .pr(pad)
-      .pt(12)
-      .pb(10)
+      .pt(10)
+      .pb(8)
       .flex_none()
       .child(
         v_flex()
           .w_full()
           .p(12)
-          .gap(8)
-          .rounded(10)
-          .bg(t.raised || t.chrome || t.background)
+          .gap(9)
+          .rounded(RADIUS_SM)
+          .bg(p.signalRedSoft)
           .border_1()
-          .border_color(t.ansi3 || t.accent || t.border)
+          .border_color(p.signalRedLine)
           .child(
             h_flex()
               .gap(8)
               .items_center()
-              .child(div().w(8).h(8).rounded_full().bg(t.ansi3 || t.accent))
-              .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(card.title || "Action required"))
+              .child(renderHardwareLed({ tone: "red", size: 8, palette: p }))
+              .child(
+                div()
+                  .font_family(fonts.sans)
+                  .text_size(12.5)
+                  .font_semibold()
+                  .text_color(p.inkPrimary)
+                  .child(card.title || "Action required")
+              )
           )
           .when(Boolean(card.command || card.prompt), (el) =>
             el.child(
               div()
-                .p(8)
-                .rounded(6)
-                .bg(t.background)
-                .font_family(card.kind === "approval" ? mono : settings()?.ui_font || mono)
+                .p(9)
+                .rounded(RADIUS_SM)
+                .bg(isApproval ? p.screenBg : p.surface)
+                .border_1()
+                .border_color(p.line)
+                .font_family(isApproval ? fonts.mono : fonts.sans)
                 .text_size(11.5)
-                .text_color(t.foreground)
+                .text_color(isApproval ? p.screenFg : p.inkPrimary)
                 .child(card.command || card.prompt)
             )
           )
@@ -2810,47 +2842,79 @@ export default class AgentChat extends View {
                           ? Boolean(opt.selected)
                           : opt.style === "primary" || Boolean(opt.recommended);
                     const isDanger = !card.multiSelect && opt.style === "danger";
+                    const isPrimaryApprove = !card.multiSelect && isHighlighted && !isDanger;
+
+                    let btnBg = p.surface;
+                    let btnBorder = p.lineStrong;
+                    let btnText = p.inkPrimary;
+                    let numText = p.inkMuted;
+                    if (isPrimaryApprove) {
+                      btnBg = p.instrumentGreen;
+                      btnBorder = p.instrumentGreen;
+                      btnText = p.accentForeground;
+                      numText = p.accentForeground;
+                    } else if (isDanger) {
+                      btnBg = isHighlighted ? p.signalRed : p.surface;
+                      btnBorder = isHighlighted ? p.signalRed : p.signalRedLine;
+                      btnText = isHighlighted ? p.accentForeground : p.signalRedInk;
+                      numText = isHighlighted ? p.accentForeground : p.signalRedInk;
+                    } else if (isChecked) {
+                      btnBg = p.instrumentGreenSoft;
+                      btnBorder = p.instrumentGreenLine;
+                      btnText = p.inkPrimary;
+                    }
+
                     return h_flex()
                       .id(`card-opt-${opt.index}`)
                       .h(28)
                       .px(10)
                       .gap(6)
                       .items_center()
-                      .rounded(6)
+                      .rounded(RADIUS_SM)
                       .border_1()
-                      .border_color(
-                        isHighlighted ? (t.accent || t.border) : isDanger ? (t.ansi1 || t.border) : t.border
-                      )
-                      .bg(isHighlighted ? (t.selected || t.hover || t.background) : t.background)
+                      .border_color(btnBorder)
+                      .bg(btnBg)
                       .cursor_pointer()
-                      .hover((s) => s.bg(t.hover))
+                      .hover((s) =>
+                        isPrimaryApprove || (isDanger && isHighlighted)
+                          ? s.opacity(0.92)
+                          : s.border_color(isDanger ? p.signalRed : p.lineInk).bg(p.recessed)
+                      )
                       .on_click((_e, cx) => this.submitCardOption(opt, cx))
                       .when(Boolean(card.multiSelect), (el) =>
                         el.child(
                           div()
                             .w(14)
                             .h(14)
-                            .rounded(3)
+                            .rounded(RADIUS_XS)
                             .border_1()
-                            .border_color(isChecked ? (t.accent || t.foreground) : t.border)
-                            .bg(isChecked ? (t.accent || t.selected) : t.background)
+                            .border_color(isChecked ? p.instrumentGreen : p.lineStrong)
+                            .bg(isChecked ? p.instrumentGreen : p.surface)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(10)
                             .font_semibold()
-                            .text_color(isChecked ? t.background : t.muted)
+                            .text_color(isChecked ? p.accentForeground : p.inkMuted)
                             .child(isChecked ? "✓" : "")
                         )
                       )
                       .when(!card.multiSelect, (el) =>
-                        el.child(div().text_size(11).font_semibold().text_color(t.muted).child(String(opt.index)))
+                        el.child(
+                          div()
+                            .font_family(fonts.mono)
+                            .text_size(10.5)
+                            .font_semibold()
+                            .text_color(numText)
+                            .child(String(opt.index))
+                        )
                       )
                       .child(
                         div()
+                          .font_family(fonts.sans)
                           .text_size(11.5)
                           .font_medium()
-                          .text_color(isDanger ? (t.ansi1 || t.foreground) : t.foreground)
+                          .text_color(btnText)
                           .child(opt.label)
                       );
                   });
@@ -2868,18 +2932,19 @@ export default class AgentChat extends View {
                     .h(28)
                     .px(12)
                     .items_center()
-                    .rounded(6)
+                    .rounded(RADIUS_SM)
                     .border_1()
-                    .border_color(t.accent || t.border)
-                    .bg(t.selected || t.hover || t.background)
+                    .border_color(p.instrumentGreen)
+                    .bg(p.instrumentGreen)
                     .cursor_pointer()
-                    .hover((s) => s.bg(t.hover))
+                    .hover((s) => s.opacity(0.92))
                     .on_click((_e, cx) => this.confirmBlockedCard(cx))
                     .child(
                       div()
+                        .font_family(fonts.sans)
                         .text_size(11.5)
                         .font_semibold()
-                        .text_color(t.foreground)
+                        .text_color(p.accentForeground)
                         .child("Confirm (Enter)")
                     )
                 )
@@ -2892,14 +2957,17 @@ export default class AgentChat extends View {
     if (!this.slashOpen) return null;
     const cmds = filterSlashCommands(detectAgentKind(agent), this.slashQuery);
     if (cmds.length === 0) return null;
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
     const metrics = computeDropdownMetrics(cmds.length, { rowHeight: 30, maxBodyHeight: 210 });
 
     return v_flex()
       .w_full()
-      .rounded(8)
-      .bg(t.chrome || t.raised || t.background)
+      .rounded(RADIUS_MD)
+      .bg(p.surface)
       .border_1()
-      .border_color(t.border)
+      .border_color(p.lineStrong)
+      .shadow_lg()
       .py(4)
       .when(metrics.shouldScroll, (el) => el.h(metrics.bodyHeight).overflow_y_scrollbar())
       .children(
@@ -2911,16 +2979,16 @@ export default class AgentChat extends View {
             .gap(10)
             .items_center()
             .cursor_pointer()
-            .when(idx === this.slashIndex, (el) => el.bg(t.selected || t.hover))
-            .hover((s) => s.bg(t.hover))
+            .when(idx === this.slashIndex, (el) => el.bg(p.recessed))
+            .hover((s) => s.bg(p.recessed))
             .on_click((_e, cx) => {
               this.composer.set_value(`${cmd.name} `);
               this.slashOpen = false;
               this.composer.focus();
               cx.notify();
             })
-            .child(div().font_family(mono).text_size(11.5).font_semibold().text_color(t.accent || t.foreground).child(cmd.name))
-            .child(div().text_size(11).text_color(t.muted).truncate().child(cmd.desc))
+            .child(div().font_family(fonts.mono).text_size(11.5).font_semibold().text_color(p.signalRedInk).child(cmd.name))
+            .child(div().font_family(fonts.sans).text_size(11.5).text_color(p.inkMuted).truncate().child(cmd.desc))
         )
       );
   }
@@ -3084,15 +3152,22 @@ export default class AgentChat extends View {
 
     const headerRow = (title, terminalCmd, terminalLabel) =>
       h_flex()
-        .h(32)
+        .h(34)
         .px(12)
         .gap(8)
         .items_center()
         .justify_between()
-        .bg(p.surface)
+        .bg(p.canvas)
         .border_b(1)
-        .border_color(p.borderHairline)
-        .child(div().font_family(fonts.mono).text_size(10.5).text_color(p.inkSecondary).child(title))
+        .border_color(p.line)
+        .child(
+          div()
+            .font_family(fonts.sans)
+            .text_size(12)
+            .font_semibold()
+            .text_color(p.inkPrimary)
+            .child(title)
+        )
         .child(
           h_flex()
             .gap(6)
@@ -3104,27 +3179,27 @@ export default class AgentChat extends View {
                 .px(8)
                 .gap(4)
                 .items_center()
-                .rounded_full()
-                .bg(p.elevated)
+                .rounded(RADIUS_SM)
+                .bg(p.surface)
                 .border_1()
-                .border_color(p.borderHairline)
+                .border_color(p.lineStrong)
                 .cursor_pointer()
-                .hover((s) => s.bg(p.hover).border_color(p.accent))
+                .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                 .on_click((_e, clickCx) => this.runCommandInTerminal(terminalCmd, clickCx, { switchView: true }))
-                .child(svg(ICON.terminal).size(10.5).text_color(p.accent))
-                .child(div().font_family(fonts.mono).text_size(10).text_color(p.inkPrimary).child(terminalLabel))
+                .child(svg(ICON.terminal).size(10.5).text_color(p.inkSecondary))
+                .child(div().font_family(fonts.sans).text_size(10.5).font_medium().text_color(p.inkPrimary).child(terminalLabel))
             )
             .child(
               h_flex()
                 .id(`quick-close-${menu}`)
-                .w(20)
-                .h(20)
+                .w(22)
+                .h(22)
                 .items_center()
                 .justify_center()
-                .rounded_full()
+                .rounded(RADIUS_SM)
                 .cursor_pointer()
                 .text_color(p.inkMuted)
-                .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+                .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                 .on_click((_e, clickCx) => {
                   this.activeQuickMenu = null;
                   clickCx.notify();
@@ -3141,17 +3216,17 @@ export default class AgentChat extends View {
       const currentModel = String(this.parserState?.usage?.model || "").toLowerCase();
       return v_flex()
         .w_full()
-        .rounded(12)
-        .bg(p.elevated)
+        .rounded(RADIUS_MD)
+        .bg(p.surface)
         .border_1()
-        .border_color(p.borderStrong)
+        .border_color(p.lineStrong)
         .shadow_lg()
         .overflow_hidden()
         .child(
           headerRow(
             this.loadingModels
-              ? "MODEL · LOADING PLAN MODELS…"
-              : `MODELS (${presets.length})`,
+              ? "Loading models…"
+              : `Models (${presets.length})`,
             "/model",
             "Open /model",
           ),
@@ -3175,10 +3250,11 @@ export default class AgentChat extends View {
                   .flex_none()
                   .items_center()
                   .justify_between()
-                  .rounded(8)
+                  .rounded(RADIUS_SM)
                   .cursor_pointer()
-                  .bg(isActive ? p.accentSoft : p.elevated)
-                  .hover((s) => s.bg(p.hover))
+                  .bg(isActive ? p.recessed : p.surface)
+                  .when(isActive, (el) => el.border_1().border_color(p.line))
+                  .hover((s) => s.bg(p.recessed))
                   .on_click((_e, clickCx) =>
                     this.runCommandInTerminal(`/model ${m.id}`, clickCx, { switchView: false })
                   )
@@ -3192,7 +3268,7 @@ export default class AgentChat extends View {
                           .font_family(fonts.sans)
                           .text_size(12)
                           .font_medium()
-                          .text_color(isActive ? p.accent : p.inkPrimary)
+                          .text_color(p.inkPrimary)
                           .child(m.label)
                       )
                       .child(
@@ -3205,7 +3281,14 @@ export default class AgentChat extends View {
                       )
                   )
                   .when(isActive, (el) =>
-                    el.child(div().font_family(fonts.mono).text_size(10).text_color(p.accent).child("Active"))
+                    el.child(
+                      div()
+                        .font_family(fonts.sans)
+                        .text_size(10.5)
+                        .font_medium()
+                        .text_color(p.instrumentGreenInk)
+                        .child("Active")
+                    )
                   );
               })
             )
@@ -3216,60 +3299,63 @@ export default class AgentChat extends View {
       const stats = summarizeSessionUsage(this.parserState, this.groupedItems);
       const usageCmd = kind === "claude" ? "/cost" : "/usage";
       const quotaRows = this.accountQuota || [];
-      const metricCard = (label, value, accentVal = false) =>
+      const metricCell = (label, value, colIndex = 0) =>
         v_flex()
           .flex_1()
           .min_w(0)
-          .px(10)
-          .py(8)
+          .px(12)
+          .py(10)
           .gap(3)
-          .rounded(8)
-          .bg(p.surface)
-          .border_1()
-          .border_color(p.borderHairline)
-          .child(div().font_family(fonts.mono).text_size(9.5).text_color(p.inkMuted).child(label))
+          .when(colIndex > 0, (el) => el.border_l(1).border_color(p.line))
           .child(
             div()
               .font_family(fonts.mono)
-              .text_size(13)
+              .text_size(18)
               .font_semibold()
-              .text_color(accentVal ? p.accent : p.inkPrimary)
+              .text_color(p.inkPrimary)
               .truncate()
               .child(value)
+          )
+          .child(
+            div()
+              .font_family(fonts.sans)
+              .text_size(11.5)
+              .text_color(p.inkMuted)
+              .child(label)
           );
 
       return v_flex()
         .w_full()
-        .rounded(12)
-        .bg(p.elevated)
+        .rounded(RADIUS_MD)
+        .bg(p.surface)
         .border_1()
-        .border_color(p.borderStrong)
+        .border_color(p.lineStrong)
         .shadow_lg()
         .overflow_hidden()
-        .child(headerRow(this.loadingQuota ? "USAGE · FETCHING QUOTA…" : "USAGE & PLAN QUOTA", usageCmd, `Run ${usageCmd}`))
+        .child(headerRow(this.loadingQuota ? "Loading usage and quota…" : "Usage and quota", usageCmd, `Run ${usageCmd}`))
         .child(
           v_flex()
-            .p(10)
-            .gap(8)
+            .p(12)
+            .gap(10)
             .when(quotaRows.length > 0, (el) =>
               el.child(
                 v_flex()
                   .w_full()
-                  .gap(6)
-                  .pb(6)
-                  .border_b(1)
-                  .border_color(p.borderHairline)
+                  .gap(8)
                   .children(
-                    quotaRows.map((q) =>
-                      v_flex()
+                    quotaRows.map((q) => {
+                      const isHighUsage = q.remainingPct <= 20;
+                      const barFill = isHighUsage ? p.signalRed : p.instrumentGreen;
+                      const pctInk = isHighUsage ? p.signalRedInk : p.instrumentGreenInk;
+                      return v_flex()
                         .w_full()
-                        .gap(4)
+                        .gap(5)
                         .px(10)
-                        .py(7)
-                        .rounded(8)
-                        .bg(p.surface)
+                        .py(8)
+                        .rounded(RADIUS_SM)
+                        .bg(p.canvas)
                         .border_1()
-                        .border_color(p.borderHairline)
+                        .border_color(p.line)
                         .child(
                           h_flex()
                             .w_full()
@@ -3297,7 +3383,7 @@ export default class AgentChat extends View {
                                     .font_family(fonts.mono)
                                     .text_size(11)
                                     .font_semibold()
-                                    .text_color(q.remainingPct <= 20 ? p.blocked : p.accent)
+                                    .text_color(pctInk)
                                     .child(`${q.remainingPct}%`)
                                 )
                             )
@@ -3306,36 +3392,43 @@ export default class AgentChat extends View {
                           div()
                             .w_full()
                             .h(4)
-                            .rounded_full()
-                            .bg(p.elevated)
+                            .rounded(RADIUS_XS)
+                            .bg(p.recessed)
                             .overflow_hidden()
                             .child(
                               div()
                                 .h_full()
                                 .w(Math.max(4, Math.round((q.remainingPct / 100) * 660)))
-                                .rounded_full()
-                                .bg(q.remainingPct <= 20 ? p.blocked : p.accent)
+                                .rounded(RADIUS_XS)
+                                .bg(barFill)
                             )
-                        )
-                    )
+                        );
+                    })
                   )
               )
             )
             .child(
-              h_flex()
+              v_flex()
                 .w_full()
-                .gap(8)
-                .child(metricCard("TOTAL TOKENS", stats.totalTokens > 0 ? formatTokenCount(stats.totalTokens) : "—", true))
-                .child(metricCard("INPUT", stats.inputTokens > 0 ? formatTokenCount(stats.inputTokens) : "—"))
-                .child(metricCard("OUTPUT", stats.outputTokens > 0 ? formatTokenCount(stats.outputTokens) : "—"))
-            )
-            .child(
-              h_flex()
-                .w_full()
-                .gap(8)
-                .child(metricCard("MODEL", stats.model))
-                .child(metricCard("TURNS", String(stats.userTurns)))
-                .child(metricCard("TOOL CALLS", String(stats.toolCalls)))
+                .border_t(1)
+                .border_b(1)
+                .border_color(p.line)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .border_b(1)
+                    .border_color(p.line)
+                    .child(metricCell("Total tokens", stats.totalTokens > 0 ? formatTokenCount(stats.totalTokens) : "—", 0))
+                    .child(metricCell("Input", stats.inputTokens > 0 ? formatTokenCount(stats.inputTokens) : "—", 1))
+                    .child(metricCell("Output", stats.outputTokens > 0 ? formatTokenCount(stats.outputTokens) : "—", 2))
+                )
+                .child(
+                  h_flex()
+                    .w_full()
+                    .child(metricCell("Model", stats.model, 0))
+                    .child(metricCell("Turns", String(stats.userTurns), 1))
+                    .child(metricCell("Tool calls", String(stats.toolCalls), 2))
+                )
             )
         );
     }
@@ -3344,19 +3437,19 @@ export default class AgentChat extends View {
       const list = this.recentSessions || [];
       return v_flex()
         .w_full()
-        .rounded(12)
-        .bg(p.elevated)
+        .rounded(RADIUS_MD)
+        .bg(p.surface)
         .border_1()
-        .border_color(p.borderStrong)
+        .border_color(p.lineStrong)
         .shadow_lg()
         .overflow_hidden()
-        .child(headerRow("RESUME SESSION", "/resume", "Open /resume"))
+        .child(headerRow("Resume session", "/resume", "Open /resume"))
         .child(
           v_flex()
             .p(6)
             .gap(2)
             .when(this.loadingSessions, (el) =>
-              el.child(div().px(10).py(10).font_family(fonts.mono).text_size(11).text_color(p.inkMuted).child("Loading recent sessions…"))
+              el.child(div().px(10).py(10).font_family(fonts.sans).text_size(11.5).text_color(p.inkMuted).child("Loading recent sessions…"))
             )
             .when(!this.loadingSessions && list.length === 0, (el) =>
               el.child(
@@ -3379,10 +3472,11 @@ export default class AgentChat extends View {
                     .gap(8)
                     .items_center()
                     .justify_between()
-                    .rounded(8)
+                    .rounded(RADIUS_SM)
                     .cursor_pointer()
-                    .bg(s.isCurrent ? p.accentSoft : p.elevated)
-                    .hover((st) => st.bg(p.hover))
+                    .bg(s.isCurrent ? p.recessed : p.surface)
+                    .when(s.isCurrent, (el) => el.border_1().border_color(p.line))
+                    .hover((st) => st.bg(p.recessed))
                     .on_click((_e, clickCx) =>
                       this.runCommandInTerminal(`/resume ${s.id}`, clickCx, { switchView: false })
                     )
@@ -3393,7 +3487,7 @@ export default class AgentChat extends View {
                         .truncate()
                         .font_family(fonts.sans)
                         .text_size(12)
-                        .text_color(s.isCurrent ? p.accent : p.inkPrimary)
+                        .text_color(p.inkPrimary)
                         .child(s.title)
                     )
                     .child(
@@ -3401,7 +3495,7 @@ export default class AgentChat extends View {
                         .flex_none()
                         .font_family(fonts.mono)
                         .text_size(10)
-                        .text_color(s.isCurrent ? p.accent : p.inkMuted)
+                        .text_color(s.isCurrent ? p.instrumentGreenInk : p.inkMuted)
                         .child(s.isCurrent ? "Current" : formatRelativeAge(s.mtimeMs))
                     )
                 )
@@ -3421,6 +3515,7 @@ export default class AgentChat extends View {
     const attached = this.attachedFiles || [];
     const canSend = (val.length > 0 || attached.length > 0) && !this.sending;
     const isWorking = agent?.status === "working";
+    const isFocused = Boolean(this.composer?.is_focused?.());
     const cwdLabel = basenameOf(pane?.cwd || this.activeSpaceFolder || "");
     const pad = this.columnPad();
     const { chatFont, chatFontSize } = this.getLayoutSettings();
@@ -3429,42 +3524,46 @@ export default class AgentChat extends View {
     const quickPopover = this.activeQuickMenu ? this.renderQuickActionPopover(agent, t, mono, cx) : null;
     const usage = this.parserState?.usage;
     const modelShort = usage?.model ? String(usage.model) : "Model";
-    const totalTok = (usage?.inputTokens || 0) + (usage?.outputTokens || 0);
 
-    const quickPill = (id, menuName, label) => {
+    const quickKey = (id, menuName, label) => {
       const on = this.activeQuickMenu === menuName;
       return h_flex()
         .id(id)
         .h(24)
-        .px(9)
+        .px(8)
         .gap(4)
         .items_center()
-        .rounded_full()
+        .rounded(RADIUS_SM)
         .border_1()
-        .border_color(on ? p.accentBorder : p.borderHairline)
-        .bg(on ? p.accentSoft : p.surface)
+        .border_color(on ? p.lineInk : p.line)
+        .bg(on ? p.recessed : p.canvas)
         .cursor_pointer()
-        .hover((s) => s.bg(on ? p.accentSoft : p.hover).border_color(on ? p.accent : p.borderStrong))
+        .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
         .on_click((_e, clickCx) => this.toggleQuickMenu(menuName, agent, clickCx))
         .child(
           div()
-            .font_family(fonts.mono)
-            .text_size(10.5)
-            .text_color(on ? p.accent : p.inkSecondary)
+            .font_family(fonts.sans)
+            .text_size(11)
+            .font_medium()
+            .text_color(on ? p.inkPrimary : p.inkSecondary)
             .truncate()
             .max_w(160)
             .child(label)
         );
     };
 
+    const sendActive = canSend || isWorking;
+
     return div()
       .w_full()
       .pl(pad)
       .pr(pad)
-      .pt(6)
-      .pb(16)
+      .pt(8)
+      .pb(14)
       .flex_none()
       .bg(p.canvas)
+      .border_t(1)
+      .border_color(p.line)
       .font_family(bodyFont)
       .child(
         v_flex()
@@ -3473,63 +3572,39 @@ export default class AgentChat extends View {
           .when(Boolean(quickPopover), (el) => el.child(quickPopover))
           .when(Boolean(slashPopover), (el) => el.child(slashPopover))
           .child(
-            h_flex()
-              .px(8)
-              .gap(8)
-              .items_center()
-              .justify_between()
-              .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .min_w(0)
-                  .when(Boolean(cwdLabel), (el) =>
-                    el.child(div().text_size(10).font_family(fonts.mono).text_color(p.inkMuted).child(cwdLabel))
-                  )
-              )
-              .child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .flex_none()
-                  .child(quickPill("agent-quick-model", "model", `${modelShort} ▾`))
-              )
-          )
-          .child(
             v_flex()
               .w_full()
-              .px(12)
-              .py(8)
-              .gap(6)
-              .rounded(attached.length > 0 ? 18 : 26)
-              .bg(p.elevated)
+              .rounded(RADIUS_MD)
+              .bg(p.surface)
               .border_1()
-              .border_color(p.borderStrong)
-              .shadow_md()
+              .border_color(isFocused ? p.lineInk : p.lineStrong)
+              .overflow_hidden()
               .on_drop((e, dropCx) => this.addAttachedFiles(e?.paths, dropCx))
               .when(attached.length > 0, (el) =>
                 el.child(
                   h_flex()
                     .w_full()
+                    .px(10)
+                    .pt(8)
+                    .pb(6)
                     .gap(6)
                     .flex_wrap()
-                    .pb(6)
                     .border_b(1)
-                    .border_color(p.borderHairline)
+                    .border_color(p.line)
                     .children(
                       attached.map((filePath) =>
                         h_flex()
                           .id(`attach-chip-${filePath}`)
-                          .h(24)
-                          .px(8)
+                          .h(22)
+                          .px(7)
                           .gap(5)
                           .items_center()
-                          .rounded_full()
-                          .bg(p.surface)
+                          .rounded(RADIUS_XS)
+                          .bg(p.recessed)
                           .border_1()
-                          .border_color(p.borderHairline)
+                          .border_color(p.line)
                           .tooltip(filePath)
-                          .child(svg(ICON.file).size(11).flex_none().text_color(p.accent))
+                          .child(svg(ICON.file).size(10.5).flex_none().text_color(p.inkSecondary))
                           .child(
                             div()
                               .max_w(180)
@@ -3545,10 +3620,10 @@ export default class AgentChat extends View {
                               .size(16)
                               .items_center()
                               .justify_center()
-                              .rounded_full()
+                              .rounded(RADIUS_XS)
                               .cursor_pointer()
                               .text_color(p.inkMuted)
-                              .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+                              .hover((s) => s.bg(p.surface).text_color(p.inkPrimary))
                               .on_click((_e, rmCx) => this.removeAttachedFile(filePath, rmCx))
                               .child(svg(ICON.close).size(9)),
                           ),
@@ -3557,10 +3632,10 @@ export default class AgentChat extends View {
                 ),
               )
               .child(
-                h_flex()
+                div()
                   .w_full()
-                  .gap(10)
-                  .items_center()
+                  .px(12)
+                  .py(9)
                   .on_key_down((e, cx) => {
                     if (e.key === "escape" && this.slashOpen) {
                       this.slashOpen = false;
@@ -3568,47 +3643,77 @@ export default class AgentChat extends View {
                     }
                   })
                   .child(
-                    h_flex()
-                      .id("agent-chat-attach")
-                      .w(30)
-                      .h(30)
-                      .flex_none()
-                      .items_center()
-                      .justify_center()
-                      .rounded_full()
-                      .cursor_pointer()
-                      .text_color(p.inkSecondary)
-                      .tooltip("Attach files (or drag & drop files / paste image)")
-                      .hover((s) => s.bg(p.hover).text_color(p.accent))
-                      .on_click((_e, pickCx) => pickCx.spawn((sCx) => this.pickFilesToAttach(sCx)))
-                      .child(svg(ICON.plus).size(14)),
+                    Textarea.new(this.composer)
+                      .w_full()
+                      .min_w(0)
+                      .font_family(bodyFont)
+                      .text_size(chatFontSize)
+                      .text_color(p.inkPrimary)
                   )
+              )
+              .child(
+                h_flex()
+                  .w_full()
+                  .px(10)
+                  .py(6)
+                  .gap(8)
+                  .items_center()
+                  .justify_between()
+                  .bg(p.canvas)
+                  .border_t(1)
+                  .border_color(p.line)
                   .child(
-                    div()
-                      .flex_1()
+                    h_flex()
+                      .gap(6)
+                      .items_center()
                       .min_w(0)
                       .child(
-                        Textarea.new(this.composer)
-                          .w_full()
-                          .min_w(0)
-                          .font_family(bodyFont)
-                          .text_size(chatFontSize)
-                          .text_color(p.inkPrimary)
+                        h_flex()
+                          .id("agent-chat-attach")
+                          .w(24)
+                          .h(24)
+                          .flex_none()
+                          .items_center()
+                          .justify_center()
+                          .rounded(RADIUS_SM)
+                          .border_1()
+                          .border_color(p.line)
+                          .bg(p.surface)
+                          .cursor_pointer()
+                          .text_color(p.inkSecondary)
+                          .tooltip("Attach files (or drag & drop files / paste image)")
+                          .hover((s) => s.bg(p.recessed).border_color(p.lineInk).text_color(p.inkPrimary))
+                          .on_click((_e, pickCx) => pickCx.spawn((sCx) => this.pickFilesToAttach(sCx)))
+                          .child(svg(ICON.plus).size(12)),
+                      )
+                      .child(quickKey("agent-quick-model", "model", `${modelShort} ▾`))
+                      .when(Boolean(cwdLabel), (el) =>
+                        el.child(
+                          div()
+                            .pl(4)
+                            .text_size(10)
+                            .font_family(fonts.mono)
+                            .text_color(p.inkMuted)
+                            .truncate()
+                            .child(cwdLabel)
+                        )
                       )
                   )
                   .child(
                     h_flex()
                       .id("agent-chat-send")
-                      .w(34)
-                      .h(34)
+                      .h(26)
+                      .px(10)
+                      .gap(5)
                       .flex_none()
                       .items_center()
                       .justify_center()
-                      .rounded_full()
-                      .bg(canSend ? p.accent : isWorking ? p.error : p.surface)
+                      .rounded(RADIUS_SM)
+                      .bg(sendActive ? p.signalRed : p.recessed)
                       .border_1()
-                      .border_color(canSend ? p.accent : isWorking ? p.error : p.borderHairline)
+                      .border_color(sendActive ? p.signalRed : p.line)
                       .cursor_pointer()
+                      .when(sendActive, (el) => el.hover((s) => s.opacity(0.92)))
                       .tooltip(canSend ? "Send message (Enter)" : isWorking ? "Interrupt agent (Ctrl+C)" : "Type a message")
                       .on_click((_e, cx) => {
                         if (canSend) this.sendComposerMessage(cx);
@@ -3616,8 +3721,16 @@ export default class AgentChat extends View {
                       })
                       .child(
                         svg(canSend ? ICON.send : isWorking ? ICON.stop : ICON.send)
-                          .size(14)
-                          .text_color(canSend || isWorking ? p.accentForeground : p.inkMuted)
+                          .size(11.5)
+                          .text_color(sendActive ? p.accentForeground : p.inkMuted)
+                      )
+                      .child(
+                        div()
+                          .font_family(fonts.sans)
+                          .text_size(11.5)
+                          .font_semibold()
+                          .text_color(sendActive ? p.accentForeground : p.inkMuted)
+                          .child(!canSend && isWorking ? "Stop" : "Send")
                       )
                   ),
               ),
@@ -3640,7 +3753,7 @@ export default class AgentChat extends View {
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(sObj);
     const { chatFont, chatFontSize } = this.getLayoutSettings();
-    const mono = chatFont || sObj?.font_family || "monospace";
+    const mono = chatFont || fonts.mono;
     const pad = this.columnPad();
     const effectiveWidth = computeEffectiveColumnWidth(this.contentWidth);
     const widthBucket = Math.floor(effectiveWidth / 16) * 16;
@@ -3659,34 +3772,35 @@ export default class AgentChat extends View {
       }
 
       if (!agent) {
-        const p = resolveEditorialPalette(t);
-        const fonts = resolveEditorialFonts(settings?.());
         return v_flex()
           .size_full()
-          .bg(p.canvas)
+          .bg(p.surface)
           .child(
             renderEditorialEmptyState({
-              modName: "agent-chat",
               title: "No active agent in this tab",
               subtitle: "Start an AI agent or switch to the terminal view.",
-              tick: this.petTick,
-              state: "idle",
               palette: p,
-              serifFont: fonts.serif,
               sansFont: fonts.sans,
               actionEl: h_flex()
                 .id("agent-chat-empty-term")
                 .h(30)
                 .px(14)
                 .items_center()
-                .rounded_full()
+                .rounded(RADIUS_SM)
                 .border_1()
-                .border_color(p.borderStrong)
-                .bg(p.elevated)
+                .border_color(p.lineStrong)
+                .bg(p.surface)
                 .cursor_pointer()
-                .hover((s) => s.bg(p.hover).border_color(p.accent))
+                .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                 .on_click((_e, cx) => this.switchToTerminal(cx))
-                .child(div().font_family(fonts.mono).text_size(11).text_color(p.inkPrimary).child("Show Terminal")),
+                .child(
+                  div()
+                    .font_family(fonts.sans)
+                    .text_size(12)
+                    .font_medium()
+                    .text_color(p.inkPrimary)
+                    .child("Show Terminal")
+                ),
             })
           );
       }
@@ -3699,7 +3813,7 @@ export default class AgentChat extends View {
       return v_flex()
         .size_full()
         .min_w(0)
-        .bg(t.background)
+        .bg(p.surface)
         .on_drop((e, dropCx) => this.addAttachedFiles(e?.paths, dropCx))
         .child(this.renderHeader(agent, t, mono, cx))
         .when(hasEarlier, (el) =>
@@ -3712,15 +3826,15 @@ export default class AgentChat extends View {
               .child(
                 h_flex()
                   .id("agent-chat-load-earlier")
-                  .h(24)
+                  .h(26)
                   .px(10)
                   .items_center()
-                  .rounded_full()
+                  .rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(t.border)
-                  .bg(t.raised || t.background)
+                  .border_color(p.lineStrong)
+                  .bg(p.surface)
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
+                  .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                   .on_click((_e, cx) => {
                     this.visibleLimit += DEFAULT_INITIAL_WINDOW;
                     this.rebuildVisibleRows();
@@ -3728,8 +3842,10 @@ export default class AgentChat extends View {
                   })
                   .child(
                     div()
-                      .text_size(11)
-                      .text_color(t.muted)
+                      .font_family(fonts.sans)
+                      .text_size(11.5)
+                      .font_medium()
+                      .text_color(p.inkSecondary)
                       .child(`Load earlier messages (${this.groupedItems.length - this.visibleRows.length} more)`)
                   )
               )
@@ -3773,22 +3889,16 @@ export default class AgentChat extends View {
                 });
               }
             })
-            .when(this.visibleRows.length === 0, (el) => {
-              const p = resolveEditorialPalette(t);
-              const fonts = resolveEditorialFonts(settings?.());
-              return el.child(
+            .when(this.visibleRows.length === 0, (el) =>
+              el.child(
                 renderEditorialEmptyState({
-                  modName: "agent-chat",
                   title: `${agentDisplayName(agent)} is ready`,
                   subtitle: "Ask a follow-up question below or switch to Terminal anytime.",
-                  tick: this.petTick,
-                  state: agent?.status === "working" ? "thinking" : "idle",
                   palette: p,
-                  serifFont: fonts.serif,
                   sansFont: fonts.sans,
                 })
-              );
-            })
+              )
+            )
             .when(this.visibleRows.length > 0, (el) => {
               const lastIdx = this.visibleRows.length - 1;
               return el
@@ -3816,12 +3926,13 @@ export default class AgentChat extends View {
                   .px(10)
                   .gap(5)
                   .items_center()
-                  .rounded_full()
-                  .bg(t.raised || t.chrome || t.background)
+                  .rounded(RADIUS_SM)
+                  .bg(p.surface)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(p.lineStrong)
+                  .shadow_md()
                   .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
+                  .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                   .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
@@ -3829,8 +3940,8 @@ export default class AgentChat extends View {
                     this.scrollToBottom(cx);
                     cx.notify();
                   })
-                  .child(svg(ICON.arrowDown).size(12).text_color(t.foreground))
-                  .child(div().text_size(11).text_color(t.foreground).child("Latest"))
+                  .child(svg(ICON.arrowDown).size(12).text_color(p.inkPrimary))
+                  .child(div().font_family(fonts.sans).text_size(11.5).font_medium().text_color(p.inkPrimary).child("Latest"))
               )
             )
         )

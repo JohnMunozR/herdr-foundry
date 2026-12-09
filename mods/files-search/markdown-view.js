@@ -6,6 +6,11 @@ import {
   classifyMarkdownLink,
   prepareMarkdownForRender,
 } from "./markdown-view-logic.js";
+import {
+  RADIUS_XS,
+  RADIUS_SM,
+  resolveEditorialPalette,
+} from "./editorial-ui.js";
 
 /**
  * Bounded LRU cache of prepareMarkdownForRender results keyed by file/revision/maxChars.
@@ -42,7 +47,7 @@ export function createMarkdownRenderCache(maxEntries = 16) {
 }
 
 /**
- * Render a compact toggle button for switching between raw/diff view and formatted Markdown view.
+ * Render a compact tactile toggle key for switching between raw/diff view and formatted Markdown view.
  */
 export function renderMarkdownToggleButton({
   id = "markdown-render-toggle",
@@ -51,7 +56,7 @@ export function renderMarkdownToggleButton({
   disabled = false,
   height = 24,
   px,
-  rounded = 5,
+  rounded = RADIUS_SM,
   icon = "",
   iconSize = 11,
   label,
@@ -60,13 +65,12 @@ export function renderMarkdownToggleButton({
   t,
   onClick,
 } = {}) {
-  const themeObj = t || {};
+  const p = resolveEditorialPalette(t || {});
   const resolvedPx = typeof px === "number" ? px : compact ? 7 : 9;
   const resolvedLabel = active
     ? (activeLabel ?? (compact ? "MD" : "Rendered"))
     : (label ?? (compact ? "MD" : "Render"));
   const resolvedTooltip = tooltip || (active ? "Switch back to raw source view" : "Render formatted Markdown");
-  const activeAccent = themeObj.accent || themeObj.ansi4 || themeObj.solid || themeObj.foreground;
 
   return h_flex()
     .id(id)
@@ -81,25 +85,26 @@ export function renderMarkdownToggleButton({
     .tooltip(resolvedTooltip)
     .when(disabled, (el) =>
       el
-        .border_color(themeObj.border)
-        .bg(themeObj.background)
-        .text_color(themeObj.dim)
+        .border_color(p.line)
+        .bg(p.canvas)
+        .text_color(p.inkMuted)
+        .opacity(0.45)
     )
     .when(!disabled && active, (el) =>
       el
         .cursor_pointer()
-        .border_color(activeAccent)
-        .bg(themeObj.selected || themeObj.hover || themeObj.raised || themeObj.background)
-        .text_color(themeObj.foreground)
-        .hover((s) => s.bg(themeObj.hover || themeObj.selected))
+        .border_color(p.lineInk)
+        .bg(p.recessed)
+        .text_color(p.inkPrimary)
+        .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
     )
     .when(!disabled && !active, (el) =>
       el
         .cursor_pointer()
-        .border_color(themeObj.border)
-        .bg(themeObj.raised || themeObj.background)
-        .text_color(themeObj.muted || themeObj.dim)
-        .hover((s) => s.bg(themeObj.hover).text_color(themeObj.foreground))
+        .border_color(p.lineStrong)
+        .bg(p.surface)
+        .text_color(p.inkSecondary)
+        .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
     )
     .when(!disabled && typeof onClick === "function", (el) =>
       el
@@ -114,50 +119,52 @@ export function renderMarkdownToggleButton({
         svg(icon)
           .size(iconSize)
           .flex_none()
-          .text_color(active ? activeAccent : (themeObj.muted || themeObj.dim))
+          .text_color(active ? p.instrumentGreen : p.inkSecondary)
       )
     )
     .when(!icon && active, (el) =>
-      el.child(div().w(6).h(6).rounded_full().flex_none().bg(activeAccent))
+      el.child(div().w(6).h(6).rounded_full().flex_none().bg(p.instrumentGreen))
     )
     .child(
       div()
         .text_size(11)
-        .when(Boolean(active), (el) => el.font_medium())
+        .when(Boolean(active), (el) => el.font_semibold())
+        .when(!active, (el) => el.font_medium())
         .child(String(resolvedLabel))
     );
 }
 
-function renderFrontmatterCard(prepared, monoFont, themeObj) {
+function renderFrontmatterCard(prepared, monoFont, p) {
   const entries = Array.isArray(prepared?.frontmatterEntries) ? prepared.frontmatterEntries : [];
   if (!prepared?.hasFrontmatter) return null;
 
   return v_flex()
     .flex_none()
     .w_full()
-    .rounded(7)
+    .rounded(RADIUS_SM)
     .border_1()
-    .border_color(themeObj.border)
-    .bg(themeObj.raised || themeObj.chrome || themeObj.background)
+    .border_color(p.line)
+    .bg(p.canvas)
     .px(10)
     .py(8)
-    .gap(5)
+    .gap(6)
     .child(
       h_flex()
         .gap(6)
         .items_center()
         .child(
           div()
-            .text_size(10)
-            .font_semibold()
-            .text_color(themeObj.dim)
-            .child("FRONTMATTER")
+            .text_size(11.5)
+            .font_medium()
+            .text_color(p.inkMuted)
+            .child("Frontmatter")
         )
         .when(prepared.extraEntriesCount > 0, (el) =>
           el.child(
             div()
+              .font_family(monoFont)
               .text_size(10)
-              .text_color(themeObj.dim)
+              .text_color(p.inkMuted)
               .child(`+${prepared.extraEntriesCount} more`)
           )
         )
@@ -174,10 +181,10 @@ function renderFrontmatterCard(prepared, monoFont, themeObj) {
                 .px(6)
                 .py(2)
                 .gap(4)
-                .rounded(4)
+                .rounded(RADIUS_XS)
                 .border_1()
-                .border_color(themeObj.border)
-                .bg(themeObj.background)
+                .border_color(p.line)
+                .bg(p.surface)
                 .items_center()
                 .child(
                   div()
@@ -185,7 +192,7 @@ function renderFrontmatterCard(prepared, monoFont, themeObj) {
                     .font_family(monoFont)
                     .text_size(10.5)
                     .font_medium()
-                    .text_color(themeObj.accent || themeObj.foreground)
+                    .text_color(p.inkPrimary)
                     .child(`${entry.key}:`)
                 )
                 .child(
@@ -194,7 +201,7 @@ function renderFrontmatterCard(prepared, monoFont, themeObj) {
                     .truncate()
                     .font_family(monoFont)
                     .text_size(10.5)
-                    .text_color(themeObj.muted || themeObj.foreground)
+                    .text_color(p.inkSecondary)
                     .child(entry.value)
                 )
             )
@@ -203,33 +210,33 @@ function renderFrontmatterCard(prepared, monoFont, themeObj) {
     );
 }
 
-function renderNoticePill(text, isWarning, themeObj) {
-  const warnColor = themeObj.ansi3 || themeObj.accent || themeObj.muted;
+function renderNoticePill(text, isWarning, p) {
   return h_flex()
     .flex_none()
     .w_full()
     .px(10)
-    .py(6)
-    .rounded(6)
+    .py(7)
+    .rounded(RADIUS_SM)
     .border_1()
-    .border_color(themeObj.border)
-    .bg(themeObj.raised || themeObj.chrome || themeObj.background)
+    .border_color(isWarning ? p.signalRedLine : p.line)
+    .bg(isWarning ? p.signalRedSoft : p.canvas)
     .items_center()
-    .gap(6)
+    .gap(8)
     .child(
       div()
         .w(6)
         .h(6)
         .rounded_full()
         .flex_none()
-        .bg(isWarning ? warnColor : (themeObj.accent || themeObj.dim))
+        .when(isWarning, (el) => el.bg(p.signalRed))
+        .when(!isWarning, (el) => el.border(1.5).border_color(p.lineStrong))
     )
     .child(
       div()
         .flex_1()
         .min_w(0)
         .text_size(11.5)
-        .text_color(themeObj.muted || themeObj.foreground)
+        .text_color(isWarning ? p.inkPrimary : p.inkSecondary)
         .child(text)
     );
 }
@@ -262,7 +269,7 @@ export function renderMarkdownViewer({
   onRelativeLink = null,
   onLinkClick = null,
 } = {}) {
-  const themeObj = t || {};
+  const p = resolveEditorialPalette(t || {});
   const effectiveMaxChars = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : DEFAULT_MARKDOWN_MAX_CHARS;
   const data = prepared || (typeof rawText === "string"
     ? prepareMarkdownForRender(rawText, { filePath, maxChars: effectiveMaxChars })
@@ -275,7 +282,7 @@ export function renderMarkdownViewer({
       .w_full()
       .items_center()
       .justify_center()
-      .child(div().text_size(12).text_color(themeObj.dim).child("Loading Markdown…"));
+      .child(div().text_size(12).text_color(p.inkMuted).child("Loading Markdown…"));
   }
 
   if (error) {
@@ -288,7 +295,7 @@ export function renderMarkdownViewer({
       .child(
         div()
           .text_size(12.5)
-          .text_color(themeObj.ansi1 || themeObj.blocked || themeObj.dim)
+          .text_color(p.signalRedInk)
           .child(String(error))
       );
   }
@@ -300,7 +307,7 @@ export function renderMarkdownViewer({
       .w_full()
       .items_center()
       .justify_center()
-      .child(div().text_size(12.5).text_color(themeObj.dim).child(emptyText));
+      .child(div().text_size(12.5).text_color(p.inkMuted).child(emptyText));
   }
 
   const notices = [];
@@ -318,7 +325,7 @@ export function renderMarkdownViewer({
     });
   }
 
-  const frontmatterCard = renderFrontmatterCard(data, monoFont, themeObj);
+  const frontmatterCard = renderFrontmatterCard(data, monoFont, p);
   const bodyMarkdown = data.markdown || "";
 
   return v_flex()
@@ -335,7 +342,7 @@ export function renderMarkdownViewer({
         .px(paddingX)
         .py(paddingY)
         .gap(10)
-        .children(notices.map((n) => renderNoticePill(n.text, n.warn, themeObj)))
+        .children(notices.map((n) => renderNoticePill(n.text, n.warn, p)))
         .when(Boolean(frontmatterCard), (el) => el.child(frontmatterCard))
         .when(Boolean(bodyMarkdown.trim()), (el) =>
           el.child(

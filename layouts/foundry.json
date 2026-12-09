@@ -90,7 +90,7 @@
           "id": "sidebar",
           "type": "column",
           "size": {
-            "px": 252
+            "px": 248
           },
           "min": 44,
           "max": 420,
