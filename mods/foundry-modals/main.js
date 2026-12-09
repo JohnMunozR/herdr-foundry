@@ -34,6 +34,8 @@ import {
   resolveToastAccentToken,
   resolveToastIconName,
   parseMachineLoginToast,
+  resolveToastOpenFolderAction,
+  buildOpenFolderExecSpec,
   isDestructiveConfirm,
   resolvePromptEyebrow,
   buildCloseSpaceConfirmDetail,
@@ -785,6 +787,9 @@ export default class FoundryModals extends View {
         ? "red"
         : "hollow";
     const login = parseMachineLoginToast(p.body);
+    const folderAction = resolveToastOpenFolderAction(p);
+    const hasAction = Boolean(folderAction || p.action?.name);
+    const actionLabel = folderAction?.label || p.action?.args?.label || p.action?.label || "Open";
     const fitHeight = Boolean(p.fitHeight);
 
     const textBlock = (value) =>
@@ -794,7 +799,22 @@ export default class FoundryModals extends View {
             .truncate()
             .child(typeof value === "string" ? value.split("\n", 1)[0] : value);
 
-    const runActionAndDismiss = () => {
+    const runActionAndDismiss = (clickCx) => {
+      if (folderAction) {
+        const spec = buildOpenFolderExecSpec(folderAction.path, window()?.platform ?? "linux");
+        if (spec && !this.isCheckMode) {
+          try {
+            const proc = exec(spec.command, spec.args, { timeout: 10000 });
+            proc?.catch?.(() => {});
+          } catch {}
+        }
+        if (clickCx?.timer?.after) {
+          clickCx.timer.after(120, () => this.dismissOverlay(p));
+          return;
+        }
+        this.dismissOverlay(p);
+        return;
+      }
       if (p.action?.name) {
         run(p.action.name, p.action.args ?? {});
       }
@@ -818,7 +838,7 @@ export default class FoundryModals extends View {
       .font_family(fonts.sans)
       .text_color(pal.screenFg)
       .cursor_pointer()
-      .on_click(() => runActionAndDismiss())
+      .on_click((_e, clickCx) => runActionAndDismiss(clickCx))
       .child(
         p.icon
           ? image(p.icon).w(15).h(15).flex_none()
@@ -840,7 +860,11 @@ export default class FoundryModals extends View {
           )
           .when(!login && Boolean(p.body), (el) =>
             el.child(
-              textBlock(p.body).text_size(11.5).text_color(pal.screenFg).opacity(0.76),
+              textBlock(p.body)
+                .tooltip(String(p.body))
+                .text_size(11.5)
+                .text_color(pal.screenFg)
+                .opacity(0.76),
             ),
           )
           .when(Boolean(login), (el) =>
@@ -884,11 +908,11 @@ export default class FoundryModals extends View {
             ),
           ),
       )
-      .when(Boolean(p.action?.name), (el) =>
+      .when(hasAction, (el) =>
         el.child(
           h_flex()
             .id("cm-toast-action")
-            .h(22)
+            .h(24)
             .px(8)
             .flex_none()
             .items_center()
@@ -898,12 +922,14 @@ export default class FoundryModals extends View {
             .text_size(11)
             .font_medium()
             .text_color(pal.screenFg)
+            .when(Boolean(folderAction?.path), (btn) => btn.tooltip(folderAction.path))
             .cursor_pointer()
+            .hover((s) => s.opacity(0.85))
             .on_click((_e, clickCx) => {
               clickCx.stop_propagation();
-              runActionAndDismiss();
+              runActionAndDismiss(clickCx);
             })
-            .child(p.action.label || "Open"),
+            .child(actionLabel),
         ),
       )
       .child(

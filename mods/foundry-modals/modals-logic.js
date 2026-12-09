@@ -181,6 +181,52 @@ export function parseMachineLoginToast(body) {
   };
 }
 
+export function extractParentDir(filePath) {
+  if (typeof filePath !== "string") return "";
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+  const withoutTrailing = trimmed.replace(/[\\/]+$/, "");
+  if (!withoutTrailing) return trimmed.startsWith("/") ? "/" : "";
+  const lastSlash = Math.max(withoutTrailing.lastIndexOf("/"), withoutTrailing.lastIndexOf("\\"));
+  if (lastSlash < 0) return "";
+  if (lastSlash === 0) return "/";
+  const parent = withoutTrailing.slice(0, lastSlash);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}\\`;
+  return parent;
+}
+
+export function resolveToastOpenFolderAction(propsObj) {
+  const p = propsObj && typeof propsObj === "object" ? propsObj : {};
+  if (p.action?.name === "foundry.openFolder") {
+    const rawPath = typeof p.action?.args?.path === "string" ? p.action.args.path.trim() : "";
+    if (rawPath) {
+      const label = String(p.action?.args?.label || p.action?.label || "Open folder").trim() || "Open folder";
+      return { path: rawPath, label };
+    }
+  }
+  if (p.title === "Diagnostic report exported" && typeof p.body === "string") {
+    const parentDir = extractParentDir(p.body);
+    if (parentDir) {
+      return { path: parentDir, label: "Open folder" };
+    }
+  }
+  return null;
+}
+
+export function buildOpenFolderExecSpec(folderPath, platform = "linux") {
+  if (typeof folderPath !== "string") return null;
+  const cleanPath = folderPath.trim();
+  if (!cleanPath) return null;
+  const plat = String(platform || "linux").trim().toLowerCase();
+  if (plat === "macos" || plat === "darwin") {
+    return { command: "open", args: [cleanPath] };
+  }
+  if (plat === "windows" || plat === "win32") {
+    return { command: "explorer.exe", args: [cleanPath] };
+  }
+  return { command: "xdg-open", args: [cleanPath] };
+}
+
 export function isDestructiveConfirm(propsObj) {
   const p = propsObj && typeof propsObj === "object" ? propsObj : {};
   if (p.destructive === true) return true;

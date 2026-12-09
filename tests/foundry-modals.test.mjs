@@ -14,6 +14,9 @@ import {
   resolveToastAccentToken,
   resolveToastIconName,
   parseMachineLoginToast,
+  extractParentDir,
+  resolveToastOpenFolderAction,
+  buildOpenFolderExecSpec,
   isDestructiveConfirm,
   resolvePromptEyebrow,
   buildCloseSpaceConfirmDetail,
@@ -143,6 +146,60 @@ describe("foundry-modals toast, confirm, and prompt helpers", () => {
     );
     assert.equal(parseMachineLoginToast("Normal body message"), null);
     assert.equal(parseMachineLoginToast(null), null);
+  });
+
+  test("extractParentDir, resolveToastOpenFolderAction, and buildOpenFolderExecSpec handle diagnostic folder actions cross-platform", () => {
+    assert.equal(
+      extractParentDir("/home/dev/.config/herdr-app/foundry/logs/diagnostics/foundry-report-1.json"),
+      "/home/dev/.config/herdr-app/foundry/logs/diagnostics",
+    );
+    assert.equal(
+      extractParentDir("C:\\Users\\dev\\AppData\\herdr\\foundry\\logs\\diagnostics\\report.json"),
+      "C:\\Users\\dev\\AppData\\herdr\\foundry\\logs\\diagnostics",
+    );
+    assert.equal(extractParentDir("/single.json"), "/");
+    assert.equal(extractParentDir("C:\\report.json"), "C:\\");
+    assert.equal(extractParentDir("bare-file.json"), "");
+    assert.equal(extractParentDir(""), "");
+
+    assert.deepEqual(
+      resolveToastOpenFolderAction({
+        title: "Diagnostic report exported",
+        body: "/home/dev/.config/herdr-app/foundry/logs/diagnostics/r.json",
+        action: {
+          name: "foundry.openFolder",
+          args: { path: "/home/dev/.config/herdr-app/foundry/logs/diagnostics", label: "Open folder" },
+        },
+      }),
+      { path: "/home/dev/.config/herdr-app/foundry/logs/diagnostics", label: "Open folder" },
+    );
+
+    assert.deepEqual(
+      resolveToastOpenFolderAction({
+        title: "Diagnostic report exported",
+        body: "/home/dev/.config/herdr-app/foundry/logs/diagnostics/foundry-report-20261209.json",
+      }),
+      { path: "/home/dev/.config/herdr-app/foundry/logs/diagnostics", label: "Open folder" },
+    );
+
+    assert.equal(
+      resolveToastOpenFolderAction({ title: "Copied", body: "Some text" }),
+      null,
+    );
+
+    assert.deepEqual(buildOpenFolderExecSpec("/tmp/logs", "linux"), {
+      command: "xdg-open",
+      args: ["/tmp/logs"],
+    });
+    assert.deepEqual(buildOpenFolderExecSpec("/tmp/logs", "macos"), {
+      command: "open",
+      args: ["/tmp/logs"],
+    });
+    assert.deepEqual(buildOpenFolderExecSpec("C:\\logs", "windows"), {
+      command: "explorer.exe",
+      args: ["C:\\logs"],
+    });
+    assert.equal(buildOpenFolderExecSpec("   ", "linux"), null);
   });
 
   test("isDestructiveConfirm & resolvePromptEyebrow classify dialog intents", () => {

@@ -277,4 +277,10 @@ describe("shared diagnostics engine & cross-mod sync parity", () => {
     );
     assert.deepEqual(pruned, ["foundry-crash-20261101-120000.json"]);
   });
+
+  it("attaches foundry.openFolder action pointing to diagDir when exportReport notifies", () => {
+    const src = readFileSync(resolve(ROOT, "shared/diagnostics.js"), "utf8");
+    assert.match(src, /name:\s*"foundry\.openFolder"/);
+    assert.match(src, /args:\s*\{\s*path:\s*diagDir,\s*label:\s*"Open folder"\s*\}/);
+  });
 });

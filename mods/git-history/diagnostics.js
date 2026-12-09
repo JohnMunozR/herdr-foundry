@@ -571,6 +571,11 @@ export function createModLogger(modName, opts = {}) {
           title: "Diagnostic report exported",
           body: reportPath,
           level: "success",
+          timeout: 10000,
+          action: {
+            name: "foundry.openFolder",
+            args: { path: diagDir, label: "Open folder" },
+          },
         });
       } catch {}
     }
