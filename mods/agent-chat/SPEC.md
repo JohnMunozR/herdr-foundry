@@ -16,7 +16,7 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 
 - **GPUI View (`main.js`):** Default export `AgentChat extends View` mounted inside `#main-chat` (`layouts/foundry.json`).
 - **Pure Logic Modules (zero GPUI/Herdr imports, tested via `tests/agent-chat-logic.test.mjs`):**
-  - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`, `parseNonNegativeInt`, `shouldMarkAgentSeen`, `planSeenLabelUpdate`, `createSeenMarkerTracker`, `buildChatDraftKey`, `clampSelectionRange`, `createChatDraftStore`.
+  - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `detectModelProviderKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`, `parseNonNegativeInt`, `shouldMarkAgentSeen`, `planSeenLabelUpdate`, `createSeenMarkerTracker`, `buildChatDraftKey`, `clampSelectionRange`, `createChatDraftStore`, `decodeBase64Utf8`, `parseClaudeModelCatalog`, `parseClaudeAdditionalModels`, `parseOpenCodeModelsOutput`, `parsePiModelsOutput`, `parseTomlStringValue`, `parseCodexModelsCache`, `findMatchingCatalogModel`, `extractModelFromTerminalLines`, `detectModelSwitchRejection`, `mergeModelCatalog`, `resolveActiveModelState`, `buildModelDropdownEntries`, `buildModelSwitchCommand`.
   - `session-locator.js`: `encodeClaudeProjectDir`, `parseClaudePidSession`, `extractAgyConversationIdFromPath`, `resolveClaudeSessionFile`, `resolveAgySessionFile`.
   - `transcript-parser.js`: `createParserState`, `feedTranscriptChunk`, `extractAgyUserRequest`, `parseFallbackTerminalText`.
   - `card-parser.js`: `parseBlockedCard`.
@@ -33,6 +33,10 @@ Because `#main-stack` hides `#main-terminal` whenever `#main-chat` is active, He
 ## Per-Chat Composer Draft Isolation
 
 `AgentChat` isolates unsent composer text, attached files, and cursor/selection ranges per `(tabId, agent.address)` using a bounded in-memory LRU draft store (`createChatDraftStore` + `buildChatDraftKey`) keyed by `composerDraftKey`. Switching between chats saves the outgoing chat's draft synchronously by `composerDraftKey` and restores the target chat's draft inside the deferred switch task (`cx.timer.after(0, ...)`), ensuring drafts never leak across conversations and `set_value()` never runs synchronously inside `render()`.
+
+## Multi-Agent Model Discovery & Pre-Interaction Switching
+
+`AgentChat` proactively discovers full model catalogs and configured defaults per provider (`claude` catalog cache & settings, `agy models` & settings, `opencode models` & config/state, `pi --list-models` & settings, `codex` config/cache, `gemini` settings) on chat activation (`scheduleAgentSwitch` → `loadModelCatalog`), caching results in a bounded map (`modelCatalogCache`, max 16 entries, 60s TTL). Brand-new chats immediately show the configured/live default model before any prompt is sent, and selecting a model records an optimistic per-chat override (`selectedModelByChat`) while dispatching `/model <id>` via `hc send` and probing the terminal screen cleanly (rolling back and surfacing an error toast if the CLI explicitly rejects the `/model` switch).
 
 ## Invariants & Forbidden Reaches
 

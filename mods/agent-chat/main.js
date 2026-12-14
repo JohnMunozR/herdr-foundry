@@ -5,6 +5,8 @@ import {
   h_flex,
   TextareaState,
   Textarea,
+  InputState,
+  Input,
   Scrollbar,
   ScrollHandle,
   TextView,
@@ -29,6 +31,7 @@ import {
   home,
   appHome,
   pickFiles,
+  notify,
   window,
   checking,
 } from "herdr";
@@ -41,6 +44,8 @@ import {
   basenameOf,
   buildChatDraftKey,
   buildFencedCodeMarkdown,
+  buildModelDropdownEntries,
+  buildModelSwitchCommand,
   buildScopedTextViewId,
   clampSelectionRange,
   computeBreathingDotFrame,
@@ -54,11 +59,15 @@ import {
   describeWorkingActivity,
   ROW_ENTER_DURATION_MS,
   detectAgentKind,
+  detectModelProviderKind,
+  detectModelSwitchRejection,
   escapePlainTextForMarkdown,
   extractFirstPromptFromTranscriptHead,
   extractMarkdownLinks,
+  extractModelFromTerminalLines,
   extractSlashCommandTerminalOutput,
   filterSlashCommands,
+  findMatchingCatalogModel,
   formatMessageWithAttachments,
   formatRelativeAge,
   formatSubagentUsage,
@@ -66,13 +75,21 @@ import {
   getModelPresetsForAgent,
   groupChatItems,
   isSlashCommandMessage,
+  mergeModelCatalog,
   normalizeAttachedPaths,
   parseAgyModelsOutput,
   parseAgyUsageOutput,
+  parseClaudeAdditionalModels,
+  parseClaudeModelCatalog,
   parseClipboardFileUris,
+  parseCodexModelsCache,
   parseNonNegativeInt,
+  parseOpenCodeModelsOutput,
+  parsePiModelsOutput,
+  parseTomlStringValue,
   planSeenLabelUpdate,
   removeAttachedPath,
+  resolveActiveModelState,
   resolveMainStackTarget,
   segmentChatMarkdown,
   shouldMarkAgentSeen,
@@ -260,6 +277,7 @@ export default class AgentChat extends View {
     this.activeAgent = null;
     this.activeTabId = null;
     this.activeSpaceFolder = "";
+    this.activeSpaceMachine = null;
 
     this.sessionPath = null;
     this.sessionSource = null;
@@ -291,8 +309,19 @@ export default class AgentChat extends View {
     this.activeQuickMenu = null; // null | "model" | "usage" | "resume"
     this.recentSessions = [];
     this.loadingSessions = false;
-    this.planModels = [];
-    this.planModelsFetchedAt = 0;
+    this.modelScrollHandle = ScrollHandle.new();
+    this.modelFilterQuery = "";
+    this.modelFilterInput = InputState.new({ placeholder: "Filter models…" });
+    this.modelFilterInput.on("change", (_e, c) => {
+      this.modelFilterQuery = this.modelFilterInput?.value?.() ?? "";
+      c.notify();
+    });
+    this.modelCatalogCache = new Map();
+    this.modelCatalogInFlight = new Set();
+    this.selectedModelByChat = new Map();
+    this.terminalModelByChat = new Map();
+    this.terminalModelProbeAt = new Map();
+    this.modelConfirmTasks = [];
     this.loadingModels = false;
     this.accountQuota = [];
     this.loadingQuota = false;
@@ -354,9 +383,17 @@ export default class AgentChat extends View {
     this.draftStore?.clear?.();
     this.composerDraftKey = null;
     this.restoringComposer = false;
+    this.cancelModelConfirmTasks();
+    this.modelCatalogCache?.clear?.();
+    this.modelCatalogInFlight?.clear?.();
+    this.selectedModelByChat?.clear?.();
+    this.terminalModelByChat?.clear?.();
+    this.terminalModelProbeAt?.clear?.();
     this.cancelSlashCaptureTasks();
     this.stopWatcher();
     try { this.composer?.release(); } catch {}
+    try { this.modelFilterInput?.release?.(); } catch {}
+    try { this.modelScrollHandle?.release?.(); } catch {}
     try { this.scrollHandle?.release(); } catch {}
   }
 
@@ -689,7 +726,7 @@ export default class AgentChat extends View {
     this.syncSlashState();
   }
 
-  scheduleAgentSwitch(agent, tabId, spaceFolder, cx) {
+  scheduleAgentSwitch(agent, tabId, spaceFolder, cx, spaceMachine = null) {
     const nextKey = buildChatDraftKey(tabId, agent?.address);
     if (nextKey === this.activeAgentKey) return;
     if (this.composerDraftKey) {
@@ -699,6 +736,7 @@ export default class AgentChat extends View {
     this.activeAgent = agent;
     this.activeTabId = tabId;
     this.activeSpaceFolder = spaceFolder || "";
+    this.activeSpaceMachine = spaceMachine || null;
     this.refreshGate.bumpEpoch();
     try { this.pendingSwitchTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
@@ -722,6 +760,7 @@ export default class AgentChat extends View {
       this.slashOutputs = [];
       this.cancelSlashCaptureTasks();
       this.activeQuickMenu = null;
+      this.modelFilterQuery = "";
       this.recentSessions = [];
       this.seenRowIds = new Set();
       this.rowEnterTimes = new Map();
@@ -732,7 +771,12 @@ export default class AgentChat extends View {
       this.stopWatcher();
       cx.notify();
       if (this.activeAgent) {
-        this.refreshTranscript(cx, { forceLocate: true });
+        cx.spawn((sCx) =>
+          this.loadModelCatalog(this.activeAgent, this.activeSpaceFolder, sCx, {
+            machine: this.activeSpaceMachine,
+          }),
+        );
+        cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: true }));
       }
     });
   }
@@ -744,12 +788,13 @@ export default class AgentChat extends View {
     const { epoch, forceLocate: effectiveForceLocate } = runToken;
 
     try {
-      const { agent, pane, space } = this.resolveCurrentContext();
+      const { activeTab, agent, pane, space } = this.resolveCurrentContext();
       if (!agent?.address) return;
       const prevStatus = this.activeAgent?.status || null;
       this.activeAgent = agent;
       const kind = detectAgentKind(agent);
       const cwd = pane?.cwd || space?.folder || "";
+      const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
       let needsRender = prevStatus !== (agent.status || null);
 
       // 1. Update blocked approval/question card when agent is waiting
@@ -826,6 +871,13 @@ export default class AgentChat extends View {
         this.pendingScrollToBottom = false;
         needsRender = true;
         this.scrollToBottom(cx);
+      }
+      if (!this.parserState?.usage?.model && chatKey) {
+        const lastProbe = this.terminalModelProbeAt?.get(chatKey) || 0;
+        if (Date.now() - lastProbe > 4000) {
+          const { catalogModels } = this.getActiveModelInfo(agent, pane, space);
+          await this.probeTerminalModel(agent, chatKey, catalogModels, cx);
+        }
       }
       if (needsRender) {
         cx.notify();
@@ -1726,7 +1778,8 @@ export default class AgentChat extends View {
           : "Ready";
 
     const usage = this.parserState?.usage;
-    const modelLabel = usage?.model || "";
+    const { activeState } = this.getActiveModelInfo(agent);
+    const modelLabel = activeState.id ? activeState.displayLabel : "";
     const tokenTotal = (usage?.inputTokens || 0) + (usage?.outputTokens || 0);
 
     return h_flex()
@@ -3371,26 +3424,388 @@ export default class AgentChat extends View {
     }
   }
 
-  async loadPlanModels(agent, cx, { force = false } = {}) {
-    const kind = detectAgentKind(agent);
-    if (kind !== "agy") return;
-    if (!force && this.planModels.length > 0 && Date.now() - this.planModelsFetchedAt < 60_000) {
+  cancelModelConfirmTasks() {
+    for (const task of this.modelConfirmTasks || []) {
+      try { task?.cancel?.(); } catch {}
+    }
+    this.modelConfirmTasks = [];
+  }
+
+  setBoundedMap(map, key, value, maxEntries = 64) {
+    if (!map || !key) return;
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= maxEntries) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+    map.set(key, value);
+  }
+
+  async readLocalText(filePath) {
+    if (!filePath) return "";
+    try {
+      return await fs.readFile(filePath, "utf8");
+    } catch {
+      return "";
+    }
+  }
+
+  async readLocalJson(filePath) {
+    const raw = await this.readLocalText(filePath);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  getActiveModelInfo(agent, pane = null, space = null) {
+    const providerKind = detectModelProviderKind(agent);
+    const cwd = pane?.cwd || space?.folder || this.activeSpaceFolder || "";
+    const machine = space?.machine ?? this.activeSpaceMachine ?? null;
+    const cacheKey = `${providerKind}::${machine || ""}::${cwd}`;
+    const cached = this.modelCatalogCache?.get(cacheKey) || null;
+    const chatKey = buildChatDraftKey(this.activeTabId, agent?.address);
+    const override = chatKey ? (this.selectedModelByChat?.get(chatKey) || null) : null;
+    const terminalModel = chatKey ? (this.terminalModelByChat?.get(chatKey) || "") : "";
+    const transcriptModel = this.parserState?.usage?.model || "";
+    const assistantTurns = (this.groupedItems || []).filter((i) => i?.kind === "assistant").length;
+    const defaultModel = cached?.defaultModel || "";
+    const catalogModels = mergeModelCatalog(
+      cached?.models || [],
+      getModelPresetsForAgent(providerKind),
+      {
+        activeModelId: override?.id || transcriptModel || terminalModel,
+        defaultModelId: defaultModel,
+      },
+    );
+    const activeState = resolveActiveModelState({
+      override,
+      transcriptModel,
+      assistantTurns,
+      terminalModel,
+      defaultModel,
+      catalogModels,
+    });
+    return { providerKind, catalogModels, defaultModel, activeState, cacheKey, cwd, machine };
+  }
+
+  async probeTerminalModel(agent, chatKey, catalogModels = [], cx = null, { force = false } = {}) {
+    if (!agent?.address || !chatKey || this.closed) return "";
+    const now = Date.now();
+    const lastProbe = this.terminalModelProbeAt?.get(chatKey) || 0;
+    if (!force && now - lastProbe < 4000) return "";
+    this.setBoundedMap(this.terminalModelProbeAt, chatKey, now, 64);
+    try {
+      const lines = await this.readTerminalScreenLines(agent.address);
+      if (this.closed) return "";
+      const providerKind = detectModelProviderKind(agent);
+      const currentOverride = this.selectedModelByChat?.get(chatKey) || null;
+      let rejection = "";
+      let overrideMutated = false;
+
+      if (currentOverride?.pendingConfirm && now - (currentOverride.ts || 0) < 15_000) {
+        rejection = detectModelSwitchRejection(lines);
+        if (rejection) {
+          if (currentOverride.prevOverride) {
+            this.setBoundedMap(this.selectedModelByChat, chatKey, currentOverride.prevOverride, 64);
+          } else {
+            this.selectedModelByChat.delete(chatKey);
+          }
+          this.cancelModelConfirmTasks();
+          try {
+            notify({ title: "Model switch failed", body: rejection, level: "error" });
+          } catch {}
+          overrideMutated = true;
+        }
+      }
+
+      const detected = extractModelFromTerminalLines(lines, providerKind, catalogModels);
+      let terminalMutated = false;
+      if (detected) {
+        const prev = this.terminalModelByChat?.get(chatKey) || "";
+        if (detected !== prev) {
+          this.setBoundedMap(this.terminalModelByChat, chatKey, detected, 64);
+          terminalMutated = true;
+        }
+        if (currentOverride?.pendingConfirm && !rejection) {
+          const matchedId = findMatchingCatalogModel(detected, catalogModels)?.id || detected;
+          if (String(matchedId).toLowerCase() === String(currentOverride.id || "").toLowerCase()) {
+            this.setBoundedMap(
+              this.selectedModelByChat,
+              chatKey,
+              {
+                id: currentOverride.id,
+                label: currentOverride.label,
+                assistantTurnsAtSelection: currentOverride.assistantTurnsAtSelection,
+                ts: currentOverride.ts,
+                pendingConfirm: false,
+              },
+              64,
+            );
+          }
+        }
+      }
+      if (overrideMutated || terminalMutated) {
+        cx?.notify?.();
+      }
+      return detected;
+    } catch {
+      return "";
+    }
+  }
+
+  async loadModelCatalog(agent, cwd, cx, { force = false, machine = null } = {}) {
+    if (!agent || this.closed) return;
+    const providerKind = detectModelProviderKind(agent);
+    const scopeCwd = cwd || this.activeSpaceFolder || "";
+    const cacheKey = `${providerKind}::${machine || ""}::${scopeCwd}`;
+    const existing = this.modelCatalogCache?.get(cacheKey) || null;
+    if (!force && existing && Date.now() - existing.fetchedAt < 60_000) {
       return;
     }
+    if (this.modelCatalogInFlight.has(cacheKey)) return;
+    this.modelCatalogInFlight.add(cacheKey);
     this.loadingModels = true;
-    cx.notify();
+    cx?.notify?.();
+
+    const userHome = typeof home === "function" ? home() : "";
+    let primaryModels = existing?.models || [];
+    let extraModels = [];
+    let defaultModel = existing?.defaultModel || "";
+
     try {
-      const res = await exec("agy", ["models"], { timeout: 10000 });
-      const parsed = parseAgyModelsOutput(res?.stdout || "");
-      if (parsed.length > 0) {
-        this.planModels = parsed;
-        this.planModelsFetchedAt = Date.now();
+      if (providerKind === "claude") {
+        // 1. Resolve explicit model setting override (project-local -> project -> global)
+        const settingsPaths = [
+          scopeCwd ? `${scopeCwd}/.claude/settings.local.json` : "",
+          scopeCwd ? `${scopeCwd}/.claude/settings.json` : "",
+          userHome ? `${userHome}/.claude/settings.json` : "",
+        ].filter(Boolean);
+        let explicitModel = "";
+        for (const sp of settingsPaths) {
+          const obj = await this.readLocalJson(sp);
+          if (typeof obj?.model === "string" && obj.model.trim()) {
+            explicitModel = obj.model.trim();
+            break;
+          }
+        }
+
+        // 2. Load hosted/published Claude Code model catalog cache
+        let bestCatalog = { models: [], defaultModel: "", fetchedAt: 0, version: 0 };
+        if (userHome) {
+          const catalogDir = `${userHome}/.claude/cache/model-catalog`;
+          const files = await fs.readdir(catalogDir).catch(() => []);
+          for (const fname of files || []) {
+            if (!fname || !fname.startsWith("published-") || fname === "published-floor.json" || !fname.endsWith(".json")) {
+              continue;
+            }
+            const raw = await this.readLocalText(`${catalogDir}/${fname}`);
+            const parsed = parseClaudeModelCatalog(raw);
+            if (
+              parsed.models.length > 0 &&
+              (bestCatalog.models.length === 0 ||
+                parsed.fetchedAt > bestCatalog.fetchedAt ||
+                parsed.version > bestCatalog.version)
+            ) {
+              bestCatalog = parsed;
+            }
+          }
+          const claudeJsonRaw = await this.readLocalText(`${userHome}/.claude.json`);
+          extraModels = parseClaudeAdditionalModels(claudeJsonRaw);
+        }
+        if (bestCatalog.models.length > 0) {
+          primaryModels = bestCatalog.models;
+        }
+        defaultModel = explicitModel || bestCatalog.defaultModel || defaultModel;
+      } else if (providerKind === "agy") {
+        if (userHome) {
+          const agyCfg = await this.readLocalJson(`${userHome}/.gemini/antigravity-cli/settings.json`);
+          if (typeof agyCfg?.model === "string" && agyCfg.model.trim()) {
+            defaultModel = agyCfg.model.trim();
+          }
+        }
+        const res = await exec("agy", ["models"], { on: machine || null, timeout: 10000 }).catch(() => null);
+        const parsed = parseAgyModelsOutput(res?.stdout || "");
+        if (parsed.length > 0) {
+          primaryModels = parsed;
+        }
+      } else if (providerKind === "opencode") {
+        const cfgPaths = [
+          scopeCwd ? `${scopeCwd}/opencode.json` : "",
+          userHome ? `${userHome}/.config/opencode/opencode.json` : "",
+        ].filter(Boolean);
+        for (const cp of cfgPaths) {
+          const obj = await this.readLocalJson(cp);
+          if (typeof obj?.model === "string" && obj.model.trim()) {
+            defaultModel = obj.model.trim();
+            break;
+          }
+        }
+        if (!defaultModel && userHome) {
+          const stateObj = await this.readLocalJson(`${userHome}/.local/state/opencode/model.json`);
+          const firstRecent = Array.isArray(stateObj?.recent) ? stateObj.recent[0] : null;
+          if (firstRecent?.providerID && firstRecent?.modelID) {
+            defaultModel = `${firstRecent.providerID}/${firstRecent.modelID}`;
+          }
+        }
+        const res = await exec("opencode", ["models"], { on: machine || null, timeout: 10000 }).catch(() => null);
+        const parsed = parseOpenCodeModelsOutput(res?.stdout || "");
+        if (parsed.length > 0) {
+          primaryModels = parsed;
+        }
+      } else if (providerKind === "pi") {
+        if (userHome) {
+          const piCfg = await this.readLocalJson(`${userHome}/.pi/agent/settings.json`);
+          if (typeof piCfg?.defaultModel === "string" && piCfg.defaultModel.trim()) {
+            const prov = typeof piCfg.defaultProvider === "string" ? piCfg.defaultProvider.trim() : "";
+            defaultModel = prov ? `${prov}/${piCfg.defaultModel.trim()}` : piCfg.defaultModel.trim();
+          }
+        }
+        const res = await exec("pi", ["--list-models"], { on: machine || null, timeout: 10000 }).catch(() => null);
+        const parsed = parsePiModelsOutput(res?.stdout || "");
+        if (parsed.length > 0) {
+          primaryModels = parsed;
+        }
+      } else if (providerKind === "codex") {
+        const tomlPaths = [
+          scopeCwd ? `${scopeCwd}/.codex/config.toml` : "",
+          userHome ? `${userHome}/.codex/config.toml` : "",
+        ].filter(Boolean);
+        for (const tp of tomlPaths) {
+          const rawToml = await this.readLocalText(tp);
+          const found = parseTomlStringValue(rawToml, "model");
+          if (found) {
+            defaultModel = found;
+            break;
+          }
+        }
+        if (userHome) {
+          const cacheRaw = await this.readLocalText(`${userHome}/.codex/models_cache.json`);
+          const parsedCache = parseCodexModelsCache(cacheRaw);
+          if (parsedCache.length > 0) {
+            primaryModels = parsedCache;
+          }
+        }
+      } else if (providerKind === "gemini") {
+        const gemPaths = [
+          scopeCwd ? `${scopeCwd}/.gemini/settings.json` : "",
+          userHome ? `${userHome}/.gemini/settings.json` : "",
+        ].filter(Boolean);
+        for (const gp of gemPaths) {
+          const obj = await this.readLocalJson(gp);
+          const modVal = typeof obj?.model === "string" ? obj.model : obj?.model?.name;
+          if (typeof modVal === "string" && modVal.trim()) {
+            defaultModel = modVal.trim();
+            break;
+          }
+        }
+      }
+
+      const mergedModels = mergeModelCatalog(
+        primaryModels,
+        getModelPresetsForAgent(providerKind),
+        {
+          extraModels,
+          defaultModelId: defaultModel,
+        },
+      );
+
+      this.setBoundedMap(
+        this.modelCatalogCache,
+        cacheKey,
+        {
+          models: mergedModels,
+          defaultModel,
+          fetchedAt: Date.now(),
+          source: providerKind,
+        },
+        16,
+      );
+    } catch (err) {
+      this.logger?.error?.("load-model-catalog", err);
+    } finally {
+      this.modelCatalogInFlight.delete(cacheKey);
+      this.loadingModels = false;
+      if (!this.closed) {
+        cx?.notify?.();
+      }
+    }
+  }
+
+  async selectModel(modelEntry, agent, cx) {
+    if (!agent?.address || !modelEntry?.id || this.closed) return;
+    const { activeTab, pane, space } = this.resolveCurrentContext();
+    const providerKind = detectModelProviderKind(agent);
+    const cmd = buildModelSwitchCommand(providerKind, modelEntry.id);
+    if (!cmd) return;
+
+    const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
+    const assistantTurnsAtSelection = (this.groupedItems || []).filter((i) => i?.kind === "assistant").length;
+    const prevOverride = chatKey ? (this.selectedModelByChat?.get(chatKey) || null) : null;
+    const cleanPrev =
+      prevOverride && typeof prevOverride === "object"
+        ? {
+            id: prevOverride.id,
+            label: prevOverride.label,
+            assistantTurnsAtSelection: prevOverride.assistantTurnsAtSelection,
+            ts: prevOverride.ts,
+            pendingConfirm: false,
+          }
+        : null;
+
+    if (chatKey) {
+      this.setBoundedMap(
+        this.selectedModelByChat,
+        chatKey,
+        {
+          id: modelEntry.id,
+          label: modelEntry.label || modelEntry.id,
+          assistantTurnsAtSelection,
+          ts: Date.now(),
+          pendingConfirm: true,
+          prevOverride: cleanPrev,
+        },
+        64,
+      );
+    }
+
+    this.activeQuickMenu = null;
+    this.modelFilterQuery = "";
+    try { this.modelFilterInput?.set_value?.(""); } catch {}
+    cx.notify();
+
+    try {
+      const res = await hc(["send", "--force", "--json", agent.address, cmd]);
+      if (res && typeof res === "object" && typeof res.code === "number" && res.code !== 0) {
+        throw new Error(res.stderr || `hc send failed with code ${res.code}`);
       }
     } catch (err) {
-      this.logger?.error?.("load-plan-models", err);
-    } finally {
-      this.loadingModels = false;
-      cx.notify();
+      this.logger?.error?.("select-model", err);
+      if (chatKey && !this.closed) {
+        if (cleanPrev) this.setBoundedMap(this.selectedModelByChat, chatKey, cleanPrev, 64);
+        else this.selectedModelByChat.delete(chatKey);
+        cx.notify();
+      }
+      return;
+    }
+
+    if (this.closed) return;
+    const { catalogModels } = this.getActiveModelInfo(agent, pane, space);
+    this.cancelModelConfirmTasks();
+    for (const delay of [450, 1400, 2600]) {
+      const handle = cx.timer.after(delay, (c) => {
+        if (this.closed) return;
+        if (chatKey) {
+          this.probeTerminalModel(agent, chatKey, catalogModels, c, { force: true });
+        }
+        if (this.sessionPath) {
+          this.refreshTranscript(c, { forceLocate: false });
+        }
+      });
+      this.modelConfirmTasks.push(handle);
     }
   }
 
@@ -3417,13 +3832,25 @@ export default class AgentChat extends View {
     if (menuName !== "model") return;
     if (this.activeQuickMenu === "model") {
       this.activeQuickMenu = null;
+      this.modelFilterQuery = "";
+      try { this.modelFilterInput?.set_value?.(""); } catch {}
       cx.notify();
       return;
     }
     this.activeQuickMenu = "model";
     this.slashOpen = false;
+    this.modelFilterQuery = "";
+    try { this.modelFilterInput?.set_value?.(""); } catch {}
     cx.notify();
-    cx.spawn((sCx) => this.loadPlanModels(agent, sCx));
+    const { activeTab, pane, space } = this.resolveCurrentContext();
+    const cwd = pane?.cwd || space?.folder || this.activeSpaceFolder || "";
+    const machine = space?.machine ?? this.activeSpaceMachine ?? null;
+    const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
+    const { catalogModels } = this.getActiveModelInfo(agent, pane, space);
+    cx.spawn((sCx) => this.loadModelCatalog(agent, cwd, sCx, { machine }));
+    if (chatKey) {
+      cx.spawn((sCx) => this.probeTerminalModel(agent, chatKey, catalogModels, sCx));
+    }
   }
 
   renderQuickActionPopover(agent, t, mono, cx) {
@@ -3433,7 +3860,7 @@ export default class AgentChat extends View {
     const fonts = resolveEditorialFonts(settings?.());
     const kind = detectAgentKind(agent);
 
-    const headerRow = (title, terminalCmd, terminalLabel) =>
+    const headerRow = (title, terminalCmd, terminalLabel, extraEl = null) =>
       h_flex()
         .h(34)
         .px(12)
@@ -3455,6 +3882,7 @@ export default class AgentChat extends View {
           h_flex()
             .gap(6)
             .items_center()
+            .when(Boolean(extraEl), (el) => el.child(extraEl))
             .child(
               h_flex()
                 .id(`quick-open-term-${menu}`)
@@ -3492,11 +3920,148 @@ export default class AgentChat extends View {
         );
 
     if (menu === "model") {
-      const presets =
-        kind === "agy" && this.planModels.length > 0
-          ? this.planModels
-          : getModelPresetsForAgent(kind);
-      const currentModel = String(this.parserState?.usage?.model || "").toLowerCase();
+      const { catalogModels, defaultModel, activeState, cwd, machine } = this.getActiveModelInfo(agent);
+      const entries = buildModelDropdownEntries(catalogModels, {
+        query: this.modelFilterQuery,
+        activeModelId: activeState.id,
+        defaultModelId: defaultModel,
+      });
+      const showFilter = catalogModels.length > 6;
+      const metricItems = entries.map((entry) =>
+        entry.type === "section"
+          ? { type: "section", label: entry.label, height: 24 }
+          : {
+              type: "option",
+              label: entry.label,
+              rightText: entry.isActive ? "Active" : entry.isDefault ? "Default" : "",
+              height: 30,
+            },
+      );
+      const metrics = computeDropdownMetrics({
+        items: metricItems,
+        maxHeight: 320,
+        headerHeight: 24,
+        defaultRowHeight: 30,
+        itemGap: 2,
+        padding: 6,
+      });
+
+      const refreshBtn = h_flex()
+        .id("quick-refresh-models")
+        .h(22)
+        .px(7)
+        .items_center()
+        .rounded(RADIUS_SM)
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.line)
+        .cursor_pointer()
+        .hover((s) => s.bg(p.recessed).border_color(p.lineStrong))
+        .on_click((_e, clickCx) => {
+          clickCx.spawn((sCx) => this.loadModelCatalog(agent, cwd, sCx, { force: true, machine }));
+        })
+        .child(
+          div()
+            .font_family(fonts.sans)
+            .text_size(10.5)
+            .font_medium()
+            .text_color(p.inkSecondary)
+            .child(this.loadingModels ? "Syncing…" : "Refresh")
+        );
+
+      const renderModelItem = (entry) => {
+        if (entry.type === "section") {
+          return div()
+            .id(`quick-model-sec-${entry.id}`)
+            .h(24)
+            .px(10)
+            .flex()
+            .items_center()
+            .font_family(fonts.sans)
+            .text_size(10.5)
+            .font_semibold()
+            .text_color(p.inkMuted)
+            .child(entry.label);
+        }
+        return h_flex()
+          .id(`quick-model-${entry.id}`)
+          .h(30)
+          .px(10)
+          .gap(8)
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .rounded(RADIUS_SM)
+          .cursor_pointer()
+          .bg(entry.isActive ? p.recessed : p.surface)
+          .when(entry.isActive, (el) => el.border_1().border_color(p.line))
+          .hover((s) => s.bg(p.recessed))
+          .on_click((_e, clickCx) => {
+            clickCx.spawn((sCx) => this.selectModel(entry, agent, sCx));
+          })
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .min_w(0)
+              .flex_1()
+              .child(
+                div()
+                  .font_family(fonts.sans)
+                  .text_size(12)
+                  .font_medium()
+                  .text_color(p.inkPrimary)
+                  .flex_none()
+                  .child(entry.label)
+              )
+              .child(
+                div()
+                  .font_family(fonts.mono)
+                  .text_size(10)
+                  .text_color(p.inkMuted)
+                  .truncate()
+                  .child(entry.desc)
+              )
+          )
+          .when(entry.isDefault && !entry.isActive, (el) =>
+            el.child(
+              div()
+                .font_family(fonts.sans)
+                .text_size(10)
+                .font_medium()
+                .text_color(p.inkMuted)
+                .flex_none()
+                .child("Default")
+            )
+          )
+          .when(entry.isActive, (el) =>
+            el.child(
+              div()
+                .font_family(fonts.sans)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(p.instrumentGreenInk)
+                .flex_none()
+                .child("Active")
+            )
+          );
+      };
+
+      const rows = entries.length > 0
+        ? entries.map(renderModelItem)
+        : [
+            div()
+              .id("quick-model-empty")
+              .h(30)
+              .px(10)
+              .flex()
+              .items_center()
+              .font_family(fonts.sans)
+              .text_size(11.5)
+              .text_color(p.inkMuted)
+              .child("No models match filter"),
+          ];
+
       return v_flex()
         .w_full()
         .rounded(RADIUS_MD)
@@ -3507,74 +4072,83 @@ export default class AgentChat extends View {
         .overflow_hidden()
         .child(
           headerRow(
-            this.loadingModels
+            this.loadingModels && catalogModels.length <= 1
               ? "Loading models…"
-              : `Models (${presets.length})`,
+              : `Models (${catalogModels.length})`,
             "/model",
             "Open /model",
+            refreshBtn,
           ),
         )
-        .child(
-          v_flex()
-            .max_h(320)
-            .overflow_y_scrollbar()
-            .p(6)
-            .gap(2)
-            .children(
-              presets.map((m) => {
-                const isActive =
-                  Boolean(currentModel) &&
-                  (currentModel === m.id.toLowerCase() || currentModel.includes(m.id.toLowerCase()));
-                return h_flex()
-                  .id(`quick-model-${m.id}`)
-                  .h(30)
-                  .px(10)
-                  .gap(8)
-                  .flex_none()
+        .when(showFilter, (el) =>
+          el.child(
+            h_flex()
+              .id("quick-model-filter-bar")
+              .h(34)
+              .px(8)
+              .py(5)
+              .items_center()
+              .bg(p.canvas)
+              .border_b(1)
+              .border_color(p.line)
+              .child(
+                h_flex()
+                  .w_full()
+                  .h(24)
+                  .px(8)
+                  .gap(6)
                   .items_center()
-                  .justify_between()
                   .rounded(RADIUS_SM)
-                  .cursor_pointer()
-                  .bg(isActive ? p.recessed : p.surface)
-                  .when(isActive, (el) => el.border_1().border_color(p.line))
-                  .hover((s) => s.bg(p.recessed))
-                  .on_click((_e, clickCx) =>
-                    this.runCommandInTerminal(`/model ${m.id}`, clickCx, { switchView: false })
-                  )
+                  .bg(p.surface)
+                  .border_1()
+                  .border_color(p.lineStrong)
+                  .child(svg(ICON.search).size(11).flex_none().text_color(p.inkMuted))
                   .child(
-                    h_flex()
-                      .gap(8)
-                      .items_center()
+                    Input.new(this.modelFilterInput)
+                      .w_full()
                       .min_w(0)
-                      .child(
-                        div()
-                          .font_family(fonts.sans)
-                          .text_size(12)
-                          .font_medium()
-                          .text_color(p.inkPrimary)
-                          .child(m.label)
-                      )
-                      .child(
-                        div()
-                          .font_family(fonts.mono)
-                          .text_size(10)
-                          .text_color(p.inkMuted)
-                          .truncate()
-                          .child(m.desc)
-                      )
+                      .font_family(fonts.sans)
+                      .text_size(11.5)
+                      .text_color(p.inkPrimary)
                   )
-                  .when(isActive, (el) =>
-                    el.child(
-                      div()
-                        .font_family(fonts.sans)
-                        .text_size(10.5)
-                        .font_medium()
-                        .text_color(p.instrumentGreenInk)
-                        .child("Active")
-                    )
-                  );
-              })
-            )
+              )
+          )
+        )
+        .child(
+          metrics.shouldScroll === true
+            ? div()
+                .relative()
+                .w_full()
+                .h(metrics.bodyHeight)
+                .overflow_hidden()
+                .on_scroll_wheel((_e, scx) => scx.stop_propagation())
+                .child(
+                  v_flex()
+                    .id("agent-chat-model-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(this.modelScrollHandle)
+                    .pt(6)
+                    .pb(6)
+                    .pl(6)
+                    .pr(13)
+                    .gap(2)
+                    .children(rows)
+                )
+                .child(
+                  div()
+                    .absolute()
+                    .top(4)
+                    .bottom(4)
+                    .right(3)
+                    .w(8)
+                    .child(Scrollbar.vertical("agent-chat-model-list").absolute().inset_0())
+                )
+            : v_flex()
+                .w_full()
+                .p(6)
+                .gap(2)
+                .children(rows)
         );
     }
 
@@ -3805,8 +4379,8 @@ export default class AgentChat extends View {
     const bodyFont = chatFont || fonts.sans;
     const slashPopover = this.slashOpen ? this.renderSlashPopover(agent, t, mono, cx) : null;
     const quickPopover = this.activeQuickMenu ? this.renderQuickActionPopover(agent, t, mono, cx) : null;
-    const usage = this.parserState?.usage;
-    const modelShort = usage?.model ? String(usage.model) : "Model";
+    const { activeState } = this.getActiveModelInfo(agent, pane);
+    const modelShort = activeState.displayLabel || "Model";
 
     const quickKey = (id, menuName, label) => {
       const on = this.activeQuickMenu === menuName;
@@ -4047,12 +4621,17 @@ export default class AgentChat extends View {
     try {
       const { activeTab, agent, pane, space, terminal } = this.resolveCurrentContext();
       const prevKey = this.activeAgentKey;
-      this.scheduleAgentSwitch(agent, activeTab?.id || null, space?.folder || "", cx);
+      this.scheduleAgentSwitch(agent, activeTab?.id || null, space?.folder || "", cx, space?.machine || null);
       this.scheduleMarkAgentSeen(agent, terminal, cx);
       if (becameVisible && agent && prevKey === this.activeAgentKey && !this.pendingSwitchTask) {
         this.pendingSwitchTask = cx.timer.after(0, (cx) => {
           this.pendingSwitchTask = null;
-          this.refreshTranscript(cx, { forceLocate: !this.sessionPath });
+          cx.spawn((sCx) =>
+            this.loadModelCatalog(agent, space?.folder || "", sCx, {
+              machine: space?.machine || null,
+            }),
+          );
+          cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: !this.sessionPath }));
         });
       }
 

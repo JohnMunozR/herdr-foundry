@@ -9,6 +9,8 @@ import {
   toggleTabChatMode,
   buildChatDraftKey,
   buildFencedCodeMarkdown,
+  buildModelDropdownEntries,
+  buildModelSwitchCommand,
   buildScopedTextViewId,
   clampSelectionRange,
   computeBreathingDotFrame,
@@ -19,31 +21,44 @@ import {
   createChatDraftStore,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
+  decodeBase64Utf8,
   describeWorkingActivity,
   detectAgentKind,
+  detectModelProviderKind,
+  detectModelSwitchRejection,
   escapePlainTextForMarkdown,
-  groupChatItems,
   estimateChatRowHeight,
   extractFirstPromptFromTranscriptHead,
   extractMarkdownLinks,
+  extractModelFromTerminalLines,
   extractSlashCommandTerminalOutput,
   filterSlashCommands,
+  findMatchingCatalogModel,
   extractToolFilePath,
   formatMessageWithAttachments,
   formatRelativeAge,
   formatSubagentUsage,
   formatTokenCount,
   getModelPresetsForAgent,
+  groupChatItems,
   isSlashCommandMessage,
+  mergeModelCatalog,
   normalizeAttachedPaths,
   parseAgyModelsOutput,
   parseAgyUsageOutput,
   parseChatMarkdownBlocks,
+  parseClaudeAdditionalModels,
+  parseClaudeModelCatalog,
   parseInlineMarkdown,
   parseClipboardFileUris,
+  parseCodexModelsCache,
   parseNonNegativeInt,
+  parseOpenCodeModelsOutput,
+  parsePiModelsOutput,
+  parseTomlStringValue,
   planSeenLabelUpdate,
   removeAttachedPath,
+  resolveActiveModelState,
   segmentChatMarkdown,
   shouldMarkAgentSeen,
   splitCodePillLines,
@@ -616,6 +631,15 @@ test("model presets, usage summary, and resume transcript title extraction work 
   });
   assert.equal(models[1].id, "claude-opus-5-5-high");
 
+  // Piped non-TTY single-tab output also parses cleanly
+  const pipedModels = parseAgyModelsOutput(
+    "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-pro-orchestrator-neon\tOrchestrator (Neon)\n",
+  );
+  assert.deepEqual(pipedModels, [
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", desc: "gemini-4-neon-high" },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", desc: "gemini-pro-orchestrator-neon" },
+  ]);
+
   const quotas = parseAgyUsageOutput(
     "\r⠙ Fetching usage...\rQuota:\nGemini Models          Weekly Limit Remaining     59%   2026-12-08 10:10 -05\nClaude and GPT models  Weekly Limit Remaining     100%  1969-12-31 19:00 -05\n",
   );
@@ -624,6 +648,16 @@ test("model presets, usage summary, and resume transcript title extraction work 
   assert.equal(quotas[0].resetAt, "2026-12-08 10:10 -05");
   assert.equal(quotas[1].remainingPct, 100);
   assert.equal(quotas[1].resetAt, "");
+
+  const pipedQuotas = parseAgyUsageOutput(
+    "Gemini Models\tWeekly Limit Remaining\t86%\t2026-12-21T14:56:41Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n",
+  );
+  assert.equal(pipedQuotas.length, 2);
+  assert.equal(pipedQuotas[0].group, "Gemini Models");
+  assert.equal(pipedQuotas[0].window, "Weekly Limit Remaining");
+  assert.equal(pipedQuotas[0].remainingPct, 86);
+  assert.equal(pipedQuotas[0].resetAt, "2026-12-21T14:56:41Z");
+  assert.equal(pipedQuotas[1].resetAt, "");
 
   // Composer grows cleanly 1 -> 2 -> 3 lines max and caps at 3 lines
   const h1 = computeComposerHeight("hi", 720, 14, 3);
@@ -1554,11 +1588,248 @@ test("regression: mods/agent-chat/main.js isolates composer drafts per chat with
     assert.equal(src.includes(needle), true, `expected ${needle} in mods/agent-chat/main.js`);
   }
 
-  const switchIdx = src.indexOf("scheduleAgentSwitch(agent, tabId, spaceFolder, cx)");
+  const switchIdx = src.indexOf("scheduleAgentSwitch(");
   const timerIdx = src.indexOf("this.pendingSwitchTask = cx.timer.after(0", switchIdx);
   assert.ok(switchIdx !== -1 && timerIdx > switchIdx);
   const syncSwitchBody = src.slice(switchIdx, timerIdx);
   assert.equal(syncSwitchBody.includes("set_value"), false);
   assert.equal(syncSwitchBody.includes("setComposerValueSilently"), false);
   assert.equal(syncSwitchBody.includes("restoreComposerDraft"), false);
+});
+
+// ---------------------------------------------------------------------------
+// Multi-Agent Model Discovery, Default Resolution, & Dropdown Formatting
+// ---------------------------------------------------------------------------
+
+test("detectModelProviderKind identifies all providers while keeping detectAgentKind unchanged", () => {
+  assert.equal(detectModelProviderKind({ app: "claude-code" }), "claude");
+  assert.equal(detectModelProviderKind({ app: "agy" }), "agy");
+  assert.equal(detectModelProviderKind({ program: { name: "Antigravity CLI" } }), "agy");
+  assert.equal(detectModelProviderKind({ app: "codex" }), "codex");
+  assert.equal(detectModelProviderKind({ program: { key: "opencode" } }), "opencode");
+  assert.equal(detectModelProviderKind({ app: "gemini" }), "gemini");
+  assert.equal(detectModelProviderKind({ app: "pi" }), "pi");
+  assert.equal(detectModelProviderKind({ app: "api-bot" }), "other");
+  assert.equal(detectAgentKind({ app: "codex" }), "other");
+});
+
+test("decodeBase64Utf8 and parseClaudeModelCatalog parse full 13-model catalog and global default", () => {
+  const doc = {
+    version: 3901,
+    surfaces: {
+      cc: {
+        model_selector_state: [{ id: "cc", model: "claude-opus-5-5" }],
+        model_selector_config: [
+          {
+            id: "cc",
+            models: [
+              { id: "claude-opus-5-5", name: "Opus 5.5", short_name: "Opus", section: "main", description: "Complex work" },
+              { id: "claude-sonnet-5-5", name: "Sonnet 5.5", short_name: "Sonnet", section: "main", description: "Fast" },
+              { id: "claude-opus-5", name: "Opus 5", short_name: "Opus", section: "overflow" },
+              { id: "claude-haiku-4-5-20251001", name: "Haiku 4.5", short_name: "Haiku", section: "overflow" },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const b64 = Buffer.from(JSON.stringify(doc), "utf8").toString("base64");
+  assert.equal(decodeBase64Utf8(b64), JSON.stringify(doc));
+
+  const parsed = parseClaudeModelCatalog(JSON.stringify({ fetchedAt: 123456, documentBytes: b64 }));
+  assert.equal(parsed.defaultModel, "claude-opus-5-5");
+  assert.equal(parsed.version, 3901);
+  assert.equal(parsed.fetchedAt, 123456);
+  assert.equal(parsed.models.length, 4);
+  assert.equal(parsed.models[0].section, "Recommended");
+  assert.equal(parsed.models[2].section, "More models");
+  assert.equal(parsed.models[3].label, "Haiku 4.5");
+
+  assert.deepEqual(parseClaudeModelCatalog("{bad json"), { models: [], defaultModel: "", fetchedAt: 0, version: 0 });
+  assert.deepEqual(
+    parseClaudeAdditionalModels({ additionalModelOptionsCache: ["custom-claude-1", { id: "custom-2", name: "Custom 2" }] }),
+    [
+      { id: "custom-claude-1", label: "custom-claude-1", desc: "custom-claude-1", section: "Custom" },
+      { id: "custom-2", label: "Custom 2", desc: "custom-2", section: "Custom" },
+    ],
+  );
+});
+
+test("multi-provider parsers handle opencode, pi, codex TOML, and codex models cache", () => {
+  const oc = parseOpenCodeModelsOutput("Warning: ignored\nanthropic/claude-opus-5-5\nopencode-go/glm-5.1\n");
+  assert.deepEqual(oc, [
+    { id: "anthropic/claude-opus-5-5", label: "claude-opus-5-5", desc: "anthropic/claude-opus-5-5", section: "anthropic" },
+    { id: "opencode-go/glm-5.1", label: "glm-5.1", desc: "opencode-go/glm-5.1", section: "opencode-go" },
+  ]);
+
+  const piModels = parsePiModelsOutput(
+    "Warning: No models available.\nprovider  model\nanthropic  claude-sonnet-5-5  200k\nopenai\tgpt-5.4\tFlagship\nopenai/gpt-5.4\n",
+  );
+  assert.deepEqual(piModels, [
+    { id: "anthropic/claude-sonnet-5-5", label: "claude-sonnet-5-5", desc: "200k", section: "anthropic" },
+    { id: "openai/gpt-5.4", label: "gpt-5.4", desc: "Flagship", section: "openai" },
+  ]);
+
+  const toml = [
+    '# top comment',
+    'model = "gpt-5.4" # inline comment',
+    '[features]',
+    'model = "ignored-in-section"',
+  ].join("\n");
+  assert.equal(parseTomlStringValue(toml, "model"), "gpt-5.4");
+  assert.equal(parseTomlStringValue("[features]\nmodel = 'gpt-5'\n", "model"), "");
+
+  assert.deepEqual(
+    parseCodexModelsCache({
+      models: [
+        { slug: "gpt-5.4", display_name: "GPT-5.4", description: "Flagship" },
+        { slug: "hidden-m", supported_in_api: false },
+      ],
+    }),
+    [{ id: "gpt-5.4", label: "GPT-5.4", desc: "Flagship", section: "Recommended" }],
+  );
+});
+
+test("findMatchingCatalogModel avoids substring collisions and extractModelFromTerminalLines scans bottom-up", () => {
+  const catalog = [
+    { id: "claude-opus-5-5", label: "Opus 5.5", shortName: "Opus", section: "Recommended" },
+    { id: "claude-sonnet-5-5", label: "Sonnet 5.5", shortName: "Sonnet", section: "Recommended" },
+    { id: "claude-opus-5", label: "Opus 5", shortName: "Opus", section: "More models" },
+    { id: "claude-opus-4-6", label: "Opus 4.6", shortName: "Opus", section: "More models" },
+    { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", section: "Recommended" },
+  ];
+
+  // Exact match wins; never collides claude-opus-5-5 with claude-opus-5
+  assert.equal(findMatchingCatalogModel("claude-opus-5-5", catalog)?.id, "claude-opus-5-5");
+  assert.equal(findMatchingCatalogModel("claude-opus-5", catalog)?.id, "claude-opus-5");
+  assert.equal(findMatchingCatalogModel("Orchestrator (Neon)", catalog)?.id, "gemini-pro-orchestrator-neon");
+  assert.equal(findMatchingCatalogModel("default", catalog, { defaultModelId: "claude-sonnet-5-5" })?.id, "claude-sonnet-5-5");
+  assert.equal(findMatchingCatalogModel("sonnet", catalog)?.id, "claude-sonnet-5-5");
+  assert.equal(findMatchingCatalogModel("claude-opus-4-6-20260101", catalog)?.id, "claude-opus-4-6");
+
+  // Terminal extraction picks newest confirmation over older startup banner
+  const lines = [
+    "  Opus 5.5 · Claude Max",
+    "  > /model claude-sonnet-5-5",
+    "  Set model to Sonnet 5.5 (claude-sonnet-5-5)",
+  ];
+  assert.equal(extractModelFromTerminalLines(lines, "claude", catalog), "claude-sonnet-5-5");
+  assert.equal(extractModelFromTerminalLines(["  │ Orchestrator (Neon) │"], "agy", catalog), "gemini-pro-orchestrator-neon");
+  assert.equal(extractModelFromTerminalLines(["  model: gpt-5.4"], "codex", []), "gpt-5.4");
+
+  // Echoed prompt lines and model-error lines never override actual active banner model
+  const rejectedScreen = [
+    "  Claude Code v2.1.337",
+    "  Opus 5.5 · API Usage Billing",
+    "❯ /model claude-sonnet-5-5",
+    "  ⎿  Unable to validate model: OAuth refresh token is no longer valid; run /login to re-authenticate",
+  ];
+  assert.equal(extractModelFromTerminalLines(rejectedScreen, "claude", catalog), "claude-opus-5-5");
+  assert.equal(
+    extractModelFromTerminalLines(
+      [
+        "  Opus 5.5 · API Usage Billing",
+        '❯ <hc from="t2n">/model claude-sonnet-5-5</hc>',
+        "  Login expired · Please run /login",
+      ],
+      "claude",
+      catalog,
+    ),
+    "claude-opus-5-5",
+  );
+  assert.equal(
+    extractModelFromTerminalLines(
+      [
+        "  Opus 5.5 · API Usage Billing",
+        "❯ /model claude-sonnet-5-5",
+        "  ⎿  Set model to Sonnet 5.5 (claude-sonnet-5-5)",
+      ],
+      "claude",
+      catalog,
+    ),
+    "claude-sonnet-5-5",
+  );
+
+  // Explicit rejection detector identifies `/model` errors and clears on confirmation
+  assert.equal(
+    detectModelSwitchRejection(rejectedScreen),
+    "Unable to validate model: OAuth refresh token is no longer valid; run /login to re-authenticate",
+  );
+  assert.equal(
+    detectModelSwitchRejection([
+      "❯ /model claude-sonnet-5-5",
+      "  ⎿  Set model to Sonnet 5.5 (claude-sonnet-5-5)",
+    ]),
+    "",
+  );
+  assert.equal(detectModelSwitchRejection(["  Claude Code v2.1.337", "  Opus 5.5 · API Usage Billing"]), "");
+});
+
+test("resolveActiveModelState and buildModelDropdownEntries isolate pre-interaction selection, default display, and sections", () => {
+  const catalog = mergeModelCatalog(
+    [
+      { id: "claude-opus-5-5", label: "Opus 5.5", desc: "Complex work", section: "Recommended" },
+      { id: "claude-sonnet-5-5", label: "Sonnet 5.5", desc: "Efficient", section: "Recommended" },
+      { id: "claude-opus-5", label: "Opus 5", desc: "claude-opus-5", section: "More models" },
+    ],
+    getModelPresetsForAgent("claude"),
+    { defaultModelId: "claude-opus-5-5" },
+  );
+
+  // Brand new chat shows configured default
+  const initial = resolveActiveModelState({ defaultModel: "claude-opus-5-5", catalogModels: catalog });
+  assert.equal(initial.id, "claude-opus-5-5");
+  assert.equal(initial.displayLabel, "Opus 5.5");
+  assert.equal(initial.source, "default");
+
+  // Pre-interaction selection overrides default immediately
+  const overridden = resolveActiveModelState({
+    override: { id: "claude-sonnet-5-5", label: "Sonnet 5.5", assistantTurnsAtSelection: 0 },
+    defaultModel: "claude-opus-5-5",
+    catalogModels: catalog,
+  });
+  assert.equal(overridden.id, "claude-sonnet-5-5");
+  assert.equal(overridden.displayLabel, "Sonnet 5.5");
+  assert.equal(overridden.source, "selected");
+
+  // Once a newer assistant turn arrives in transcript, transcript wins
+  const postTurn = resolveActiveModelState({
+    override: { id: "claude-sonnet-5-5", label: "Sonnet 5.5", assistantTurnsAtSelection: 0 },
+    transcriptModel: "claude-opus-5-5",
+    assistantTurns: 1,
+    defaultModel: "claude-opus-5-5",
+    catalogModels: catalog,
+  });
+  assert.equal(postTurn.id, "claude-opus-5-5");
+  assert.equal(postTurn.source, "transcript");
+
+  // Dropdown highlights ONLY exact active model (no claude-opus-5 collision) + section headers
+  const entries = buildModelDropdownEntries(catalog, {
+    activeModelId: "claude-opus-5-5",
+    defaultModelId: "claude-opus-5-5",
+  });
+  assert.deepEqual(
+    entries.map((e) => ({ type: e.type, id: e.id, isActive: e.isActive, isDefault: e.isDefault })),
+    [
+      { type: "section", id: "sec-recommended", isActive: undefined, isDefault: undefined },
+      { type: "model", id: "claude-opus-5-5", isActive: true, isDefault: true },
+      { type: "model", id: "claude-sonnet-5-5", isActive: false, isDefault: false },
+      { type: "section", id: "sec-more-models", isActive: undefined, isDefault: undefined },
+      { type: "model", id: "claude-opus-5", isActive: false, isDefault: false },
+    ],
+  );
+
+  // Filter matches multi-token query cleanly
+  const filtered = buildModelDropdownEntries(catalog, {
+    query: "opus 5-5",
+    activeModelId: "claude-opus-5-5",
+    defaultModelId: "claude-opus-5-5",
+  });
+  assert.deepEqual(
+    filtered.map((e) => e.id),
+    ["claude-opus-5-5"],
+  );
+
+  assert.equal(buildModelSwitchCommand("claude", "claude-sonnet-5-5"), "/model claude-sonnet-5-5");
+  assert.equal(buildModelSwitchCommand("claude", "   "), "");
 });

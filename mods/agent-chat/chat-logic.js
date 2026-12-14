@@ -84,6 +84,33 @@ export function detectAgentKind(agent) {
   return "other";
 }
 
+/**
+ * Identify the specific agent CLI provider for model discovery & formatting.
+ * Keeps `detectAgentKind` backward-compatible ("claude" | "agy" | "other") while
+ * distinguishing codex, opencode, gemini, and pi.
+ */
+export function detectModelProviderKind(agent) {
+  const raw = [
+    agent?.app,
+    agent?.program?.key,
+    agent?.program?.id,
+    agent?.program?.name,
+    agent?.name,
+    agent?.command,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+
+  if (raw.includes("claude")) return "claude";
+  if (raw.includes("antigravity") || /\bagy\b/.test(raw)) return "agy";
+  if (raw.includes("codex")) return "codex";
+  if (raw.includes("opencode")) return "opencode";
+  if (raw.includes("gemini")) return "gemini";
+  if (/\bpi\b/.test(raw) || raw.includes("pi-coding-agent")) return "pi";
+  return "other";
+}
+
 export function agentDisplayName(agent) {
   if (!agent) return "Agent";
   const kind = detectAgentKind(agent);
@@ -1678,17 +1705,34 @@ export function extractSlashCommandTerminalOutput(beforeLines = [], afterLines =
 
 export const AGENT_MODEL_PRESETS = Object.freeze({
   claude: [
-    { id: "sonnet", label: "Claude Sonnet", desc: "Balanced speed & coding quality" },
-    { id: "opus", label: "Claude Opus", desc: "Deepest reasoning for complex tasks" },
-    { id: "haiku", label: "Claude Haiku", desc: "Fast & lightweight responses" },
-    { id: "default", label: "Default", desc: "Use Claude Code configured default" },
+    { id: "sonnet", label: "Claude Sonnet", desc: "Balanced speed & coding quality", section: "Recommended" },
+    { id: "opus", label: "Claude Opus", desc: "Deepest reasoning for complex tasks", section: "Recommended" },
+    { id: "haiku", label: "Claude Haiku", desc: "Fast & lightweight responses", section: "Recommended" },
+    { id: "default", label: "Default", desc: "Use Claude Code configured default", section: "Recommended" },
   ],
   agy: [
-    { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)", desc: "Balanced reasoning & speed" },
-    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", desc: "Deep reasoning & architecture" },
-    { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)", desc: "Fast iteration & quick edits" },
-    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", desc: "Anthropic Sonnet via Antigravity" },
-    { id: "claude-opus-4-6", label: "Claude Opus 4.6", desc: "Anthropic Opus via Antigravity" },
+    { id: "gemini-4-neon-medium", label: "Gemini 4 Neon (Medium)", desc: "Balanced reasoning & speed", section: "Recommended" },
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", desc: "Deep reasoning & architecture", section: "Recommended" },
+    { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)", desc: "Fast iteration & quick edits", section: "Recommended" },
+    { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", desc: "Anthropic Sonnet via Antigravity", section: "Recommended" },
+    { id: "claude-opus-4-6", label: "Claude Opus 4.6", desc: "Anthropic Opus via Antigravity", section: "Recommended" },
+  ],
+  codex: [
+    { id: "gpt-5.4", label: "GPT-5.4", desc: "Balanced flagship coding model", section: "Recommended" },
+    { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", desc: "Agentic coding specialist", section: "Recommended" },
+    { id: "gpt-5.4-mini", label: "GPT-5.4 Mini", desc: "Fast, lightweight coding turns", section: "Recommended" },
+    { id: "o4-mini", label: "o4-mini", desc: "Compact reasoning model", section: "More models" },
+  ],
+  opencode: [
+    { id: "default", label: "Default", desc: "OpenCode configured default model", section: "Recommended" },
+  ],
+  gemini: [
+    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", desc: "Deep reasoning & complex coding", section: "Recommended" },
+    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", desc: "Fast everyday coding & edits", section: "Recommended" },
+    { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash Lite", desc: "Lightweight quick tasks", section: "More models" },
+  ],
+  pi: [
+    { id: "default", label: "Default", desc: "Pi configured default model", section: "Recommended" },
   ],
   other: [
     { id: "default", label: "Default", desc: "Agent default model" },
@@ -1808,7 +1852,7 @@ export function parseAgyModelsOutput(raw) {
     const afterCr = rawLine.includes("\r") ? rawLine.slice(rawLine.lastIndexOf("\r") + 1) : rawLine;
     const line = afterCr.trim();
     if (!line || /^fetching\b/i.test(line) || /^available\b/i.test(line)) continue;
-    const m = /^([a-zA-Z0-9._:-]+)\s{2,}(.+)$/.exec(line);
+    const m = /^([a-zA-Z0-9._:-]+)(?:\t+|\s{2,})(.+)$/.exec(line);
     if (!m) continue;
     const id = m[1].trim();
     const label = m[2].trim();
@@ -1830,7 +1874,7 @@ export function parseAgyUsageOutput(raw) {
     const afterCr = rawLine.includes("\r") ? rawLine.slice(rawLine.lastIndexOf("\r") + 1) : rawLine;
     const line = afterCr.trim();
     if (!line || /^fetching\b/i.test(line) || /^quota:?$/i.test(line)) continue;
-    const m = /^(.+?)\s{2,}(.+?)\s{2,}(\d+)%(?:\s{2,}(.+))?$/.exec(line);
+    const m = /^(.+?)(?:\t+|\s{2,})(.+?)(?:\t+|\s{2,})(\d+)%(?:(?:\t+|\s{2,})(.+))?$/.exec(line);
     if (!m) continue;
     const group = m[1].trim();
     const windowLabel = m[2].trim();
@@ -2103,4 +2147,627 @@ export function createChatDraftStore({ maxEntries = 64 } = {}) {
       return entries.size;
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Agent Model Discovery, Default Resolution, & Dropdown Formatting
+// ---------------------------------------------------------------------------
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_LOOKUP = (() => {
+  const table = new Int16Array(256).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+    table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+/**
+ * Pure ES2022 base64-to-UTF-8 decoder (zero Node Buffer / atob dependency).
+ */
+export function decodeBase64Utf8(b64) {
+  if (typeof b64 !== "string" || !b64) return "";
+  const clean = b64.replace(/\s+/g, "");
+  if (!clean) return "";
+  const bytes = [];
+  let buf = 0;
+  let bits = 0;
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean.charCodeAt(i);
+    if (ch === 61) break; // '=' padding
+    const val = ch < 256 ? BASE64_LOOKUP[ch] : -1;
+    if (val < 0) continue;
+    buf = (buf << 6) | val;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buf >> bits) & 0xff);
+    }
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; ) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      i += 1;
+    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+      const b1 = bytes[i + 1];
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      i += 2;
+    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+      i += 3;
+    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      const adj = cp - 0x10000;
+      out += String.fromCharCode(0xd800 + (adj >> 10), 0xdc00 + (adj & 0x3ff));
+      i += 4;
+    } else {
+      out += "\uFFFD";
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse Claude Code's `~/.claude/cache/model-catalog/published-*.json` payload.
+ */
+export function parseClaudeModelCatalog(rawJson) {
+  const empty = { models: [], defaultModel: "", fetchedAt: 0, version: 0 };
+  if (!rawJson) return empty;
+  let wrapper;
+  try {
+    wrapper = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    return empty;
+  }
+  if (!wrapper || typeof wrapper !== "object") return empty;
+
+  let doc = wrapper;
+  if (typeof wrapper.documentBytes === "string" && wrapper.documentBytes.trim()) {
+    try {
+      doc = JSON.parse(decodeBase64Utf8(wrapper.documentBytes));
+    } catch {
+      return empty;
+    }
+  }
+  if (!doc || typeof doc !== "object") return empty;
+
+  const cc = doc.surfaces?.cc && typeof doc.surfaces.cc === "object" ? doc.surfaces.cc : doc;
+  const configs = Array.isArray(cc.model_selector_config) ? cc.model_selector_config : [];
+  const cfg = configs.find((c) => c?.id === "cc") || configs[0] || null;
+  const rawModels = Array.isArray(cfg?.models) ? cfg.models : [];
+
+  const models = [];
+  const seen = new Set();
+  for (const m of rawModels) {
+    if (!m || typeof m !== "object") continue;
+    const id = typeof m.id === "string" ? m.id.trim() : "";
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    models.push({
+      id,
+      label: String(m.name || id).trim() || id,
+      desc: String(m.description || id).trim() || id,
+      section: m.section === "overflow" ? "More models" : "Recommended",
+      shortName: typeof m.short_name === "string" ? m.short_name.trim() : "",
+      defaultEffort: typeof m.runtime?.default_effort === "string" ? m.runtime.default_effort.trim() : "",
+    });
+  }
+
+  const states = Array.isArray(cc.model_selector_state) ? cc.model_selector_state : [];
+  const st = states.find((s) => s?.id === "cc") || states[0] || null;
+  const defaultModel = typeof st?.model === "string" ? st.model.trim() : "";
+
+  return {
+    models,
+    defaultModel,
+    fetchedAt: Number(wrapper.fetchedAt) || 0,
+    version: Number(doc.version) || Number(wrapper.version) || 0,
+  };
+}
+
+/**
+ * Parse extra custom model options cached in `~/.claude.json` (`additionalModelOptionsCache`).
+ */
+export function parseClaudeAdditionalModels(rawJson) {
+  if (!rawJson) return [];
+  let data;
+  try {
+    data = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    return [];
+  }
+  const arr = Array.isArray(data?.additionalModelOptionsCache) ? data.additionalModelOptionsCache : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    let id = "";
+    let label = "";
+    let desc = "";
+    if (typeof item === "string") {
+      id = item.trim();
+      label = id;
+    } else if (item && typeof item === "object") {
+      id = String(item.id || item.model || item.value || "").trim();
+      label = String(item.label || item.name || id).trim();
+      desc = String(item.description || item.desc || "").trim();
+    }
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id, label: label || id, desc: desc || id, section: "Custom" });
+  }
+  return out;
+}
+
+/**
+ * Parse `opencode models` stdout (`provider/model-id`) into structured entries.
+ */
+export function parseOpenCodeModelsOutput(raw) {
+  const text = stripAnsi(raw);
+  const out = [];
+  const seen = new Set();
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || /^(?:warning|error|available|fetching)\b/i.test(line)) continue;
+    const m = /^([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._:/-]+)(?:\s{2,}(.+))?$/.exec(line);
+    if (!m) continue;
+    const provider = m[1].trim();
+    const modelName = m[2].trim();
+    const fullId = `${provider}/${modelName}`;
+    const key = fullId.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      id: fullId,
+      label: modelName,
+      desc: (m[3] || "").trim() || fullId,
+      section: provider,
+    });
+  }
+  return out;
+}
+
+/**
+ * Parse `pi --list-models` stdout (skipping login/warning/header lines) into structured entries.
+ */
+export function parsePiModelsOutput(raw) {
+  const text = stripAnsi(raw);
+  const out = [];
+  const seen = new Set();
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (
+      !line ||
+      /^(?:warning:|error:|no models\b|use \/login\b|see:\b|\/|[-=]{3,})/i.test(line) ||
+      /^(?:provider\s+model|model\s+id)/i.test(line)
+    ) {
+      continue;
+    }
+    const slashMatch = /^([a-zA-Z0-9._-]+)\/([a-zA-Z0-9._:/-]+)(?:\s{2,}(.+))?$/.exec(line);
+    if (slashMatch) {
+      const provider = slashMatch[1].trim();
+      const modelId = slashMatch[2].trim();
+      const id = `${provider}/${modelId}`;
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id, label: modelId, desc: (slashMatch[3] || "").trim() || id, section: provider });
+      continue;
+    }
+    const parts = line.split(/(?:\t+|\s{2,})/).map((s) => s.trim()).filter(Boolean);
+    if (parts.length >= 2 && /^[a-zA-Z0-9._-]+$/.test(parts[0]) && /^[a-zA-Z0-9._:/-]+$/.test(parts[1])) {
+      const provider = parts[0];
+      const modelId = parts[1];
+      const id = `${provider}/${modelId}`;
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id, label: modelId, desc: parts[2] || id, section: provider });
+    }
+  }
+  return out;
+}
+
+/**
+ * Read a top-level quoted string value from TOML (stops before the first `[section]`).
+ */
+export function parseTomlStringValue(rawToml, key) {
+  if (typeof rawToml !== "string" || !rawToml || typeof key !== "string" || !key) return "";
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const keyRe = new RegExp(`^\\s*${escapedKey}\\s*=\\s*(.+)$`);
+  for (const rawLine of rawToml.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("[")) break;
+    const m = keyRe.exec(rawLine);
+    if (!m) continue;
+    const rhs = m[1].trim();
+    if (rhs.startsWith('"')) {
+      const dq = /^"((?:[^"\\]|\\.)*)"(?:\s*(?:#.*)?)?$/.exec(rhs);
+      if (dq) {
+        return dq[1].replace(/\\(["\\])/g, "$1").trim();
+      }
+    } else if (rhs.startsWith("'")) {
+      const sq = /^'([^']*)'(?:\s*(?:#.*)?)?$/.exec(rhs);
+      if (sq) {
+        return sq[1].trim();
+      }
+    }
+  }
+  return "";
+}
+
+/**
+ * Parse `~/.codex/models_cache.json` into catalog model entries.
+ */
+export function parseCodexModelsCache(rawJson) {
+  if (!rawJson) return [];
+  let data;
+  try {
+    data = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    return [];
+  }
+  const list = Array.isArray(data?.models) ? data.models : Array.isArray(data) ? data : [];
+  const out = [];
+  const seen = new Set();
+  for (const m of list) {
+    if (!m || typeof m !== "object") continue;
+    if (m.supported_in_api === false || m.visibility === "hide") continue;
+    const id = String(m.slug || m.id || m.model || "").trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = String(m.display_name || m.name || id).trim() || id;
+    const desc = String(m.description || id).trim() || id;
+    out.push({ id, label, desc, section: "Recommended" });
+  }
+  return out;
+}
+
+/**
+ * Find the single best matching model entry in `catalogModels` without substring collisions.
+ */
+export function findMatchingCatalogModel(rawModel, catalogModels = [], { defaultModelId = "" } = {}, depth = 0) {
+  const list = Array.isArray(catalogModels) ? catalogModels : [];
+  const raw = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (!raw || list.length === 0) return null;
+  const lower = raw.toLowerCase();
+
+  // 1. Exact case-insensitive ID match
+  const byId = list.find((m) => String(m?.id || "").trim().toLowerCase() === lower);
+  if (byId) return byId;
+
+  // 2. Exact case-insensitive label match
+  const byLabel = list.find((m) => String(m?.label || "").trim().toLowerCase() === lower);
+  if (byLabel) return byLabel;
+
+  // 3. Explicit "default" alias resolves via defaultModelId (once)
+  if (lower === "default" && depth === 0 && typeof defaultModelId === "string" && defaultModelId.trim()) {
+    const resolved = findMatchingCatalogModel(defaultModelId.trim(), list, { defaultModelId: "" }, 1);
+    if (resolved) return resolved;
+  }
+
+  // 4. Exact case-insensitive shortName or family alias (e.g. "opus", "sonnet", "haiku", "fable")
+  const byShort = list.find((m) => {
+    const sn = String(m?.shortName || "").trim().toLowerCase();
+    return Boolean(sn) && sn === lower;
+  });
+  if (byShort) return byShort;
+
+  if (/^(?:opus|sonnet|haiku|fable)$/.test(lower)) {
+    const byFamily = list.find((m) => {
+      const idLow = String(m?.id || "").trim().toLowerCase();
+      const lblLow = String(m?.label || "").trim().toLowerCase();
+      return (
+        idLow.includes(`-${lower}-`) ||
+        idLow.startsWith(`${lower}-`) ||
+        lblLow === lower ||
+        lblLow.startsWith(`${lower} `)
+      );
+    });
+    if (byFamily) return byFamily;
+  }
+
+  // 5. Normalized trailing date-suffix match (e.g. claude-opus-4-6-20260101 <-> claude-opus-4-6)
+  const stripDate = (s) => s.replace(/-\d{8}$/, "");
+  const strippedRaw = stripDate(lower);
+  const byStripped = list.find((m) => {
+    const idLow = String(m?.id || "").trim().toLowerCase();
+    if (!idLow) return false;
+    return stripDate(idLow) === strippedRaw;
+  });
+  return byStripped || null;
+}
+
+/**
+ * Scan terminal screen lines bottom-up for explicit `/model` confirmations or active model indicators.
+ */
+export function extractModelFromTerminalLines(lines, _providerKind = "other", catalogModels = []) {
+  const rawList = Array.isArray(lines)
+    ? lines
+    : typeof lines === "string"
+      ? lines.split(/\r?\n/)
+      : [];
+  if (rawList.length === 0) return "";
+
+  const cleanLines = rawList.map((l) => stripAnsi(l).trim()).filter(Boolean);
+  const catalog = Array.isArray(catalogModels) ? catalogModels : [];
+
+  const sortedByIdLen = [...catalog].sort(
+    (a, b) => String(b?.id || "").length - String(a?.id || "").length,
+  );
+  const sortedByLabelLen = [...catalog].sort(
+    (a, b) => String(b?.label || "").length - String(a?.label || "").length,
+  );
+
+  for (let i = cleanLines.length - 1; i >= 0; i -= 1) {
+    const line = cleanLines[i];
+    if (/^[❯›>]\s/.test(line) || /^\/model\b/i.test(line)) continue;
+    if (
+      /\b(?:unable to validate model|invalid model|unknown model|model\b[^.\n]*\bnot found|failed to (?:set|switch|change) model|unsupported model|cannot (?:set|switch|use) model)\b/i.test(
+        line,
+      )
+    ) {
+      continue;
+    }
+    const parenId = /\(([a-zA-Z0-9._:/-]+)\)\s*$/.exec(line);
+    const cmdMatch =
+      /^(?:.*?\b)?(?:set|switched|changed)\s+model\s+to\s+(.+?)\s*$/i.exec(line) ||
+      /^(?:.*?\b)?(?:current|active|using)\s+model\s*:\s*(.+?)\s*$/i.exec(line) ||
+      /^model\s*:\s*([a-zA-Z0-9._:/-]+)\s*(?:$|·|\|)/i.exec(line);
+    if (cmdMatch) {
+      const candidate = (parenId?.[1] || cmdMatch[1] || "").trim().replace(/^["'`]|["'`]$/g, "");
+      if (candidate) {
+        const matched = findMatchingCatalogModel(candidate, catalog);
+        return matched ? matched.id : candidate;
+      }
+    }
+
+    for (const m of sortedByIdLen) {
+      const id = String(m?.id || "").trim();
+      if (!id || id.length < 4 || id.toLowerCase() === "default") continue;
+      const idx = line.toLowerCase().indexOf(id.toLowerCase());
+      if (idx < 0) continue;
+      const before = idx === 0 ? " " : line[idx - 1];
+      const after = idx + id.length >= line.length ? " " : line[idx + id.length];
+      if (!/[a-zA-Z0-9_-]/.test(before) && !/[a-zA-Z0-9_-]/.test(after)) {
+        return id;
+      }
+    }
+
+    for (const m of sortedByLabelLen) {
+      const lbl = String(m?.label || "").trim();
+      if (!lbl || lbl.length < 4 || lbl.toLowerCase() === "default") continue;
+      const idx = line.toLowerCase().indexOf(lbl.toLowerCase());
+      if (idx < 0) continue;
+      const before = idx === 0 ? " " : line[idx - 1];
+      const after = idx + lbl.length >= line.length ? " " : line[idx + lbl.length];
+      if (/^[\s│|(\[·•]/.test(before) && /^[\s·|│)\],.]/.test(after)) {
+        return m.id;
+      }
+    }
+  }
+  return "";
+}
+
+/**
+ * Inspect terminal screen lines after the latest `/model` command for an explicit rejection/error.
+ * Returns the cleaned error message or `""` when confirmed or absent.
+ */
+export function detectModelSwitchRejection(lines) {
+  const rawList = Array.isArray(lines)
+    ? lines
+    : typeof lines === "string"
+      ? lines.split(/\r?\n/)
+      : [];
+  if (rawList.length === 0) return "";
+
+  const cleanLines = rawList.map((l) => stripAnsi(l).trim()).filter(Boolean);
+  let cmdIdx = -1;
+  for (let i = cleanLines.length - 1; i >= 0; i -= 1) {
+    if (/^(?:[❯›>]\s*)?(?:<hc\b[^>]*>)?\s*\/model(?:\s|$)/i.test(cleanLines[i])) {
+      cmdIdx = i;
+      break;
+    }
+  }
+  if (cmdIdx < 0) return "";
+
+  const limit = Math.min(cleanLines.length, cmdIdx + 7);
+  for (let i = cmdIdx + 1; i < limit; i += 1) {
+    const line = cleanLines[i];
+    if (/^[─━═]{4,}$/.test(line) || /^[❯›>](?:\s|$)/.test(line)) break;
+    if (/\b(?:set|switched|changed)\s+model\s+to\b/i.test(line) || /\bmodel\s+(?:set|switched|changed)\s+to\b/i.test(line)) {
+      return "";
+    }
+    if (
+      /\b(?:unable to validate model|invalid model|unknown model|model\b[^.\n]*\bnot found|failed to (?:set|switch|change) model|unsupported model|cannot (?:set|switch|use) model|login expired|not logged in)\b/i.test(
+        line,
+      )
+    ) {
+      return line.replace(/^[⎿∷│•·\-–—\s]+/, "").trim();
+    }
+  }
+  return "";
+}
+
+/**
+ * Merge primary discovered models, fallback presets, extra custom models, and active/default models.
+ */
+export function mergeModelCatalog(
+  primaryModels = [],
+  fallbackModels = [],
+  { extraModels = [], activeModelId = "", defaultModelId = "" } = {},
+) {
+  const base = Array.isArray(primaryModels) && primaryModels.length > 0
+    ? primaryModels
+    : Array.isArray(fallbackModels)
+      ? fallbackModels
+      : [];
+  const extras = Array.isArray(extraModels) ? extraModels : [];
+  const merged = [];
+  const seen = new Set();
+
+  for (const m of [...base, ...extras]) {
+    if (!m || typeof m !== "object") continue;
+    const id = typeof m.id === "string" ? m.id.trim() : "";
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ ...m, id });
+  }
+
+  for (const rawCandidate of [defaultModelId, activeModelId]) {
+    const id = typeof rawCandidate === "string" ? rawCandidate.trim() : "";
+    if (!id || id.toLowerCase() === "default") continue;
+    if (!findMatchingCatalogModel(id, merged, { defaultModelId })) {
+      const key = id.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.unshift({
+          id,
+          label: id,
+          desc: "Current model",
+          section: "Current",
+        });
+      }
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Resolve the effective active model and human-friendly display label for a chat.
+ */
+export function resolveActiveModelState({
+  override = null,
+  transcriptModel = "",
+  assistantTurns = 0,
+  terminalModel = "",
+  defaultModel = "",
+  catalogModels = [],
+} = {}) {
+  const cleanTranscript = typeof transcriptModel === "string" ? transcriptModel.trim() : "";
+  const cleanTerminal = typeof terminalModel === "string" ? terminalModel.trim() : "";
+  const cleanDefault = typeof defaultModel === "string" ? defaultModel.trim() : "";
+  const list = Array.isArray(catalogModels) ? catalogModels : [];
+
+  let rawId = "";
+  let source = "none";
+
+  const overrideId = typeof override?.id === "string" ? override.id.trim() : "";
+  const overrideTurns = Number(override?.assistantTurnsAtSelection) || 0;
+  if (overrideId && (!cleanTranscript || assistantTurns <= overrideTurns)) {
+    rawId = overrideId;
+    source = "selected";
+  } else if (cleanTranscript) {
+    rawId = cleanTranscript;
+    source = "transcript";
+  } else if (cleanTerminal) {
+    rawId = cleanTerminal;
+    source = "terminal";
+  } else if (cleanDefault) {
+    rawId = cleanDefault;
+    source = "default";
+  } else if (list.length > 0 && list[0]?.id) {
+    rawId = String(list[0].id).trim();
+    source = "catalog-fallback";
+  }
+
+  const matchedModel = findMatchingCatalogModel(rawId, list, { defaultModelId: cleanDefault });
+  const id = matchedModel?.id || rawId || "";
+  const displayLabel = matchedModel?.label || (overrideId && source === "selected" ? override?.label : "") || rawId || "Model";
+
+  return {
+    rawId,
+    id,
+    displayLabel,
+    matchedModel,
+    source,
+  };
+}
+
+/**
+ * Filter and group catalog models into section headers + selectable model rows.
+ */
+export function buildModelDropdownEntries(models = [], { query = "", activeModelId = "", defaultModelId = "" } = {}) {
+  const list = Array.isArray(models) ? models : [];
+  const activeMatch = findMatchingCatalogModel(activeModelId, list, { defaultModelId });
+  const defaultMatch = findMatchingCatalogModel(defaultModelId, list);
+  const tokens = String(query || "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const filtered = tokens.length === 0
+    ? list
+    : list.filter((m) => {
+        const hay = `${m?.id || ""} ${m?.label || ""} ${m?.desc || ""} ${m?.section || ""}`.toLowerCase();
+        return tokens.every((tok) => hay.includes(tok));
+      });
+
+  const sections = [];
+  const bySection = new Map();
+  for (const m of filtered) {
+    if (!m || !m.id) continue;
+    const sec = typeof m.section === "string" && m.section.trim() ? m.section.trim() : "";
+    if (!bySection.has(sec)) {
+      bySection.set(sec, []);
+      sections.push(sec);
+    }
+    bySection.get(sec).push(m);
+  }
+
+  const nonEmptySections = sections.filter(Boolean);
+  const includeHeaders = nonEmptySections.length > 1;
+  const entries = [];
+
+  for (const sec of sections) {
+    const group = bySection.get(sec) || [];
+    if (group.length === 0) continue;
+    if (includeHeaders && sec) {
+      entries.push({
+        type: "section",
+        id: `sec-${sec.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+        label: sec,
+      });
+    }
+    for (const m of group) {
+      entries.push({
+        type: "model",
+        id: m.id,
+        label: m.label || m.id,
+        desc: m.desc || m.id,
+        section: sec,
+        isActive: Boolean(activeMatch && m.id === activeMatch.id),
+        isDefault: Boolean(defaultMatch && m.id === defaultMatch.id),
+      });
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * Format the slash command sent to an agent terminal when switching models.
+ */
+export function buildModelSwitchCommand(_providerKind, modelId) {
+  const id = typeof modelId === "string" ? modelId.trim() : "";
+  if (!id) return "";
+  return `/model ${id}`;
 }

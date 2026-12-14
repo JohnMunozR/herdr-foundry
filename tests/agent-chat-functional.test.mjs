@@ -1,5 +1,8 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import moduleApi from "node:module";
 
 let activeCx = null;
@@ -102,6 +105,8 @@ const mockState = {
   hcCalls: [],
   hcImpl: null,
   execCalls: [],
+  execImpl: null,
+  notifyCalls: [],
   runCalls: [],
   watchHandles: [],
 };
@@ -224,9 +229,12 @@ moduleApi.registerHooks({
           export const setShared = (k, v) => { st().sharedData[k] = v; };
           export const run = (cmd, args) => { st().runCalls.push({ cmd, args }); return null; };
           export const pickFiles = async () => null;
-          export const notify = () => "toast-1";
+          export const notify = (arg) => { st().notifyCalls.push(arg); return "toast-1"; };
           export const exec = async (cmd, args) => {
             st().execCalls.push({ cmd, args });
+            if (typeof st().execImpl === "function") {
+              return st().execImpl(cmd, args);
+            }
             return { code: 0, stdout: "", stderr: "" };
           };
           export const hc = async (args) => {
@@ -391,6 +399,8 @@ describe("AgentChat end-to-end functional flows", () => {
     mockState.hcCalls = [];
     mockState.hcImpl = null;
     mockState.execCalls = [];
+    mockState.execImpl = null;
+    mockState.notifyCalls = [];
     mockState.runCalls = [];
     mockState.watchHandles = [];
     setWorld();
@@ -749,5 +759,277 @@ describe("AgentChat end-to-end functional flows", () => {
     assert.equal(view.draftStore.size(), 0);
     assert.equal(view.seenMarkerTracker.size(), 0);
     assert.equal(cx.everyTasks.every((t) => t.cancelled), true);
+  });
+
+  it("proactively loads all Claude catalog models, displays default on new chat, and switches pre-interaction per chat", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agent-chat-claude-models-"));
+    try {
+      const catalogDir = path.join(fakeHome, ".claude", "cache", "model-catalog");
+      await fs.mkdir(catalogDir, { recursive: true });
+      await fs.writeFile(path.join(fakeHome, ".claude", "settings.json"), JSON.stringify({}), "utf8");
+
+      const claudeModels = [
+        { id: "claude-opus-5-5", name: "Opus 5.5", short_name: "Opus", section: "main", description: "Complex work" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5", short_name: "Sonnet", section: "main", description: "Simpler tasks" },
+        { id: "claude-fable-5-1", name: "Fable 5.1", short_name: "Fable", section: "main", description: "Hardest tasks" },
+        { id: "claude-haiku-5-5", name: "Haiku 5.5", short_name: "Haiku", section: "main", description: "Quick answers" },
+        { id: "claude-haiku-4-5-20251001", name: "Haiku 4.5", short_name: "Haiku", section: "overflow" },
+        { id: "claude-sonnet-5", name: "Sonnet 5", short_name: "Sonnet", section: "overflow" },
+        { id: "claude-opus-5", name: "Opus 5", short_name: "Opus", section: "overflow" },
+        { id: "claude-fable-5", name: "Fable 5", short_name: "Fable", section: "overflow" },
+        { id: "claude-opus-4-8", name: "Opus 4.8", short_name: "Opus", section: "overflow" },
+        { id: "claude-opus-4-7", name: "Opus 4.7", short_name: "Opus", section: "overflow" },
+        { id: "claude-opus-4-6", name: "Opus 4.6", short_name: "Opus", section: "overflow" },
+        { id: "claude-sonnet-4-6", name: "Sonnet 4.6", short_name: "Sonnet", section: "overflow" },
+        { id: "claude-opus-4-1-20250805", name: "Opus 4.1", short_name: "Opus", section: "overflow" },
+      ];
+      const doc = {
+        version: 3901,
+        surfaces: {
+          cc: {
+            model_selector_state: [{ id: "cc", model: "claude-opus-5-5" }],
+            model_selector_config: [{ id: "cc", models: claudeModels }],
+          },
+        },
+      };
+      const wrapper = {
+        version: 2,
+        fetchedAt: Date.now(),
+        documentBytes: Buffer.from(JSON.stringify(doc), "utf8").toString("base64"),
+      };
+      await fs.writeFile(path.join(catalogDir, "published-test.json"), JSON.stringify(wrapper), "utf8");
+
+      const findElById = (node, id) => {
+        if (!node || typeof node !== "object") return null;
+        if (node._id === id) return node;
+        for (const c of node._children || []) {
+          const hit = findElById(c, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const collectByPrefix = (node, prefix, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (typeof node._id === "string" && node._id.startsWith(prefix)) out.push(node);
+        for (const c of node._children || []) collectByPrefix(c, prefix, out);
+        return out;
+      };
+      const collectText = (node, out = []) => {
+        if (typeof node === "string" || typeof node === "number") {
+          out.push(String(node));
+          return out;
+        }
+        if (!node || typeof node !== "object") return out;
+        for (const c of node._children || []) collectText(c, out);
+        return out;
+      };
+
+      mockState.home = fakeHome;
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+
+      // 1. Brand-new Claude chat proactively loads catalog and shows Opus 5.5 immediately
+      const tree1 = view.render(cx);
+      assert.ok(findElById(tree1, "agent-quick-model"));
+      await cx.flush();
+
+      const tree2 = view.render(cx);
+      const pillText = collectText(findElById(tree2, "agent-quick-model")).join("");
+      assert.equal(pillText, "Opus 5.5 ▾");
+
+      // 2. Open model selector -> displays all 13 models across Recommended + More models
+      findElById(tree2, "agent-quick-model")._handlers.click({}, cx);
+      await cx.flush();
+      const popoverTree = view.render(cx);
+      const modelRows = collectByPrefix(popoverTree, "quick-model-").filter(
+        (el) => !el._id.startsWith("quick-model-sec-") && el._id !== "quick-model-filter-bar" && el._id !== "quick-model-empty",
+      );
+      assert.equal(modelRows.length, 13);
+
+      // Only claude-opus-5-5 is marked Active (no collision with claude-opus-5)
+      const activeRows = modelRows.filter((row) => collectText(row).includes("Active"));
+      assert.deepEqual(activeRows.map((r) => r._id), ["quick-model-claude-opus-5-5"]);
+      assert.equal(collectText(findElById(popoverTree, "quick-model-claude-opus-5")).includes("Active"), false);
+
+      // 3. Switch to Sonnet 5.5 BEFORE sending any prompt
+      findElById(popoverTree, "quick-model-claude-sonnet-5-5")._handlers.click({}, cx);
+      await cx.flush();
+      assert.deepEqual(
+        mockState.hcCalls.find((a) => a[0] === "send"),
+        ["send", "--force", "--json", "t1", "/model claude-sonnet-5-5"],
+      );
+
+      const afterSwitchTree = view.render(cx);
+      assert.equal(collectText(findElById(afterSwitchTree, "agent-quick-model")).join(""), "Sonnet 5.5 ▾");
+
+      // 4. Switching to a second brand-new Claude chat keeps default Opus 5.5 independently
+      setWorld({ activeTabId: "tb-b" });
+      view.render(cx);
+      await cx.flush();
+      const chatBTree = view.render(cx);
+      assert.equal(collectText(findElById(chatBTree, "agent-quick-model")).join(""), "Opus 5.5 ▾");
+
+      view.close();
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("loads Antigravity live models and configured default on brand-new agy chat", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agent-chat-agy-models-"));
+    try {
+      const agyDir = path.join(fakeHome, ".gemini", "antigravity-cli");
+      await fs.mkdir(agyDir, { recursive: true });
+      await fs.writeFile(
+        path.join(agyDir, "settings.json"),
+        JSON.stringify({ model: "Orchestrator (Neon)" }),
+        "utf8",
+      );
+
+      mockState.home = fakeHome;
+      mockState.execImpl = async (cmd, args) => {
+        if (cmd === "agy" && args?.[0] === "models") {
+          return {
+            code: 0,
+            stdout: [
+              "gemini-4-neon-high\tGemini 4 Neon (High)",
+              "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+              "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      setWorld({ activeTabId: "tb-c" });
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      await cx.flush();
+
+      const info = view.getActiveModelInfo(view.activeAgent);
+      assert.equal(info.activeState.id, "gemini-pro-orchestrator-neon");
+      assert.equal(info.activeState.displayLabel, "Orchestrator (Neon)");
+      assert.equal(info.catalogModels.length, 3);
+
+      view.close();
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back optimistic model selection and notifies on terminal /model rejection", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agent-chat-model-reject-"));
+    try {
+      const catalogDir = path.join(fakeHome, ".claude", "cache", "model-catalog");
+      await fs.mkdir(catalogDir, { recursive: true });
+      await fs.writeFile(path.join(fakeHome, ".claude", "settings.json"), JSON.stringify({}), "utf8");
+
+      const doc = {
+        version: 3901,
+        surfaces: {
+          cc: {
+            model_selector_state: [{ id: "cc", model: "claude-opus-5-5" }],
+            model_selector_config: [
+              {
+                id: "cc",
+                models: [
+                  { id: "claude-opus-5-5", name: "Opus 5.5", short_name: "Opus", section: "main" },
+                  { id: "claude-sonnet-5-5", name: "Sonnet 5.5", short_name: "Sonnet", section: "main" },
+                ],
+              },
+            ],
+          },
+        },
+      };
+      await fs.writeFile(
+        path.join(catalogDir, "published-test.json"),
+        JSON.stringify({
+          version: 2,
+          fetchedAt: Date.now(),
+          documentBytes: Buffer.from(JSON.stringify(doc), "utf8").toString("base64"),
+        }),
+        "utf8",
+      );
+
+      let terminalScreen = [
+        "  Claude Code v2.1.337",
+        "  Opus 5.5 · API Usage Billing",
+        "❯",
+      ].join("\n");
+
+      mockState.home = fakeHome;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "read") {
+          return { code: 0, stdout: terminalScreen, stderr: "" };
+        }
+        if (args[0] === "send") {
+          terminalScreen = [
+            "  Claude Code v2.1.337",
+            "  Opus 5.5 · API Usage Billing",
+            `❯ ${args[args.length - 1]}`,
+            "  ⎿  Unable to validate model: OAuth refresh token is no longer valid; run /login to re-authenticate",
+            "────────────────────────────────────",
+            "❯",
+          ].join("\n");
+          return { code: 0, stdout: "{}", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      const findElById = (node, id) => {
+        if (!node || typeof node !== "object") return null;
+        if (node._id === id) return node;
+        for (const c of node._children || []) {
+          const hit = findElById(c, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const collectText = (node, out = []) => {
+        if (typeof node === "string" || typeof node === "number") {
+          out.push(String(node));
+          return out;
+        }
+        if (!node || typeof node !== "object") return out;
+        for (const c of node._children || []) collectText(c, out);
+        return out;
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      await cx.flush();
+
+      const t1 = view.render(cx);
+      assert.equal(collectText(findElById(t1, "agent-quick-model")).join(""), "Opus 5.5 ▾");
+
+      // User clicks Sonnet 5.5 before interacting
+      findElById(t1, "agent-quick-model")._handlers.click({}, cx);
+      await cx.flush();
+      const pop = view.render(cx);
+      findElById(pop, "quick-model-claude-sonnet-5-5")._handlers.click({}, cx);
+      await cx.flush();
+
+      // Run scheduled confirmation probe timer (450ms) once terminal prints rejection
+      const { catalogModels } = view.getActiveModelInfo(view.activeAgent);
+      await view.probeTerminalModel(view.activeAgent, "tb-a::t1", catalogModels, cx, { force: true });
+
+      const rolledBackTree = view.render(cx);
+      assert.equal(collectText(findElById(rolledBackTree, "agent-quick-model")).join(""), "Opus 5.5 ▾");
+      assert.equal(view.selectedModelByChat.has("tb-a::t1"), false);
+      assert.equal(view.terminalModelByChat.get("tb-a::t1"), "claude-opus-5-5");
+      assert.equal(mockState.notifyCalls.length, 1);
+      assert.equal(mockState.notifyCalls[0].level, "error");
+      assert.match(mockState.notifyCalls[0].body, /Unable to validate model/);
+
+      view.close();
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
   });
 });
