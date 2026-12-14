@@ -2,6 +2,7 @@
 // Zero gpui-kit, gpui-base, or herdr imports so Node --test exercises it directly.
 
 export const CHAT_VIEW_KEY = "foundry.chatView";
+export const HERDR_SEEN_LABEL = "herdr.seen";
 export const MAX_PREVIEW_CHARS = 4000;
 export const DEFAULT_INITIAL_WINDOW = 24;
 
@@ -1841,4 +1842,156 @@ export function parseAgyUsageOutput(raw) {
     out.push({ group, window: windowLabel, remainingPct, resetAt });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Agent Seen-Acknowledgment Helpers (Chat mode)
+// ---------------------------------------------------------------------------
+
+/**
+ * Parse a non-negative safe integer from a number or digit-only string.
+ * Returns `null` when missing or invalid.
+ */
+export function parseNonNegativeInt(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * Decide whether the active Agent Chat view should mark an agent as seen.
+ * Only marks when Chat is visible, the Herdr window is active & visible,
+ * not running under `herdr-app check`, and the agent status is `"done"`.
+ */
+export function shouldMarkAgentSeen({
+  isChatVisible,
+  windowState,
+  agent,
+  isChecking = false,
+} = {}) {
+  if (isChecking) return false;
+  if (!isChatVisible) return false;
+  if (!windowState || typeof windowState !== "object") return false;
+  if (windowState.active === false || windowState.visible === false) return false;
+  const address = typeof agent?.address === "string" ? agent.address.trim() : "";
+  if (!address) return false;
+  return agent?.status === "done";
+}
+
+/**
+ * Plan the `herdr.seen=<turn>` label update from terminal metadata.
+ * Never fabricates `turn + 1` and fetches via `hc get` when `turn` is absent
+ * or when pre-fetch terminal metadata appears stale (`seenTurn >= turn`).
+ */
+export function planSeenLabelUpdate(termInfo, { afterFetch = false } = {}) {
+  const turn = parseNonNegativeInt(termInfo?.turn);
+  const seenTurn = parseNonNegativeInt(termInfo?.labels?.[HERDR_SEEN_LABEL]);
+  if (turn === null) {
+    return { action: afterFetch ? "skip" : "fetch", turn: null, seenTurn };
+  }
+  if (seenTurn !== null && seenTurn >= turn) {
+    return { action: afterFetch ? "already_seen" : "fetch", turn, seenTurn };
+  }
+  return {
+    action: "label",
+    turn,
+    seenTurn,
+    labelArg: `${HERDR_SEEN_LABEL}=${turn}`,
+  };
+}
+
+/**
+ * Bounded tracker deduplicating and rate-limiting `hc label <addr> herdr.seen=<turn>` calls.
+ */
+export function createSeenMarkerTracker({
+  retryCooldownMs = 4000,
+  alreadySeenCooldownMs = 15000,
+  maxEntries = 64,
+} = {}) {
+  const entries = new Map();
+  const cap = Math.max(1, Number(maxEntries) || 64);
+
+  function touchEvict(address) {
+    if (entries.has(address)) {
+      const existing = entries.get(address);
+      entries.delete(address);
+      return existing;
+    }
+    if (entries.size >= cap) {
+      const oldest = entries.keys().next().value;
+      if (oldest !== undefined) entries.delete(oldest);
+    }
+    return null;
+  }
+
+  return {
+    canAttempt(address, observedTurn = null, now = Date.now()) {
+      if (typeof address !== "string" || !address) return false;
+      const entry = entries.get(address);
+      if (!entry) return true;
+      if (entry.inFlight) return false;
+      if (entry.lastStatus === null) return true;
+      const parsedTurn = parseNonNegativeInt(observedTurn);
+      if (parsedTurn !== null && entry.lastTurn !== null && parsedTurn > entry.lastTurn) {
+        return true;
+      }
+      const cooldown = entry.lastStatus === "already_seen" ? alreadySeenCooldownMs : retryCooldownMs;
+      return now - entry.lastAt >= cooldown;
+    },
+
+    begin(address, observedTurn = null, now = Date.now()) {
+      if (typeof address !== "string" || !address) return;
+      const prev = touchEvict(address);
+      entries.set(address, {
+        inFlight: true,
+        lastTurn: prev ? prev.lastTurn : null,
+        lastStatus: prev ? prev.lastStatus : null,
+        lastAt: prev ? prev.lastAt : now,
+      });
+    },
+
+    finish(address, { turn = null, status = "marked", now = Date.now() } = {}) {
+      if (typeof address !== "string" || !address) return;
+      const prev = touchEvict(address);
+      const parsedTurn = parseNonNegativeInt(turn);
+      entries.set(address, {
+        inFlight: false,
+        lastTurn: parsedTurn !== null ? parsedTurn : (prev?.lastTurn ?? null),
+        lastStatus: status,
+        lastAt: now,
+      });
+    },
+
+    abort(address) {
+      if (typeof address !== "string" || !address) return;
+      const prev = entries.get(address);
+      if (!prev) return;
+      entries.set(address, {
+        ...prev,
+        inFlight: false,
+      });
+    },
+
+    noteWorking(address) {
+      if (typeof address !== "string" || !address) return;
+      const prev = entries.get(address);
+      if (!prev || prev.inFlight) return;
+      prev.lastStatus = null;
+    },
+
+    clear() {
+      entries.clear();
+    },
+
+    size() {
+      return entries.size;
+    },
+  };
 }

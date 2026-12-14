@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
+  HERDR_SEEN_LABEL,
   resolveMainStackTarget,
   toggleTabChatMode,
   buildFencedCodeMarkdown,
@@ -13,6 +14,7 @@ import {
   computeEffectiveColumnWidth,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  createSeenMarkerTracker,
   createTranscriptRefreshGate,
   describeWorkingActivity,
   detectAgentKind,
@@ -36,8 +38,11 @@ import {
   parseChatMarkdownBlocks,
   parseInlineMarkdown,
   parseClipboardFileUris,
+  parseNonNegativeInt,
+  planSeenLabelUpdate,
   removeAttachedPath,
   segmentChatMarkdown,
+  shouldMarkAgentSeen,
   splitCodePillLines,
   stripSubmitNewline,
   summarizeSessionUsage,
@@ -1279,4 +1284,172 @@ test("regression: escapePlainTextForMarkdown escapes ordered lists and 4-space i
   const blocks = parseChatMarkdownBlocks(md);
   assert.equal(blocks.some((b) => b.kind === "heading" && b.text === "Next Heading"), true);
   assert.equal(blocks.some((b) => b.kind === "code"), false);
+});
+
+// ---------------------------------------------------------------------------
+// Seen-acknowledgment logic (Chat mode)
+// ---------------------------------------------------------------------------
+
+test("shouldMarkAgentSeen only allows visible chat, active+visible window, non-checking, status=done", () => {
+  const activeWin = { platform: "linux", active: true, visible: true };
+  const doneAgent = { address: "t2n", status: "done" };
+  const remoteDoneAgent = { address: "vps/t7", status: "done" };
+
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: activeWin, agent: doneAgent, isChecking: false }),
+    true,
+  );
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: activeWin, agent: remoteDoneAgent, isChecking: false }),
+    true,
+  );
+
+  // Hidden chat, checking mode, or missing/inactive/hidden window must never mark seen
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: false, windowState: activeWin, agent: doneAgent, isChecking: false }),
+    false,
+  );
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: activeWin, agent: doneAgent, isChecking: true }),
+    false,
+  );
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: null, agent: doneAgent, isChecking: false }),
+    false,
+  );
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: { active: false, visible: true }, agent: doneAgent }),
+    false,
+  );
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: { active: true, visible: false }, agent: doneAgent }),
+    false,
+  );
+
+  // Non-done statuses or missing addresses must never mark seen
+  for (const status of ["working", "blocked", "idle", null, undefined]) {
+    assert.equal(
+      shouldMarkAgentSeen({ isChatVisible: true, windowState: activeWin, agent: { address: "t2n", status } }),
+      false,
+    );
+  }
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: activeWin, agent: { address: "   ", status: "done" } }),
+    false,
+  );
+  assert.equal(
+    shouldMarkAgentSeen({ isChatVisible: true, windowState: activeWin, agent: null }),
+    false,
+  );
+});
+
+test("parseNonNegativeInt and planSeenLabelUpdate compute exact herdr.seen=<turn> plans", () => {
+  assert.equal(parseNonNegativeInt(0), 0);
+  assert.equal(parseNonNegativeInt(7), 7);
+  assert.equal(parseNonNegativeInt("0"), 0);
+  assert.equal(parseNonNegativeInt(" 12 "), 12);
+  for (const bad of [-1, 1.5, NaN, Infinity, "abc", "12px", "", null, undefined]) {
+    assert.equal(parseNonNegativeInt(bad), null);
+  }
+
+  // Direct label when turn is known (including turn === 0) and herdr.seen < turn or unset
+  assert.deepEqual(
+    planSeenLabelUpdate({ turn: 0, labels: {} }),
+    { action: "label", turn: 0, seenTurn: null, labelArg: `${HERDR_SEEN_LABEL}=0` },
+  );
+  assert.deepEqual(
+    planSeenLabelUpdate({ turn: 5, labels: { [HERDR_SEEN_LABEL]: "3" } }),
+    { action: "label", turn: 5, seenTurn: 3, labelArg: `${HERDR_SEEN_LABEL}=5` },
+  );
+
+  // Pre-fetch falls back to fetch when turn is missing or seenTurn >= turn (stale cached terminals)
+  assert.deepEqual(
+    planSeenLabelUpdate({ labels: { [HERDR_SEEN_LABEL]: "3" } }, { afterFetch: false }),
+    { action: "fetch", turn: null, seenTurn: 3 },
+  );
+  assert.deepEqual(
+    planSeenLabelUpdate({ turn: 5, labels: { [HERDR_SEEN_LABEL]: "5" } }, { afterFetch: false }),
+    { action: "fetch", turn: 5, seenTurn: 5 },
+  );
+
+  // Post-fetch returns already_seen (never turn + 1) or skip when turn invalid
+  assert.deepEqual(
+    planSeenLabelUpdate({ turn: 5, labels: { [HERDR_SEEN_LABEL]: "5" } }, { afterFetch: true }),
+    { action: "already_seen", turn: 5, seenTurn: 5 },
+  );
+  assert.deepEqual(
+    planSeenLabelUpdate({ turn: 5, labels: { [HERDR_SEEN_LABEL]: "8" } }, { afterFetch: true }),
+    { action: "already_seen", turn: 5, seenTurn: 8 },
+  );
+  assert.deepEqual(
+    planSeenLabelUpdate({ turn: null, labels: {} }, { afterFetch: true }),
+    { action: "skip", turn: null, seenTurn: null },
+  );
+});
+
+test("createSeenMarkerTracker deduplicates in-flight/same-turn, resets on working, aborts cleanly, and bounds size", () => {
+  const tracker = createSeenMarkerTracker({
+    retryCooldownMs: 4000,
+    alreadySeenCooldownMs: 15000,
+    maxEntries: 3,
+  });
+
+  // In-flight lock blocks concurrent attempts for same address
+  assert.equal(tracker.canAttempt("t1", 5, 1000), true);
+  tracker.begin("t1", 5, 1000);
+  assert.equal(tracker.canAttempt("t1", 5, 1050), false);
+  assert.equal(tracker.canAttempt("t1", 6, 1050), false);
+
+  // Abort clears in-flight without imposing a failure cooldown
+  tracker.abort("t1");
+  assert.equal(tracker.canAttempt("t1", 5, 1060), true);
+
+  // Marking turn 5 suppresses same-turn retry within cooldown, but allows newer turn 6 immediately
+  tracker.begin("t1", 5, 1100);
+  tracker.finish("t1", { turn: 5, status: "marked", now: 1200 });
+  assert.equal(tracker.canAttempt("t1", 5, 2000), false);
+  assert.equal(tracker.canAttempt("t1", 6, 2000), true);
+
+  // Abort after prior marked turn keeps prior marked turn intact
+  tracker.begin("t1", 6, 2100);
+  tracker.abort("t1");
+  assert.equal(tracker.canAttempt("t1", 6, 2110), true);
+  assert.equal(tracker.canAttempt("t1", 5, 2110), false);
+
+  // noteWorking clears lastStatus when not in flight so next done attempts even if turn is null
+  tracker.noteWorking("t1");
+  assert.equal(tracker.canAttempt("t1", null, 2200), true);
+
+  // noteWorking does NOT clear lock while in flight
+  tracker.begin("t1", 6, 2300);
+  tracker.noteWorking("t1");
+  assert.equal(tracker.canAttempt("t1", 6, 2310), false);
+
+  // already_seen cooldown and failure retryCooldown expiration
+  tracker.finish("t1", { turn: 6, status: "already_seen", now: 3000 });
+  assert.equal(tracker.canAttempt("t1", 6, 10000), false);
+  assert.equal(tracker.canAttempt("t1", 6, 18000), true);
+
+  tracker.begin("t2", 1, 1000);
+  tracker.finish("t2", { turn: 1, status: "failed", now: 1000 });
+  assert.equal(tracker.canAttempt("t2", 1, 3000), false);
+  assert.equal(tracker.canAttempt("t2", 1, 5000), true);
+
+  // maxEntries bounding & clear()
+  tracker.begin("t3", 1, 6000);
+  tracker.finish("t3", { turn: 1, status: "marked", now: 6000 });
+  tracker.begin("t4", 1, 7000);
+  tracker.finish("t4", { turn: 1, status: "marked", now: 7000 });
+  assert.equal(tracker.size(), 3);
+  tracker.clear();
+  assert.equal(tracker.size(), 0);
+});
+
+test("regression: mods/agent-chat/main.js wires deferred seen-acknowledgment safely", () => {
+  const src = fs.readFileSync(path.resolve("mods/agent-chat/main.js"), "utf8");
+  assert.match(src, /\bchecking,\s*\n?\s*\}\s*from\s*"herdr"/);
+  assert.equal(src.includes("this.scheduleMarkAgentSeen(agent, terminal, cx);"), true);
+  assert.equal(src.includes("this.cancelPendingSeenTask();"), true);
+  assert.equal(src.includes('hc(["label", address, plan.labelArg])'), true);
+  assert.equal(src.includes("cx.timer.after(0,"), true);
 });

@@ -16,7 +16,7 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 
 - **GPUI View (`main.js`):** Default export `AgentChat extends View` mounted inside `#main-chat` (`layouts/foundry.json`).
 - **Pure Logic Modules (zero GPUI/Herdr imports, tested via `tests/agent-chat-logic.test.mjs`):**
-  - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`.
+  - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`, `parseNonNegativeInt`, `shouldMarkAgentSeen`, `planSeenLabelUpdate`, `createSeenMarkerTracker`.
   - `session-locator.js`: `encodeClaudeProjectDir`, `parseClaudePidSession`, `extractAgyConversationIdFromPath`, `resolveClaudeSessionFile`, `resolveAgySessionFile`.
   - `transcript-parser.js`: `createParserState`, `feedTranscriptChunk`, `extractAgyUserRequest`, `parseFallbackTerminalText`.
   - `card-parser.js`: `parseBlockedCard`.
@@ -26,9 +26,14 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 - **Reads & Writes:** `foundry.chatView` (`Record<tabId, { mode: "auto" | "chat" | "terminal", updatedAt: number }>`).
 - **Emits:** `files-search.select` (clicking a read/file tool chip) and `changes-review.focus` (clicking an edit tool chip).
 
+## Seen Acknowledgment (Chat Mode)
+
+Because `#main-stack` hides `#main-terminal` whenever `#main-chat` is active, Herdr does not observe the native terminal pane directly in Chat mode. `AgentChat` therefore acknowledges completed (`status === "done"`) conversations by scheduling a deferred, bounded `hc label <address> herdr.seen=<turn>` call (`cx.timer.after(0, ...)` → `cx.spawn(...)`) whenever `#main-chat` is visible, `window()` is both `active` and `visible`, and `checking()` is `false`.
+
 ## Invariants & Forbidden Reaches
 
 - MUST short-circuit `render()` with zero per-frame allocations and pause polling/watching whenever `#main-chat` is not the active child of `#main-stack`.
 - MUST NEVER send approval or question keystrokes (`hc keys`) automatically on timers or render frames; keystrokes dispatch ONLY on explicit user action.
+- MUST ONLY acknowledge seen state (`herdr.seen=<turn>`) via deferred `hc label` (never synchronously inside `render()`, never when `#main-chat` is hidden, `window()` is unfocused/hidden/null, or `checking()` is `true`, and never when `agent.status !== "done"` or with a value exceeding `turn`).
 - MUST NOT run Git commands or depend on compiled native sidecars or `localStorage`.
 - MUST reuse canonical `shared/` modules (`markdown-view.js`, `markdown-view-logic.js`, `markdown-syntax.js`, `code-syntax.js`, `code-wrap.js`, `dropdown.js`, `dropdown-logic.js`, `diagnostics.js`, `diagnostics-logic.js`) via `scripts/sync-shared.mjs`.

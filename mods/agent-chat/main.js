@@ -30,6 +30,7 @@ import {
   appHome,
   pickFiles,
   window,
+  checking,
 } from "herdr";
 import * as fs from "fs/promises";
 import {
@@ -45,6 +46,7 @@ import {
   computeEffectiveColumnWidth,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  createSeenMarkerTracker,
   createTranscriptRefreshGate,
   describeWorkingActivity,
   ROW_ENTER_DURATION_MS,
@@ -65,9 +67,12 @@ import {
   parseAgyModelsOutput,
   parseAgyUsageOutput,
   parseClipboardFileUris,
+  parseNonNegativeInt,
+  planSeenLabelUpdate,
   removeAttachedPath,
   resolveMainStackTarget,
   segmentChatMarkdown,
+  shouldMarkAgentSeen,
   stripSubmitNewline,
   summarizeSessionUsage,
   toggleTabChatMode,
@@ -151,6 +156,22 @@ function safeSharedObj(key) {
     return v && typeof v === "object" && !Array.isArray(v) ? v : {};
   } catch {
     return {};
+  }
+}
+
+function safeWindowState() {
+  try {
+    return typeof window === "function" ? window() : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeIsChecking() {
+  try {
+    return typeof checking === "function" ? Boolean(checking()) : false;
+  } catch {
+    return false;
   }
 }
 
@@ -293,22 +314,31 @@ export default class AgentChat extends View {
     this.copiedResetTask = null;
     this.pollCounter = 0;
     this.wasVisible = false;
+    this.closed = false;
+    this.seenMarkerTracker = createSeenMarkerTracker();
+    this.pendingSeenTask = null;
+    this.pendingSeenKey = null;
 
     this.pollTask = cx.timer.every(WORKING_POLL_MS, (cx) => this.onPollTick(cx));
     this.breathTask = cx.timer.every(80, (cx) => this.onBreathTick(cx));
   }
 
   close() {
+    this.closed = true;
     try { this.logger?.dispose?.(); } catch {}
     try { this.pollTask?.cancel(); } catch {}
     try { this.breathTask?.cancel(); } catch {}
     try { this.watchDebounceTask?.cancel(); } catch {}
     try { this.pendingSwitchTask?.cancel(); } catch {}
+    try { this.pendingSeenTask?.cancel(); } catch {}
     try { this.resizeTask?.cancel(); } catch {}
     try { this.scrollCheckTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
     try { this.copiedResetTask?.cancel(); } catch {}
+    this.pendingSeenTask = null;
+    this.pendingSeenKey = null;
+    this.seenMarkerTracker?.clear?.();
     this.cancelSlashCaptureTasks();
     this.stopWatcher();
     try { this.composer?.release(); } catch {}
@@ -373,11 +403,15 @@ export default class AgentChat extends View {
     const pane = resolved.agent
       ? allPanes.find((p) => p.terminal === resolved.agent.address || p.pane === resolved.agent.pane)
       : null;
+    const terminal = resolved.agent
+      ? allTerminals.find((t) => t?.address === resolved.agent.address) || null
+      : null;
     return {
       space,
       activeTab,
       agent: resolved.agent,
       pane,
+      terminal,
       resolved,
     };
   }
@@ -413,9 +447,16 @@ export default class AgentChat extends View {
   }
 
   onPollTick(cx) {
-    if (!isMainChatVisible()) return;
-    const { agent } = this.resolveCurrentContext();
-    if (!agent) return;
+    if (!isMainChatVisible()) {
+      this.cancelPendingSeenTask();
+      return;
+    }
+    const { agent, terminal } = this.resolveCurrentContext();
+    if (!agent) {
+      this.cancelPendingSeenTask();
+      return;
+    }
+    this.scheduleMarkAgentSeen(agent, terminal, cx);
     this.pollCounter += 1;
     const isActive =
       agent.status === "working" ||
@@ -433,6 +474,153 @@ export default class AgentChat extends View {
       return;
     }
     this.refreshTranscript(cx, { forceLocate: !this.sessionPath });
+  }
+
+  cancelPendingSeenTask() {
+    try { this.pendingSeenTask?.cancel?.(); } catch {}
+    this.pendingSeenTask = null;
+    this.pendingSeenKey = null;
+  }
+
+  scheduleMarkAgentSeen(agent, terminal, cx) {
+    if (this.closed) return;
+    if (agent?.address && agent.status === "working") {
+      this.seenMarkerTracker.noteWorking(agent.address);
+    }
+    const eligible = shouldMarkAgentSeen({
+      isChatVisible: true,
+      windowState: safeWindowState(),
+      agent,
+      isChecking: safeIsChecking(),
+    });
+    if (!eligible) {
+      if (!agent?.address || agent.status !== "done") {
+        this.cancelPendingSeenTask();
+      }
+      return;
+    }
+    const observedTurn = parseNonNegativeInt(terminal?.turn);
+    if (!this.seenMarkerTracker.canAttempt(agent.address, observedTurn, Date.now())) {
+      return;
+    }
+    const targetAddress = agent.address;
+    const seenKey = `${targetAddress}::${observedTurn ?? "unknown"}`;
+    if (this.pendingSeenTask) {
+      if (this.pendingSeenKey === seenKey) return;
+      this.cancelPendingSeenTask();
+    }
+    this.pendingSeenKey = seenKey;
+    this.pendingSeenTask = cx.timer.after(0, (taskCx) => {
+      this.pendingSeenTask = null;
+      this.pendingSeenKey = null;
+      if (this.closed) return;
+      taskCx.spawn(() => this.markAgentSeen(targetAddress, observedTurn));
+    });
+  }
+
+  async markAgentSeen(address, initialTurn) {
+    if (this.closed || !address || !isMainChatVisible()) return;
+    const ctx = this.resolveCurrentContext();
+    if (
+      !ctx.agent ||
+      ctx.agent.address !== address ||
+      !shouldMarkAgentSeen({
+        isChatVisible: true,
+        windowState: safeWindowState(),
+        agent: ctx.agent,
+        isChecking: safeIsChecking(),
+      })
+    ) {
+      return;
+    }
+    const observedTurn = parseNonNegativeInt(ctx.terminal?.turn) ?? parseNonNegativeInt(initialTurn);
+    if (!this.seenMarkerTracker.canAttempt(address, observedTurn, Date.now())) {
+      return;
+    }
+
+    this.seenMarkerTracker.begin(address, observedTurn, Date.now());
+    let finalized = false;
+    try {
+      let plan = planSeenLabelUpdate(ctx.terminal, { afterFetch: false });
+      if (plan.action === "fetch") {
+        const res = await hc(["get", address, "--json"]);
+        if (this.closed) return;
+        if (!res || (typeof res === "object" && typeof res.code === "number" && res.code !== 0)) {
+          finalized = true;
+          this.seenMarkerTracker.finish(address, {
+            turn: observedTurn,
+            status: "failed",
+            now: Date.now(),
+          });
+          return;
+        }
+        let parsed = null;
+        try {
+          const raw = typeof res === "string" ? res : res?.stdout || "";
+          parsed = raw ? JSON.parse(raw) : (typeof res === "object" && !("stdout" in res) ? res : null);
+        } catch {
+          parsed = null;
+        }
+        plan = planSeenLabelUpdate(parsed, { afterFetch: true });
+
+        if (!isMainChatVisible()) return;
+        const freshCtx = this.resolveCurrentContext();
+        if (
+          !freshCtx.agent ||
+          freshCtx.agent.address !== address ||
+          !shouldMarkAgentSeen({
+            isChatVisible: true,
+            windowState: safeWindowState(),
+            agent: freshCtx.agent,
+            isChecking: safeIsChecking(),
+          })
+        ) {
+          return;
+        }
+      }
+
+      if (plan.action === "already_seen") {
+        finalized = true;
+        this.seenMarkerTracker.finish(address, {
+          turn: plan.turn,
+          status: "already_seen",
+          now: Date.now(),
+        });
+        return;
+      }
+
+      if (plan.action !== "label" || !plan.labelArg) {
+        finalized = true;
+        this.seenMarkerTracker.finish(address, {
+          turn: plan.turn ?? observedTurn,
+          status: "failed",
+          now: Date.now(),
+        });
+        return;
+      }
+
+      const labelRes = await hc(["label", address, plan.labelArg]);
+      if (this.closed) return;
+      const ok = !labelRes || labelRes.code === 0 || labelRes.code === undefined;
+      finalized = true;
+      this.seenMarkerTracker.finish(address, {
+        turn: plan.turn,
+        status: ok ? "marked" : "failed",
+        now: Date.now(),
+      });
+    } catch (err) {
+      this.logger?.error?.("mark-agent-seen", err);
+      finalized = true;
+      this.seenMarkerTracker.finish(address, {
+        turn: observedTurn,
+        status: "failed",
+        now: Date.now(),
+      });
+    } finally {
+      if (!finalized) {
+        this.seenMarkerTracker.abort(address);
+      }
+    }
   }
 
   scheduleAgentSwitch(agent, tabId, spaceFolder, cx) {
@@ -3742,6 +3930,7 @@ export default class AgentChat extends View {
     // Zero per-frame allocations when #main-chat is hidden behind #main-terminal
     if (!isMainChatVisible()) {
       this.wasVisible = false;
+      this.cancelPendingSeenTask();
       return div().size_full();
     }
 
@@ -3761,9 +3950,10 @@ export default class AgentChat extends View {
     const renderCtx = { t, p, fonts, mono, chatFont, chatFontSize, pad, widthBucket, scopeKey };
 
     try {
-      const { activeTab, agent, pane, space } = this.resolveCurrentContext();
+      const { activeTab, agent, pane, space, terminal } = this.resolveCurrentContext();
       const prevKey = this.activeAgentKey;
       this.scheduleAgentSwitch(agent, activeTab?.id || null, space?.folder || "", cx);
+      this.scheduleMarkAgentSeen(agent, terminal, cx);
       if (becameVisible && agent && prevKey === this.activeAgentKey && !this.pendingSwitchTask) {
         this.pendingSwitchTask = cx.timer.after(0, (cx) => {
           this.pendingSwitchTask = null;
