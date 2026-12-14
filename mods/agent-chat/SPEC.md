@@ -16,7 +16,7 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 
 - **GPUI View (`main.js`):** Default export `AgentChat extends View` mounted inside `#main-chat` (`layouts/foundry.json`).
 - **Pure Logic Modules (zero GPUI/Herdr imports, tested via `tests/agent-chat-logic.test.mjs`):**
-  - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`, `parseNonNegativeInt`, `shouldMarkAgentSeen`, `planSeenLabelUpdate`, `createSeenMarkerTracker`.
+  - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`, `parseNonNegativeInt`, `shouldMarkAgentSeen`, `planSeenLabelUpdate`, `createSeenMarkerTracker`, `buildChatDraftKey`, `clampSelectionRange`, `createChatDraftStore`.
   - `session-locator.js`: `encodeClaudeProjectDir`, `parseClaudePidSession`, `extractAgyConversationIdFromPath`, `resolveClaudeSessionFile`, `resolveAgySessionFile`.
   - `transcript-parser.js`: `createParserState`, `feedTranscriptChunk`, `extractAgyUserRequest`, `parseFallbackTerminalText`.
   - `card-parser.js`: `parseBlockedCard`.
@@ -30,9 +30,14 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 
 Because `#main-stack` hides `#main-terminal` whenever `#main-chat` is active, Herdr does not observe the native terminal pane directly in Chat mode. `AgentChat` therefore acknowledges completed (`status === "done"`) conversations by scheduling a deferred, bounded `hc label <address> herdr.seen=<turn>` call (`cx.timer.after(0, ...)` → `cx.spawn(...)`) whenever `#main-chat` is visible, `window()` is both `active` and `visible`, and `checking()` is `false`.
 
+## Per-Chat Composer Draft Isolation
+
+`AgentChat` isolates unsent composer text, attached files, and cursor/selection ranges per `(tabId, agent.address)` using a bounded in-memory LRU draft store (`createChatDraftStore` + `buildChatDraftKey`) keyed by `composerDraftKey`. Switching between chats saves the outgoing chat's draft synchronously by `composerDraftKey` and restores the target chat's draft inside the deferred switch task (`cx.timer.after(0, ...)`), ensuring drafts never leak across conversations and `set_value()` never runs synchronously inside `render()`.
+
 ## Invariants & Forbidden Reaches
 
 - MUST short-circuit `render()` with zero per-frame allocations and pause polling/watching whenever `#main-chat` is not the active child of `#main-stack`.
+- MUST isolate unsent composer text, attachments, and selection per `(tabId, agent.address)` via `createChatDraftStore` and defer `composer.set_value()` calls off `render()`.
 - MUST NEVER send approval or question keystrokes (`hc keys`) automatically on timers or render frames; keystrokes dispatch ONLY on explicit user action.
 - MUST ONLY acknowledge seen state (`herdr.seen=<turn>`) via deferred `hc label` (never synchronously inside `render()`, never when `#main-chat` is hidden, `window()` is unfocused/hidden/null, or `checking()` is `true`, and never when `agent.status !== "done"` or with a value exceeding `turn`).
 - MUST NOT run Git commands or depend on compiled native sidecars or `localStorage`.

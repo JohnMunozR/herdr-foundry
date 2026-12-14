@@ -1,0 +1,753 @@
+import { describe, it, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import moduleApi from "node:module";
+
+let activeCx = null;
+
+class FakeTextareaState {
+  constructor(opts = {}) {
+    this._val = typeof opts.value === "string" ? opts.value : "";
+    this._range = { start: this._val.length, end: this._val.length };
+    this._focused = false;
+    this._released = false;
+    this._handlers = { change: [], submit: [], focus: [], blur: [], paste_other: [] };
+  }
+
+  value() {
+    return this._val;
+  }
+
+  set_value(next) {
+    this._val = typeof next === "string" ? next : "";
+    const len = this._val.length;
+    this._range = { start: len, end: len };
+    for (const fn of this._handlers.change) {
+      fn({}, activeCx);
+    }
+  }
+
+  selected_range() {
+    return { ...this._range };
+  }
+
+  set_selected_range(range) {
+    if (range && typeof range === "object") {
+      this._range = { start: range.start, end: range.end };
+    }
+  }
+
+  on(event, fn) {
+    if (!this._handlers[event]) this._handlers[event] = [];
+    this._handlers[event].push(fn);
+    return true;
+  }
+
+  set_soft_wrap() {}
+  set_auto_grow() {}
+
+  is_focused() {
+    return this._focused;
+  }
+
+  focus() {
+    this._focused = true;
+  }
+
+  blur() {
+    this._focused = false;
+  }
+
+  release() {
+    this._released = true;
+  }
+
+  _userType(next, cx, range = null) {
+    this._val = next;
+    this._range = range || { start: next.length, end: next.length };
+    for (const fn of this._handlers.change) {
+      fn({}, cx);
+    }
+  }
+
+  _userSubmit(cx, event = {}) {
+    for (const fn of this._handlers.submit) {
+      fn(event, cx);
+    }
+  }
+}
+
+const mockState = {
+  spaces: [],
+  panes: [],
+  terminals: [],
+  agents: [],
+  sharedData: {},
+  props: {},
+  layout: {
+    id: "root",
+    children: [
+      {
+        id: "main-stack",
+        type: "stack",
+        active: "main-chat",
+        children: [{ id: "main-terminal" }, { id: "main-chat" }],
+      },
+    ],
+  },
+  layoutOptions: { auto_switch_chat: true, chat_font: "active", chat_font_size: "medium" },
+  windowInfo: { platform: "linux", active: true, visible: true },
+  checking: false,
+  home: "",
+  appHome: "",
+  hcCalls: [],
+  hcImpl: null,
+  execCalls: [],
+  runCalls: [],
+  watchHandles: [],
+};
+
+globalThis.__AGENT_CHAT_FUNC_MOCK__ = mockState;
+globalThis.__AGENT_CHAT_FAKE_TEXTAREA__ = FakeTextareaState;
+
+moduleApi.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (
+      specifier === "herdr" ||
+      specifier === "gpui-kit" ||
+      specifier === "gpui-base" ||
+      specifier === "fs/promises"
+    ) {
+      return { shortCircuit: true, url: `chatfunc:${specifier}` };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "chatfunc:fs/promises") {
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: `
+          import * as realFs from "node:fs/promises";
+          export * from "node:fs/promises";
+          export async function exists(p) {
+            try { await realFs.access(p); return true; } catch { return false; }
+          }
+        `,
+      };
+    }
+    if (url === "chatfunc:gpui-kit") {
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: `
+          function makeEl(kind, arg) {
+            const el = {
+              _kind: kind,
+              _arg: arg,
+              _id: null,
+              _children: [],
+              _handlers: {},
+            };
+            const proxy = new Proxy(el, {
+              get(target, prop) {
+                if (prop in target) return target[prop];
+                if (prop === "id") return (v) => { target._id = v; return proxy; };
+                if (prop === "child") return (c) => { if (c !== null && c !== undefined) target._children.push(c); return proxy; };
+                if (prop === "children") return (arr) => { if (Array.isArray(arr)) target._children.push(...arr); return proxy; };
+                if (prop === "when") return (cond, fn) => { if (cond && typeof fn === "function") fn(proxy); return proxy; };
+                if (prop === "when_some") return (val, fn) => { if (val != null && typeof fn === "function") fn(proxy, val); return proxy; };
+                if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
+                return () => proxy;
+              },
+            });
+            return proxy;
+          }
+          export class View {}
+          export const div = () => makeEl("div");
+          export const svg = (p) => makeEl("svg", p);
+        `,
+      };
+    }
+    if (url === "chatfunc:gpui-base") {
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: `
+          import { div } from "gpui-kit";
+          export const v_flex = () => div();
+          export const h_flex = () => div();
+          export const Textarea = { new: (s) => div() };
+          export const Input = { new: (s) => div() };
+          export const Scrollbar = { vertical: () => div(), horizontal: () => div() };
+          export const TextView = { markdown: () => div() };
+          export const ScrollHandle = {
+            new: () => ({
+              _released: false,
+              scroll_to_item() {},
+              offset() { return { x: 0, y: 0 }; },
+              viewport_size() { return { width: 800, height: 600 }; },
+              content_size() { return { width: 800, height: 600 }; },
+              release() { this._released = true; },
+            }),
+          };
+          export const VirtualListScrollHandle = { new: () => ({ scroll_to_item() {}, release() {} }) };
+          export const TextareaState = {
+            new: (opts) => new globalThis.__AGENT_CHAT_FAKE_TEXTAREA__(opts),
+          };
+          export const InputState = {
+            new: (opts) => new globalThis.__AGENT_CHAT_FAKE_TEXTAREA__(opts),
+          };
+        `,
+      };
+    }
+    if (url === "chatfunc:herdr") {
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: `
+          const st = () => globalThis.__AGENT_CHAT_FUNC_MOCK__;
+          export const spaces = () => st().spaces;
+          export const panes = () => st().panes;
+          export const terminals = () => st().terminals;
+          export const agents = () => st().agents;
+          export const terminalRows = () => null;
+          export const props = () => st().props;
+          export const layout = () => st().layout;
+          export const layoutOptions = () => st().layoutOptions;
+          export const window = () => st().windowInfo;
+          export const checking = () => st().checking;
+          export const home = () => st().home;
+          export const appHome = () => st().appHome;
+          export const settings = () => ({ zoom: 1, font_family: "monospace", ui_font_family: "sans-serif" });
+          export const theme = () => new Proxy({ is_dark: true }, { get: (t, k) => (k in t ? t[k] : "#1e1e1e") });
+          export const shared = (k) => (k ? st().sharedData[k] : st().sharedData);
+          export const setShared = (k, v) => { st().sharedData[k] = v; };
+          export const run = (cmd, args) => { st().runCalls.push({ cmd, args }); return null; };
+          export const pickFiles = async () => null;
+          export const notify = () => "toast-1";
+          export const exec = async (cmd, args) => {
+            st().execCalls.push({ cmd, args });
+            return { code: 0, stdout: "", stderr: "" };
+          };
+          export const hc = async (args) => {
+            st().hcCalls.push(args);
+            if (typeof st().hcImpl === "function") {
+              return st().hcImpl(args);
+            }
+            return { code: 0, stdout: "", stderr: "" };
+          };
+          export const watchFolder = () => {
+            let resolveFn;
+            const p = new Promise((r) => { resolveFn = r; });
+            p.cancel = () => resolveFn([]);
+            p.close = () => resolveFn([]);
+            st().watchHandles.push(p);
+            return p;
+          };
+        `,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { default: AgentChat } = await import("../mods/agent-chat/main.js");
+
+function createFakeCx() {
+  const afterTasks = [];
+  const everyTasks = [];
+  const spawned = [];
+  let notifyCount = 0;
+
+  const cx = {
+    get notifyCount() {
+      return notifyCount;
+    },
+    afterTasks,
+    everyTasks,
+    notify() {
+      notifyCount += 1;
+    },
+    focus_handle() {
+      return { focus() {} };
+    },
+    spawn(fn) {
+      const p = Promise.resolve().then(() => fn(cx));
+      spawned.push(p);
+      return p;
+    },
+    timer: {
+      after(ms, fn) {
+        const task = {
+          ms,
+          fn,
+          cancelled: false,
+          ran: false,
+          cancel() {
+            this.cancelled = true;
+          },
+        };
+        afterTasks.push(task);
+        return task;
+      },
+      every(ms, fn) {
+        const task = {
+          ms,
+          fn,
+          cancelled: false,
+          cancel() {
+            this.cancelled = true;
+          },
+        };
+        everyTasks.push(task);
+        return task;
+      },
+    },
+    async flush({ maxRounds = 12, maxAfterMs = 0, awaitSpawned = true } = {}) {
+      for (let round = 0; round < maxRounds; round += 1) {
+        let didWork = false;
+        const ready = afterTasks.filter((t) => !t.cancelled && !t.ran && t.ms <= maxAfterMs);
+        for (const t of ready) {
+          t.ran = true;
+          didWork = true;
+          t.fn(cx);
+        }
+        if (awaitSpawned && spawned.length > 0) {
+          const batch = spawned.splice(0, spawned.length);
+          didWork = true;
+          await Promise.all(batch);
+        }
+        await Promise.resolve();
+        const moreReady = afterTasks.some((t) => !t.cancelled && !t.ran && t.ms <= maxAfterMs);
+        if (!didWork && (!awaitSpawned || spawned.length === 0) && !moreReady) break;
+      }
+    },
+  };
+
+  activeCx = cx;
+  return cx;
+}
+
+function setWorld({
+  activeTabId = "tb-a",
+  tabs = [
+    { id: "tb-a", name: "Chat A", active: true, panes: 1 },
+    { id: "tb-b", name: "Chat B", active: false, panes: 1 },
+    { id: "tb-c", name: "Chat C", active: false, panes: 1 },
+  ],
+  agentsList = [
+    { address: "t1", pane: "p1", tab: "tb-a", status: "idle", app: "claude-code", focused: true },
+    { address: "t2", pane: "p2", tab: "tb-b", status: "idle", app: "claude-code", focused: false },
+    { address: "t3", pane: "p3", tab: "tb-c", status: "idle", app: "antigravity", focused: false },
+  ],
+  terminalsList = [
+    { address: "t1", turn: 1, labels: {} },
+    { address: "t2", turn: 1, labels: {} },
+    { address: "t3", turn: 1, labels: {} },
+  ],
+  mainStackActive = "main-chat",
+} = {}) {
+  mockState.spaces = [
+    {
+      id: "sp-1",
+      name: "herdr-foundry",
+      folder: "/repo",
+      active: true,
+      tabs: tabs.map((t) => ({ ...t, active: t.id === activeTabId })),
+    },
+  ];
+  mockState.panes = [
+    { pane: "p1", tab: "tb-a", terminal: "t1", cwd: "/repo" },
+    { pane: "p2", tab: "tb-b", terminal: "t2", cwd: "/repo" },
+    { pane: "p3", tab: "tb-c", terminal: "t3", cwd: "/repo" },
+  ];
+  mockState.agents = agentsList;
+  mockState.terminals = terminalsList;
+  mockState.layout = {
+    id: "root",
+    children: [
+      {
+        id: "main-stack",
+        type: "stack",
+        active: mainStackActive,
+        children: [{ id: "main-terminal" }, { id: "main-chat" }],
+      },
+    ],
+  };
+}
+
+describe("AgentChat end-to-end functional flows", () => {
+  beforeEach(() => {
+    mockState.spaces = [];
+    mockState.panes = [];
+    mockState.terminals = [];
+    mockState.agents = [];
+    mockState.sharedData = {};
+    mockState.props = {};
+    mockState.windowInfo = { platform: "linux", active: true, visible: true };
+    mockState.checking = false;
+    mockState.home = "";
+    mockState.appHome = "";
+    mockState.hcCalls = [];
+    mockState.hcImpl = null;
+    mockState.execCalls = [];
+    mockState.runCalls = [];
+    mockState.watchHandles = [];
+    setWorld();
+  });
+
+  it("isolates drafts, attachments, and selection across chats including rapid switching and hidden stack", async () => {
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+
+    // 1. Mount on Chat A
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composerDraftKey, "tb-a::t1");
+    assert.equal(view.composer.value(), "");
+
+    // Type draft + selection + attachment in Chat A
+    view.composer._userType("Borrador chat A", cx, { start: 4, end: 8 });
+    view.addAttachedFiles(["/repo/a.ts"], cx);
+    assert.equal(view.composerHasText, true);
+
+    // 2. Switch to Chat B -> composer starts clean
+    setWorld({ activeTabId: "tb-b" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composerDraftKey, "tb-b::t2");
+    assert.equal(view.composer.value(), "");
+    assert.deepEqual(view.attachedFiles, []);
+    assert.equal(view.composerHasText, false);
+
+    // Type draft + attachment in Chat B
+    view.composer._userType("Borrador chat B", cx);
+    view.addAttachedFiles(["/repo/b.ts"], cx);
+
+    // 3. Switch back to Chat A -> exact draft, attachment, and selection restored
+    setWorld({ activeTabId: "tb-a" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composerDraftKey, "tb-a::t1");
+    assert.equal(view.composer.value(), "Borrador chat A");
+    assert.deepEqual(view.attachedFiles, ["/repo/a.ts"]);
+    assert.deepEqual(view.composer.selected_range(), { start: 4, end: 8 });
+    assert.equal(view.composerHasText, true);
+
+    // 4. Rapid switch Chat A -> Chat B -> Chat C BEFORE flushing after(0)
+    // Chat B's draft must NOT be overwritten by Chat A's text!
+    setWorld({ activeTabId: "tb-b" });
+    view.render(cx);
+    setWorld({ activeTabId: "tb-c" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composerDraftKey, "tb-c::t3");
+    assert.equal(view.composer.value(), "");
+    assert.deepEqual(view.attachedFiles, []);
+
+    // Verify Chat B kept its own draft untouched
+    setWorld({ activeTabId: "tb-b" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.value(), "Borrador chat B");
+    assert.deepEqual(view.attachedFiles, ["/repo/b.ts"]);
+
+    // 5. Switch to Terminal mode (#main-terminal), change tab while hidden, and return to Chat mode
+    setWorld({ activeTabId: "tb-b", mainStackActive: "main-terminal" });
+    view.render(cx);
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-terminal" });
+    view.render(cx);
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composerDraftKey, "tb-a::t1");
+    assert.equal(view.composer.value(), "Borrador chat A");
+    assert.deepEqual(view.attachedFiles, ["/repo/a.ts"]);
+
+    // Verify Chat B is still intact
+    setWorld({ activeTabId: "tb-b", mainStackActive: "main-chat" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.value(), "Borrador chat B");
+    assert.deepEqual(view.attachedFiles, ["/repo/b.ts"]);
+
+    view.close();
+  });
+
+  it("clears only the sent chat draft and keeps slash popover & file:// pastes isolated", async () => {
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+
+    // Mount Chat A and prepare draft + slash/text
+    view.render(cx);
+    await cx.flush();
+    view.composer._userType("/mod", cx);
+    assert.equal(view.slashOpen, true);
+
+    // Switch to Chat B -> slashOpen closes and Chat B has its own draft + file:// paste
+    setWorld({ activeTabId: "tb-b" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.slashOpen, false);
+    assert.equal(view.composer.value(), "");
+
+    view.composer._userType("Revisar en B", cx);
+    view.composer._userType("file:///tmp/demo.png", cx);
+    assert.equal(view.composer.value(), "Revisar en B");
+    assert.deepEqual(view.attachedFiles, ["/tmp/demo.png"]);
+
+    // Return to Chat A -> slashOpen opens again with "/mod" and no demo.png attachment
+    setWorld({ activeTabId: "tb-a" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.value(), "/mod");
+    assert.equal(view.slashOpen, true);
+    assert.deepEqual(view.attachedFiles, []);
+
+    // Replace with normal message + trailing newline from Enter and submit Chat A
+    view.composer._userType("Enviar solo A\n", cx);
+    view.composer._userSubmit(cx);
+    await cx.flush();
+
+    const sendCall = mockState.hcCalls.find((a) => a[0] === "send");
+    assert.ok(sendCall, "expected hc send call for Chat A");
+    assert.deepEqual(sendCall, ["send", "--force", "--json", "t1", "Enviar solo A"]);
+    assert.equal(view.composer.value(), "");
+    assert.equal(view.composerHasText, false);
+    assert.equal(view.draftStore.has("tb-a::t1"), false);
+
+    // Switch to Chat B -> draft and attachment remain untouched
+    setWorld({ activeTabId: "tb-b" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.value(), "Revisar en B");
+    assert.deepEqual(view.attachedFiles, ["/tmp/demo.png"]);
+
+    view.close();
+  });
+
+  it("marks completed conversations as seen in Chat mode via deferred hc label and respects all guards", async () => {
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+
+    // Case 1: Chat A opens with status="done", turn=8, herdr.seen="7"
+    setWorld({
+      activeTabId: "tb-a",
+      agentsList: [
+        { address: "t1", pane: "p1", tab: "tb-a", status: "done", app: "claude-code", focused: true },
+        { address: "t2", pane: "p2", tab: "tb-b", status: "done", app: "claude-code", focused: false },
+        { address: "t3", pane: "p3", tab: "tb-c", status: "blocked", app: "claude-code", focused: false },
+      ],
+      terminalsList: [
+        { address: "t1", turn: 8, labels: { "herdr.seen": "7" } },
+        { address: "t2", turn: 5, labels: { "herdr.seen": "5" } },
+        { address: "t3", turn: 2, labels: {} },
+      ],
+    });
+
+    view.render(cx);
+    // Must never invoke hc synchronously inside render()
+    assert.equal(mockState.hcCalls.length, 0);
+
+    await cx.flush();
+    assert.deepEqual(
+      mockState.hcCalls.filter((a) => a[0] === "label"),
+      [["label", "t1", "herdr.seen=8"]],
+    );
+
+    // Re-rendering while status is still "done" at turn 8 must not spam duplicate hc label calls
+    view.render(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.filter((a) => a[0] === "label").length, 1);
+
+    // Case 2: Already-open chat transitions working (turn 8) -> done (turn 9)
+    mockState.hcCalls.length = 0;
+    setWorld({
+      activeTabId: "tb-a",
+      agentsList: [{ address: "t1", pane: "p1", tab: "tb-a", status: "working", app: "claude-code", focused: true }],
+      terminalsList: [{ address: "t1", turn: 8, labels: { "herdr.seen": "8" } }],
+    });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.filter((a) => a[0] === "label").length, 0);
+
+    setWorld({
+      activeTabId: "tb-a",
+      agentsList: [{ address: "t1", pane: "p1", tab: "tb-a", status: "done", app: "claude-code", focused: true }],
+      terminalsList: [{ address: "t1", turn: 9, labels: { "herdr.seen": "8" } }],
+    });
+    view.render(cx);
+    await cx.flush();
+    assert.deepEqual(
+      mockState.hcCalls.filter((a) => a[0] === "label"),
+      [["label", "t1", "herdr.seen=9"]],
+    );
+
+    // Case 3: Stale cached terminal (seenTurn >= turn) falls back to hc get; marks fresh turn=6, never fabricates turn+1
+    mockState.hcCalls.length = 0;
+    mockState.hcImpl = async (args) => {
+      if (args[0] === "get" && args[1] === "t2") {
+        return { code: 0, stdout: JSON.stringify({ address: "t2", turn: 6, labels: { "herdr.seen": "5" } }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    setWorld({
+      activeTabId: "tb-b",
+      agentsList: [
+        { address: "t1", pane: "p1", tab: "tb-a", status: "idle", app: "claude-code", focused: false },
+        { address: "t2", pane: "p2", tab: "tb-b", status: "done", app: "claude-code", focused: true },
+        { address: "t3", pane: "p3", tab: "tb-c", status: "blocked", app: "claude-code", focused: false },
+      ],
+      terminalsList: [
+        { address: "t1", turn: 9, labels: { "herdr.seen": "9" } },
+        { address: "t2", turn: 5, labels: { "herdr.seen": "5" } },
+        { address: "t3", turn: 2, labels: {} },
+      ],
+    });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.some((a) => a[0] === "get" && a[1] === "t2"), true);
+    assert.deepEqual(
+      mockState.hcCalls.filter((a) => a[0] === "label"),
+      [["label", "t2", "herdr.seen=6"]],
+    );
+
+    // When hc get says herdr.seen >= turn already, do NOT emit hc label (never write turn + 1)
+    mockState.hcCalls.length = 0;
+    mockState.hcImpl = async (args) => {
+      if (args[0] === "get" && args[1] === "t2") {
+        return { code: 0, stdout: JSON.stringify({ address: "t2", turn: 7, labels: { "herdr.seen": "7" } }), stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    setWorld({
+      activeTabId: "tb-b",
+      agentsList: [{ address: "t2", pane: "p2", tab: "tb-b", status: "done", app: "claude-code", focused: true }],
+      terminalsList: [{ address: "t2", turn: 7, labels: { "herdr.seen": "7" } }],
+    });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.some((a) => a[0] === "get" && a[1] === "t2"), true);
+    assert.deepEqual(mockState.hcCalls.filter((a) => a[0] === "label"), []);
+
+    // Case 4: Guards block marking when unfocused, hidden, checking, or blocked
+    mockState.hcCalls.length = 0;
+    mockState.hcImpl = null;
+    setWorld({
+      activeTabId: "tb-c",
+      agentsList: [{ address: "t3", pane: "p3", tab: "tb-c", status: "blocked", app: "claude-code", focused: true }],
+      terminalsList: [{ address: "t3", turn: 2, labels: {} }],
+    });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.filter((a) => a[0] === "label").length, 0);
+
+    // Unfocused window blocks marking for status="done", then refocusing + onPollTick triggers it
+    setWorld({
+      activeTabId: "tb-c",
+      agentsList: [{ address: "t3", pane: "p3", tab: "tb-c", status: "done", app: "claude-code", focused: true }],
+      terminalsList: [{ address: "t3", turn: 3, labels: {} }],
+    });
+    mockState.windowInfo = { platform: "linux", active: false, visible: true };
+    view.render(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.filter((a) => a[0] === "label").length, 0);
+
+    mockState.windowInfo = { platform: "linux", active: true, visible: false };
+    view.onPollTick(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.filter((a) => a[0] === "label").length, 0);
+
+    mockState.windowInfo = { platform: "linux", active: true, visible: true };
+    mockState.checking = true;
+    view.onPollTick(cx);
+    await cx.flush();
+    assert.equal(mockState.hcCalls.filter((a) => a[0] === "label").length, 0);
+
+    mockState.checking = false;
+    view.onPollTick(cx);
+    await cx.flush();
+    assert.deepEqual(
+      mockState.hcCalls.filter((a) => a[0] === "label"),
+      [["label", "t3", "herdr.seen=3"]],
+    );
+
+    view.close();
+  });
+
+  it("aborts in-flight seen lookup on chat switch and releases resources on close()", async () => {
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+
+    let resolveGet;
+    const pendingGet = new Promise((resolve) => {
+      resolveGet = resolve;
+    });
+    mockState.hcImpl = (args) => {
+      if (args[0] === "get" && args[1] === "t2") {
+        return pendingGet;
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+    setWorld({
+      activeTabId: "tb-b",
+      agentsList: [
+        { address: "t1", pane: "p1", tab: "tb-a", status: "idle", app: "claude-code", focused: false },
+        { address: "t2", pane: "p2", tab: "tb-b", status: "done", app: "claude-code", focused: true },
+      ],
+      terminalsList: [
+        { address: "t1", turn: 1, labels: { "herdr.seen": "1" } },
+        { address: "t2", turn: 5, labels: { "herdr.seen": "5" } },
+      ],
+    });
+    view.render(cx);
+
+    // Run after(0) timer so markAgentSeen starts and awaits pending hc get for t2
+    for (const t of cx.afterTasks) {
+      if (!t.cancelled && !t.ran && t.ms === 0) {
+        t.ran = true;
+        t.fn(cx);
+      }
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // User switches away to Chat A before hc get resolves
+    setWorld({
+      activeTabId: "tb-a",
+      agentsList: [
+        { address: "t1", pane: "p1", tab: "tb-a", status: "idle", app: "claude-code", focused: true },
+        { address: "t2", pane: "p2", tab: "tb-b", status: "done", app: "claude-code", focused: false },
+      ],
+    });
+    view.render(cx);
+    await cx.flush({ awaitSpawned: false });
+
+    // Resolve stale hc get for t2 -> must abort without calling hc label t2
+    resolveGet({ code: 0, stdout: JSON.stringify({ address: "t2", turn: 6, labels: { "herdr.seen": "5" } }), stderr: "" });
+    await cx.flush();
+    assert.equal(
+      mockState.hcCalls.some((a) => a[0] === "label" && a[1] === "t2"),
+      false,
+    );
+
+    // Keep a draft and verify close() cancels timers and releases resources
+    view.composer._userType("Draft before close", cx);
+    assert.equal(view.draftStore.size(), 1);
+    const composerRef = view.composer;
+    const scrollRef = view.scrollHandle;
+
+    view.close();
+    assert.equal(view.closed, true);
+    assert.equal(composerRef._released, true);
+    assert.equal(scrollRef._released, true);
+    assert.equal(view.draftStore.size(), 0);
+    assert.equal(view.seenMarkerTracker.size(), 0);
+    assert.equal(cx.everyTasks.every((t) => t.cancelled), true);
+  });
+});

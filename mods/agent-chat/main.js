@@ -39,13 +39,16 @@ import {
   DEFAULT_INITIAL_WINDOW,
   agentDisplayName,
   basenameOf,
+  buildChatDraftKey,
   buildFencedCodeMarkdown,
   buildScopedTextViewId,
+  clampSelectionRange,
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  createChatDraftStore,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
   describeWorkingActivity,
@@ -201,7 +204,14 @@ export default class AgentChat extends View {
     this.composer.set_auto_grow?.(1, 3);
     this.typed = ["", ""];
     this.composerHasText = false;
+    this.draftStore = createChatDraftStore();
+    this.composerDraftKey = null;
+    this.restoringComposer = false;
     this.composer.on("change", (_e, cx) => {
+      if (this.restoringComposer) return;
+      if (!this.composerDraftKey && this.activeAgentKey) {
+        this.composerDraftKey = this.activeAgentKey;
+      }
       const v = this.composer?.value?.() ?? "";
       // Fast-path file:// URI check without splitting on every keystroke
       if (v.includes("file://")) {
@@ -210,9 +220,10 @@ export default class AgentChat extends View {
           const uris = parseClipboardFileUris(v);
           if (uris.length > 0) {
             this.addAttachedFiles(uris, cx);
-            this.composer.set_value(this.typed[1] || "");
+            this.setComposerValueSilently(this.typed[1] || "");
             this.composerHasText = Boolean((this.typed[1] || "").trim());
             this.syncSlashState();
+            this.saveCurrentComposerDraft();
             cx.notify();
             return;
           }
@@ -224,6 +235,7 @@ export default class AgentChat extends View {
       const prevHasText = this.composerHasText;
       this.composerHasText = Boolean(v.trim());
       this.syncSlashState();
+      this.saveCurrentComposerDraft();
       // Textarea renders typing/Backspace natively in Rust; only re-render the parent
       // AgentChat view when Send-button state or slash-command menu actually changes.
       if (
@@ -339,6 +351,9 @@ export default class AgentChat extends View {
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
     this.seenMarkerTracker?.clear?.();
+    this.draftStore?.clear?.();
+    this.composerDraftKey = null;
+    this.restoringComposer = false;
     this.cancelSlashCaptureTasks();
     this.stopWatcher();
     try { this.composer?.release(); } catch {}
@@ -623,9 +638,63 @@ export default class AgentChat extends View {
     }
   }
 
+  setComposerValueSilently(value) {
+    this.restoringComposer = true;
+    try {
+      this.composer?.set_value?.(typeof value === "string" ? value : "");
+    } finally {
+      this.restoringComposer = false;
+    }
+  }
+
+  readComposerSelection(textLength) {
+    try {
+      const range = this.composer?.selected_range?.();
+      return range && typeof range === "object"
+        ? clampSelectionRange(range, textLength)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  saveCurrentComposerDraft() {
+    const key = this.composerDraftKey || this.activeAgentKey;
+    if (!key) return;
+    const text = this.composer?.value?.() ?? "";
+    const selectedRange = this.readComposerSelection(text.length);
+    this.draftStore.save(key, {
+      text,
+      attachedFiles: this.attachedFiles,
+      selectedRange,
+    });
+  }
+
+  restoreComposerDraft(targetKey) {
+    if (this.composerDraftKey && this.composerDraftKey !== targetKey) {
+      this.saveCurrentComposerDraft();
+    }
+    if (this.composerDraftKey === targetKey && targetKey !== null) {
+      return;
+    }
+    const draft = this.draftStore.get(targetKey);
+    this.composerDraftKey = targetKey;
+    this.attachedFiles = draft.attachedFiles;
+    this.typed = [draft.text, draft.text];
+    this.composerHasText = Boolean(draft.text.trim());
+    this.setComposerValueSilently(draft.text);
+    try {
+      this.composer?.set_selected_range?.(draft.selectedRange);
+    } catch {}
+    this.syncSlashState();
+  }
+
   scheduleAgentSwitch(agent, tabId, spaceFolder, cx) {
-    const nextKey = agent ? `${tabId || ""}::${agent.address}` : null;
+    const nextKey = buildChatDraftKey(tabId, agent?.address);
     if (nextKey === this.activeAgentKey) return;
+    if (this.composerDraftKey) {
+      this.saveCurrentComposerDraft();
+    }
     this.activeAgentKey = nextKey;
     this.activeAgent = agent;
     this.activeTabId = tabId;
@@ -638,6 +707,7 @@ export default class AgentChat extends View {
     this.refreshFollowUpTask = null;
     this.pendingSwitchTask = cx.timer.after(0, (cx) => {
       this.pendingSwitchTask = null;
+      this.restoreComposerDraft(this.activeAgentKey);
       this.sessionPath = null;
       this.sessionSource = null;
       this.lastLocateAt = 0;
@@ -660,10 +730,9 @@ export default class AgentChat extends View {
       this.userScrolledUp = false;
       this.pendingScrollToBottom = true;
       this.stopWatcher();
+      cx.notify();
       if (this.activeAgent) {
         this.refreshTranscript(cx, { forceLocate: true });
-      } else {
-        cx.notify();
       }
     });
   }
@@ -1184,13 +1253,21 @@ export default class AgentChat extends View {
   addAttachedFiles(paths, cx) {
     const next = normalizeAttachedPaths(this.attachedFiles, paths);
     if (next.length !== this.attachedFiles.length) {
+      if (!this.composerDraftKey && this.activeAgentKey) {
+        this.composerDraftKey = this.activeAgentKey;
+      }
       this.attachedFiles = next;
+      this.saveCurrentComposerDraft();
       cx?.notify?.();
     }
   }
 
   removeAttachedFile(targetPath, cx) {
+    if (!this.composerDraftKey && this.activeAgentKey) {
+      this.composerDraftKey = this.activeAgentKey;
+    }
     this.attachedFiles = removeAttachedPath(this.attachedFiles, targetPath);
+    this.saveCurrentComposerDraft();
     cx?.notify?.();
   }
 
@@ -1366,14 +1443,19 @@ export default class AgentChat extends View {
     const text = formatMessageWithAttachments(cleaned, this.attachedFiles);
     if (!text || this.sending) {
       if (fromSubmit && !text && raw) {
-        this.composer.set_value("");
+        this.setComposerValueSilently("");
         this.typed = ["", ""];
+        this.composerHasText = false;
+        if (this.composerDraftKey) {
+          this.draftStore.delete(this.composerDraftKey);
+        }
         cx.notify();
       }
       return;
     }
-    const { agent } = this.resolveCurrentContext();
+    const { activeTab, agent } = this.resolveCurrentContext();
     if (!agent?.address) return;
+    const sendDraftKey = buildChatDraftKey(activeTab?.id, agent.address);
 
     const isSlash = isSlashCommandMessage(text);
     const beforeSlashLines = isSlash ? await this.readTerminalScreenLines(agent.address) : null;
@@ -1382,10 +1464,16 @@ export default class AgentChat extends View {
     this.sending = true;
     this.workingStartedAt = Date.now();
     this.awaitingReplyUntil = isSlash ? this.workingStartedAt + 2200 : this.workingStartedAt + 8000;
-    this.slashOpen = false;
-    this.attachedFiles = [];
-    this.typed = ["", ""];
-    this.composer.set_value("");
+    if (sendDraftKey) {
+      this.draftStore.delete(sendDraftKey);
+    }
+    if (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) {
+      this.slashOpen = false;
+      this.attachedFiles = [];
+      this.typed = ["", ""];
+      this.composerHasText = false;
+      this.setComposerValueSilently("");
+    }
     this.userScrolledUp = false;
     this.pendingScrollToBottom = true;
 
@@ -3170,8 +3258,15 @@ export default class AgentChat extends View {
             .when(idx === this.slashIndex, (el) => el.bg(p.recessed))
             .hover((s) => s.bg(p.recessed))
             .on_click((_e, cx) => {
-              this.composer.set_value(`${cmd.name} `);
+              const nextVal = `${cmd.name} `;
+              if (!this.composerDraftKey && this.activeAgentKey) {
+                this.composerDraftKey = this.activeAgentKey;
+              }
+              this.setComposerValueSilently(nextVal);
+              this.typed = [nextVal, nextVal];
+              this.composerHasText = true;
               this.slashOpen = false;
+              this.saveCurrentComposerDraft();
               this.composer.focus();
               cx.notify();
             })

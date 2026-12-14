@@ -7,13 +7,16 @@ import {
   HERDR_SEEN_LABEL,
   resolveMainStackTarget,
   toggleTabChatMode,
+  buildChatDraftKey,
   buildFencedCodeMarkdown,
   buildScopedTextViewId,
+  clampSelectionRange,
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  createChatDraftStore,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
   describeWorkingActivity,
@@ -1452,4 +1455,110 @@ test("regression: mods/agent-chat/main.js wires deferred seen-acknowledgment saf
   assert.equal(src.includes("this.cancelPendingSeenTask();"), true);
   assert.equal(src.includes('hc(["label", address, plan.labelArg])'), true);
   assert.equal(src.includes("cx.timer.after(0,"), true);
+});
+
+// ---------------------------------------------------------------------------
+// Per-Chat Composer Draft Isolation
+// ---------------------------------------------------------------------------
+
+test("buildChatDraftKey and clampSelectionRange handle tab/address keys and bounds cleanly", () => {
+  assert.equal(buildChatDraftKey("tb1", "t2n"), "tb1::t2n");
+  assert.equal(buildChatDraftKey("tb2", "vps/t7"), "tb2::vps/t7");
+  assert.equal(buildChatDraftKey(null, "t2n"), "::t2n");
+  assert.equal(buildChatDraftKey("tb1", ""), null);
+  assert.equal(buildChatDraftKey("tb1", "   "), null);
+  assert.equal(buildChatDraftKey("tb1", null), null);
+
+  assert.deepEqual(clampSelectionRange({ start: 2, end: 5 }, 10), { start: 2, end: 5 });
+  assert.deepEqual(clampSelectionRange({ start: 7, end: 3 }, 10), { start: 3, end: 7 });
+  assert.deepEqual(clampSelectionRange({ start: -4, end: 99 }, 6), { start: 0, end: 6 });
+  assert.deepEqual(clampSelectionRange(null, 8), { start: 8, end: 8 });
+  assert.deepEqual(clampSelectionRange({ start: NaN, end: 2 }, 5), { start: 5, end: 5 });
+  assert.deepEqual(clampSelectionRange({ start: 1, end: 4 }, -3), { start: 0, end: 0 });
+});
+
+test("createChatDraftStore isolates drafts per chat, preserves whitespace/attachments/selection, and bounds size via LRU", () => {
+  const store = createChatDraftStore({ maxEntries: 2 });
+
+  const attachmentsA = ["/tmp/a.txt"];
+  assert.equal(
+    store.save("tb1::t1", {
+      text: "Draft for chat A",
+      attachedFiles: attachmentsA,
+      selectedRange: { start: 5, end: 9 },
+    }),
+    true,
+  );
+  // Mutating original array must not mutate stored snapshot
+  attachmentsA.push("/tmp/mutated.txt");
+
+  // Switching to chat B starts empty and stores its own draft independently
+  assert.deepEqual(store.get("tb2::t2"), {
+    text: "",
+    attachedFiles: [],
+    selectedRange: { start: 0, end: 0 },
+  });
+  store.save("tb2::t2", {
+    text: "   ",
+    attachedFiles: [],
+    selectedRange: { start: 1, end: 3 },
+  });
+
+  // Returning to chat A restores exact draft without leakage from chat B
+  const restoredA = store.get("tb1::t1");
+  assert.deepEqual(restoredA, {
+    text: "Draft for chat A",
+    attachedFiles: ["/tmp/a.txt"],
+    selectedRange: { start: 5, end: 9 },
+  });
+  restoredA.attachedFiles.push("/tmp/mutated-after-get.txt");
+  assert.deepEqual(store.get("tb1::t1").attachedFiles, ["/tmp/a.txt"]);
+
+  // Whitespace-only draft in chat B stays preserved
+  assert.equal(store.get("tb2::t2").text, "   ");
+
+  // Saving empty text + empty attachments removes entry cleanly
+  assert.equal(store.save("tb2::t2", { text: "", attachedFiles: [] }), false);
+  assert.equal(store.has("tb2::t2"), false);
+  assert.equal(store.size(), 1);
+
+  // LRU eviction keeps recently accessed entries over oldest stale entries
+  store.save("tb2::t2", { text: "B" });
+  store.get("tb1::t1"); // refresh tb1::t1 recency so tb2::t2 is oldest
+  store.save("tb3::t3", { text: "C" });
+  assert.equal(store.size(), 2);
+  assert.equal(store.has("tb1::t1"), true);
+  assert.equal(store.has("tb3::t3"), true);
+  assert.equal(store.has("tb2::t2"), false);
+
+  // delete() removes sent draft without affecting sibling chats
+  assert.equal(store.delete("tb1::t1"), true);
+  assert.equal(store.has("tb1::t1"), false);
+  assert.equal(store.get("tb3::t3").text, "C");
+
+  store.clear();
+  assert.equal(store.size(), 0);
+});
+
+test("regression: mods/agent-chat/main.js isolates composer drafts per chat without synchronous render set_value", () => {
+  const src = fs.readFileSync(path.resolve("mods/agent-chat/main.js"), "utf8");
+  for (const needle of [
+    "this.draftStore = createChatDraftStore();",
+    "this.composerDraftKey = null;",
+    "this.restoringComposer = false;",
+    "setComposerValueSilently(",
+    "saveCurrentComposerDraft()",
+    "restoreComposerDraft(",
+    "this.restoreComposerDraft(this.activeAgentKey);",
+  ]) {
+    assert.equal(src.includes(needle), true, `expected ${needle} in mods/agent-chat/main.js`);
+  }
+
+  const switchIdx = src.indexOf("scheduleAgentSwitch(agent, tabId, spaceFolder, cx)");
+  const timerIdx = src.indexOf("this.pendingSwitchTask = cx.timer.after(0", switchIdx);
+  assert.ok(switchIdx !== -1 && timerIdx > switchIdx);
+  const syncSwitchBody = src.slice(switchIdx, timerIdx);
+  assert.equal(syncSwitchBody.includes("set_value"), false);
+  assert.equal(syncSwitchBody.includes("setComposerValueSilently"), false);
+  assert.equal(syncSwitchBody.includes("restoreComposerDraft"), false);
 });

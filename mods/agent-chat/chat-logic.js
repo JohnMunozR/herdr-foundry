@@ -1995,3 +1995,112 @@ export function createSeenMarkerTracker({
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Per-Chat Composer Draft Store
+// ---------------------------------------------------------------------------
+
+/**
+ * Build a stable draft key scoped to `(tabId, agentAddress)`.
+ * Returns `null` when `agentAddress` is missing or blank.
+ */
+export function buildChatDraftKey(tabId, agentAddress) {
+  const addr = typeof agentAddress === "string" ? agentAddress.trim() : "";
+  if (!addr) return null;
+  const tab = typeof tabId === "string" ? tabId.trim() : "";
+  return `${tab}::${addr}`;
+}
+
+/**
+ * Clamp a `{ start, end }` selection range to `[0, textLength]` with `start <= end`.
+ * Defaults to the end of text when the range is missing or non-finite.
+ */
+export function clampSelectionRange(range, textLength) {
+  const len =
+    typeof textLength === "number" && Number.isFinite(textLength)
+      ? Math.max(0, Math.floor(textLength))
+      : 0;
+  if (
+    !range ||
+    typeof range !== "object" ||
+    typeof range.start !== "number" ||
+    !Number.isFinite(range.start) ||
+    typeof range.end !== "number" ||
+    !Number.isFinite(range.end)
+  ) {
+    return { start: len, end: len };
+  }
+  const a = Math.max(0, Math.min(len, Math.floor(range.start)));
+  const b = Math.max(0, Math.min(len, Math.floor(range.end)));
+  return a <= b ? { start: a, end: b } : { start: b, end: a };
+}
+
+/**
+ * Bounded LRU store isolating composer text, attachments, and selection per chat.
+ */
+export function createChatDraftStore({ maxEntries = 64 } = {}) {
+  const entries = new Map();
+  const cap = Math.max(1, Number(maxEntries) || 64);
+
+  return {
+    save(key, { text = "", attachedFiles = [], selectedRange = null } = {}) {
+      if (typeof key !== "string" || !key.trim()) return false;
+      const normText = typeof text === "string" ? text : "";
+      const normFiles = Array.isArray(attachedFiles)
+        ? attachedFiles.filter((p) => typeof p === "string" && p.length > 0)
+        : [];
+      if (normText.length === 0 && normFiles.length === 0) {
+        entries.delete(key);
+        return false;
+      }
+      if (entries.has(key)) {
+        entries.delete(key);
+      } else if (entries.size >= cap) {
+        const oldest = entries.keys().next().value;
+        if (oldest !== undefined) entries.delete(oldest);
+      }
+      entries.set(key, {
+        text: normText,
+        attachedFiles: [...normFiles],
+        selectedRange:
+          selectedRange && typeof selectedRange === "object"
+            ? clampSelectionRange(selectedRange, normText.length)
+            : null,
+      });
+      return true;
+    },
+
+    get(key) {
+      if (typeof key !== "string" || !key.trim()) {
+        return { text: "", attachedFiles: [], selectedRange: { start: 0, end: 0 } };
+      }
+      const entry = entries.get(key);
+      if (!entry) {
+        return { text: "", attachedFiles: [], selectedRange: { start: 0, end: 0 } };
+      }
+      entries.delete(key);
+      entries.set(key, entry);
+      return {
+        text: entry.text,
+        attachedFiles: [...entry.attachedFiles],
+        selectedRange: clampSelectionRange(entry.selectedRange, entry.text.length),
+      };
+    },
+
+    has(key) {
+      return typeof key === "string" && entries.has(key);
+    },
+
+    delete(key) {
+      return typeof key === "string" ? entries.delete(key) : false;
+    },
+
+    clear() {
+      entries.clear();
+    },
+
+    size() {
+      return entries.size;
+    },
+  };
+}
