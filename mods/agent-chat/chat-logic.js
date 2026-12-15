@@ -1776,6 +1776,214 @@ export function summarizeSessionUsage(parserState = null, groupedItems = []) {
   };
 }
 
+function extractPastedAttrId(attrText) {
+  const m = /(?:^|\s)id\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(String(attrText || ""));
+  return m ? (m[1] ?? m[2] ?? m[3] ?? "").trim() : "";
+}
+
+function findFirstClosingAfter(list, minStart) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].start < minStart) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < list.length ? list[lo] : null;
+}
+
+/**
+ * Unwrap CLI/Claude Code `<pasted_content id="...">...</pasted_content>` wrapper tags
+ * while preserving tags inside Markdown fenced code blocks or inline backtick spans.
+ */
+export function unwrapPastedContentTags(rawText) {
+  const input = String(rawText ?? "");
+  if (!input) return "";
+  const fastCheck = input.toLowerCase();
+  if (!fastCheck.includes("<pasted_content") && !fastCheck.includes("<pasted-content")) {
+    return input;
+  }
+
+  // Single linear pass to index closing tags so unclosed/mismatched tags remain O(n log n).
+  const allCloses = new Map();
+  const noIdCloses = new Map();
+  const closesByTagAndId = new Map();
+  let scanIdx = 0;
+  while (scanIdx < input.length) {
+    const start = input.indexOf("</", scanIdx);
+    if (start === -1) break;
+    const prefix = input.slice(start + 2, start + 17).toLowerCase();
+    let tagName = "";
+    if (prefix.startsWith("pasted_content")) tagName = "pasted_content";
+    else if (prefix.startsWith("pasted-content")) tagName = "pasted-content";
+    if (!tagName) {
+      scanIdx = start + 2;
+      continue;
+    }
+    const afterNameIdx = start + 2 + tagName.length;
+    const delim = input[afterNameIdx];
+    if (delim !== ">" && delim !== " " && delim !== "\t") {
+      scanIdx = afterNameIdx;
+      continue;
+    }
+    const end = input.indexOf(">", afterNameIdx);
+    if (end === -1) break;
+    const innerClose = input.slice(afterNameIdx, end);
+    if (innerClose.includes("<") || innerClose.includes("\n") || innerClose.includes("\r")) {
+      scanIdx = start + 2;
+      continue;
+    }
+    const id = extractPastedAttrId(innerClose);
+    const entry = { tagName, start, end, id };
+    if (!allCloses.has(tagName)) allCloses.set(tagName, []);
+    allCloses.get(tagName).push(entry);
+    if (id) {
+      const key = `${tagName}:${id}`;
+      if (!closesByTagAndId.has(key)) closesByTagAndId.set(key, []);
+      closesByTagAndId.get(key).push(entry);
+    } else {
+      if (!noIdCloses.has(tagName)) noIdCloses.set(tagName, []);
+      noIdCloses.get(tagName).push(entry);
+    }
+    scanIdx = end + 1;
+  }
+
+  let out = "";
+  let pos = 0;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let inlineTicks = 0;
+  let atLineStart = true;
+
+  while (pos < input.length) {
+    if (atLineStart) {
+      let ls = pos;
+      while (ls < input.length && (input[ls] === " " || input[ls] === "\t")) ls += 1;
+      const ch = input[ls];
+      if (ch === "`" || ch === "~") {
+        let runLen = 0;
+        while (ls + runLen < input.length && input[ls + runLen] === ch) runLen += 1;
+        if (runLen >= 3) {
+          const nl = input.indexOf("\n", ls + runLen);
+          const lineEnd = nl === -1 ? input.length : nl + 1;
+          const restOfLine = input.slice(ls + runLen, nl === -1 ? input.length : nl).replace(/\r$/, "");
+          if (!inFence && (ch !== "`" || !restOfLine.includes("`"))) {
+            inFence = true;
+            fenceChar = ch;
+            fenceLen = runLen;
+            inlineTicks = 0;
+            out += input.slice(pos, lineEnd);
+            pos = lineEnd;
+            atLineStart = true;
+            continue;
+          }
+          if (inFence && ch === fenceChar && runLen >= fenceLen && /^[ \t]*$/.test(restOfLine)) {
+            inFence = false;
+            fenceChar = "";
+            fenceLen = 0;
+            out += input.slice(pos, lineEnd);
+            pos = lineEnd;
+            atLineStart = true;
+            continue;
+          }
+        }
+      }
+      if (inFence) {
+        const nl = input.indexOf("\n", pos);
+        const lineEnd = nl === -1 ? input.length : nl + 1;
+        out += input.slice(pos, lineEnd);
+        pos = lineEnd;
+        atLineStart = true;
+        continue;
+      }
+    }
+
+    const ch = input[pos];
+    if (ch === "\n") {
+      inlineTicks = 0;
+      atLineStart = true;
+      out += "\n";
+      pos += 1;
+      continue;
+    }
+    if (ch === "\r") {
+      if (input[pos + 1] === "\n") {
+        inlineTicks = 0;
+        atLineStart = true;
+        out += "\r\n";
+        pos += 2;
+      } else {
+        atLineStart = false;
+        out += "\r";
+        pos += 1;
+      }
+      continue;
+    }
+
+    if (ch === "`") {
+      let ticks = 0;
+      while (pos + ticks < input.length && input[pos + ticks] === "`") ticks += 1;
+      if (inlineTicks === 0) inlineTicks = ticks;
+      else if (ticks === inlineTicks) inlineTicks = 0;
+      atLineStart = false;
+      out += input.slice(pos, pos + ticks);
+      pos += ticks;
+      continue;
+    }
+
+    if (inlineTicks === 0 && ch === "<") {
+      const openSlice = input.slice(pos + 1, pos + 16).toLowerCase();
+      let tagName = "";
+      if (openSlice.startsWith("pasted_content")) tagName = "pasted_content";
+      else if (openSlice.startsWith("pasted-content")) tagName = "pasted-content";
+
+      if (tagName) {
+        const afterNameIdx = pos + 1 + tagName.length;
+        const delim = input[afterNameIdx];
+        if (delim === ">" || delim === " " || delim === "\t") {
+          const tagEnd = input.indexOf(">", afterNameIdx);
+          if (tagEnd !== -1) {
+            const attrText = input.slice(afterNameIdx, tagEnd);
+            if (!attrText.includes("<") && !attrText.includes("\n") && !attrText.includes("\r")) {
+              const openId = extractPastedAttrId(attrText);
+              const matchedClose = openId
+                ? findFirstClosingAfter(closesByTagAndId.get(`${tagName}:${openId}`), tagEnd + 1)
+                  || findFirstClosingAfter(noIdCloses.get(tagName), tagEnd + 1)
+                : findFirstClosingAfter(allCloses.get(tagName), tagEnd + 1);
+
+              if (matchedClose) {
+                let inner = input.slice(tagEnd + 1, matchedClose.start);
+                inner = inner.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+                out += inner;
+                pos = matchedClose.end + 1;
+                atLineStart = pos > 0 && input[pos - 1] === "\n";
+                continue;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    atLineStart = false;
+    let nextPos = input.length;
+    const a = input.indexOf("\n", pos + 1);
+    if (a !== -1 && a < nextPos) nextPos = a;
+    const r = input.indexOf("\r", pos + 1);
+    if (r !== -1 && r < nextPos) nextPos = r;
+    const b = input.indexOf("`", pos + 1);
+    if (b !== -1 && b < nextPos) nextPos = b;
+    const lt = input.indexOf("<", pos + 1);
+    if (lt !== -1 && lt < nextPos) nextPos = lt;
+    out += input.slice(pos, nextPos);
+    pos = nextPos;
+  }
+
+  return out;
+}
+
 /**
  * Extract the first human-readable prompt title from the head of a JSONL transcript.
  */
@@ -1789,11 +1997,12 @@ export function extractFirstPromptFromTranscriptHead(rawHead, maxChars = 72) {
       // Claude Code user entry (skip synthetic meta/compaction/notification envelopes)
       if (obj.type === "user" && obj.message && !obj.isMeta && !obj.isCompactSummary && !obj.isVisibleInTranscriptOnly) {
         const content = obj.message.content;
-        const text = typeof content === "string"
+        const rawText = typeof content === "string"
           ? content
           : Array.isArray(content)
             ? content.map((b) => (typeof b === "string" ? b : b?.text || "")).join(" ")
             : "";
+        const text = unwrapPastedContentTags(rawText);
         if (/^\s*<(?:task-notification|teammate-message|local-command-caveat|command-name|local-command-stdout)\b/i.test(text)) {
           continue;
         }
@@ -1809,7 +2018,7 @@ export function extractFirstPromptFromTranscriptHead(rawHead, maxChars = 72) {
           const txt = typeof p?.text === "string" ? p.text : "";
           const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(txt);
           if (m && m[1]) {
-            const cleaned = m[1].replace(/\s+/g, " ").trim();
+            const cleaned = unwrapPastedContentTags(m[1]).replace(/\s+/g, " ").trim();
             if (cleaned) {
               return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
             }

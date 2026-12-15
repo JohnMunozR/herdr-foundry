@@ -8,6 +8,7 @@ import {
   stripAnsi,
   summarizeToolCall,
   truncatePreview,
+  unwrapPastedContentTags,
 } from "./chat-logic.js";
 
 export function createParserState(kind = "claude") {
@@ -410,6 +411,7 @@ export function parseClaudeUserText(rawText) {
     remaining = stripXmlTagBlocks(remaining, "bash-stderr");
   }
 
+  remaining = unwrapPastedContentTags(remaining);
   const finalUserText = remaining.trim();
   if (finalUserText) {
     items.push({ kind: "user", text: finalUserText });
@@ -566,9 +568,9 @@ function feedClaudeObject(state, obj) {
 export function extractAgyUserRequest(content) {
   const s = String(content || "");
   const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(s);
-  if (match) return match[1].trim();
-  const stripped = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "").trim();
-  return stripped;
+  if (match) return unwrapPastedContentTags(match[1]).trim();
+  const stripped = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "");
+  return unwrapPastedContentTags(stripped).trim();
 }
 
 function closeOpenAgyCalls(state, beforeStep) {

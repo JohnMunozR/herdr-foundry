@@ -1032,4 +1032,82 @@ describe("AgentChat end-to-end functional flows", () => {
       await fs.rm(fakeHome, { recursive: true, force: true });
     }
   });
+
+  it("renders pasted Claude user transcript blocks cleanly without <pasted_content> wrapper tags", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agent-chat-pasted-tag-"));
+    try {
+      const pid = 42424;
+      const sessionId = "sess-paste-2858";
+      const sessionsDir = path.join(fakeHome, ".claude", "sessions");
+      const projectsDir = path.join(fakeHome, ".claude", "projects", "-repo");
+      await fs.mkdir(sessionsDir, { recursive: true });
+      await fs.mkdir(projectsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(sessionsDir, `${pid}.json`),
+        JSON.stringify({ pid, sessionId, cwd: "/repo" }),
+        "utf8",
+      );
+
+      const pastedUserContent = [
+        "Revisa estas queries:",
+        '<pasted_content id="2858">',
+        "Estos son los resultados de las queries",
+        "p2p_transaction_id type trx_type",
+        "14244716 PAGO_1_1 NATIONAL",
+        '</pasted_content id="2858">',
+      ].join("\n");
+
+      const jsonlLines = [
+        JSON.stringify({
+          type: "user",
+          uuid: "u-pasted-1",
+          timestamp: "2026-12-15T18:40:54Z",
+          message: { role: "user", content: pastedUserContent },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-pasted-1",
+          timestamp: "2026-12-15T18:40:56Z",
+          message: {
+            role: "assistant",
+            model: "claude-sonnet-5-5",
+            content: [{ type: "text", text: "Listo, revisado." }],
+          },
+        }),
+      ].join("\n") + "\n";
+      await fs.writeFile(path.join(projectsDir, `${sessionId}.jsonl`), jsonlLines, "utf8");
+
+      mockState.home = fakeHome;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "get" && args[1] === "t1") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ address: "t1", cwd: "/repo", foreground: { pid } }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      await cx.flush();
+
+      const userRow = view.groupedItems.find((i) => i.kind === "user");
+      assert.ok(userRow, "expected parsed user row from Claude transcript");
+      assert.equal(userRow.text.includes("pasted_content"), false);
+      assert.match(userRow.text, /Revisa estas queries:\nEstos son los resultados de las queries\np2p_transaction_id type trx_type/);
+
+      const prepared = view.getPreparedRow(userRow, userRow.id, "tb-a::t1", 720, 13.5);
+      assert.ok(prepared?.escaped);
+      assert.equal(prepared.escaped.includes("pasted_content"), false);
+      assert.match(prepared.escaped, /Estos son los resultados de las queries/);
+
+      view.close();
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
 });

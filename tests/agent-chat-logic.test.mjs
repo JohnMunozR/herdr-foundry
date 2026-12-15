@@ -64,6 +64,7 @@ import {
   splitCodePillLines,
   stripSubmitNewline,
   summarizeSessionUsage,
+  unwrapPastedContentTags,
 } from "../mods/agent-chat/chat-logic.js";
 
 import {
@@ -1832,4 +1833,117 @@ test("resolveActiveModelState and buildModelDropdownEntries isolate pre-interact
 
   assert.equal(buildModelSwitchCommand("claude", "claude-sonnet-5-5"), "/model claude-sonnet-5-5");
   assert.equal(buildModelSwitchCommand("claude", "   "), "");
+});
+
+test("unwrapPastedContentTags removes pasted wrapper envelopes across chat, agy, and titles while preserving code contexts", () => {
+  // Exact screenshot pattern: typed prefix / raw block wrapped in <pasted_content id="2858">...</pasted_content id="2858">
+  const screenshotPayload = [
+    '<pasted_content id="2858">',
+    "Estos son los resultados de las queries",
+    "p2p_transaction_id type trx_type comment platform device",
+    "14244716 PAGO_1_1 NATIONAL Virtual:CCA:0012|086019049777|261208|",
+    "total_p2p cuentas_destino primero ultimo",
+    "30055 3017 2026-11-01T00:04:56 2026-12-15T18:40:54",
+    '</pasted_content id="2858">',
+  ].join("\n");
+  assert.equal(
+    unwrapPastedContentTags(screenshotPayload),
+    [
+      "Estos son los resultados de las queries",
+      "p2p_transaction_id type trx_type comment platform device",
+      "14244716 PAGO_1_1 NATIONAL Virtual:CCA:0012|086019049777|261208|",
+      "total_p2p cuentas_destino primero ultimo",
+      "30055 3017 2026-11-01T00:04:56 2026-12-15T18:40:54",
+    ].join("\n"),
+  );
+
+  // Mixed typed prefix + multiple pasted blocks + suffix + inline tag + standard closing tag + kebab-case
+  const mixed = [
+    "Por favor revisa esto:",
+    '<pasted_content id="1">',
+    "SELECT * FROM foo;",
+    '</pasted_content id="1">',
+    'Y compara <pasted_content id="9">foo bar</pasted_content id="9"> con:',
+    "<pasted-content>",
+    "SELECT * FROM bar;",
+    "</pasted-content>",
+    "Gracias",
+  ].join("\n");
+  assert.equal(
+    unwrapPastedContentTags(mixed),
+    [
+      "Por favor revisa esto:",
+      "SELECT * FROM foo;",
+      "Y compara foo bar con:",
+      "SELECT * FROM bar;",
+      "Gracias",
+    ].join("\n"),
+  );
+
+  // Opening with id + closing without id falls back cleanly; spoofed closer inside matching id block does not close early
+  assert.equal(
+    unwrapPastedContentTags('<pasted_content id="42">\nhi\n</pasted_content>'),
+    "hi",
+  );
+  assert.equal(
+    unwrapPastedContentTags('<pasted_content id="2858">\nline 1\nfake </pasted_content>\nline 2\n</pasted_content id="2858">'),
+    "line 1\nfake </pasted_content>\nline 2",
+  );
+
+  // Unclosed tag and external fenced/inline code blocks stay untouched; code fence INSIDE a paste block is preserved
+  const unclosed = '<pasted_content id="1">\nunclosed body';
+  assert.equal(unwrapPastedContentTags(unclosed), unclosed);
+
+  const fencedOuter = "```xml\n<pasted_content id=\"1\">\nhi\n</pasted_content id=\"1\">\n```";
+  assert.equal(unwrapPastedContentTags(fencedOuter), fencedOuter);
+
+  const inlineTickOuter = 'Example `<pasted_content id="1">hi</pasted_content id="1">` here';
+  assert.equal(unwrapPastedContentTags(inlineTickOuter), inlineTickOuter);
+
+  const fencedInner = '<pasted_content id="2">\n```sql\nSELECT 1;\n```\n</pasted_content id="2">';
+  assert.equal(unwrapPastedContentTags(fencedInner), "```sql\nSELECT 1;\n```");
+
+  // Transcript parser & prompt head extractor unwrap cleanly
+  const state = createParserState("claude");
+  feedTranscriptChunk(
+    state,
+    JSON.stringify({
+      type: "user",
+      uuid: "u-paste-1",
+      timestamp: "2026-12-15T18:40:54Z",
+      message: {
+        role: "user",
+        content: `Analiza estas filas:\n${screenshotPayload}`,
+      },
+    }) + "\n",
+  );
+  assert.equal(state.items.length, 1);
+  assert.equal(state.items[0].kind, "user");
+  assert.equal(state.items[0].text.includes("pasted_content"), false);
+  assert.match(state.items[0].text, /^Analiza estas filas:\nEstos son los resultados de las queries/);
+
+  const parsedUser = parseClaudeUserText(screenshotPayload);
+  assert.equal(parsedUser.length, 1);
+  assert.equal(parsedUser[0].text.startsWith("Estos son los resultados de las queries"), true);
+  assert.equal(parsedUser[0].text.includes("pasted_content"), false);
+
+  assert.equal(
+    extractAgyUserRequest(`<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>\n<USER_REQUEST>\n${screenshotPayload}\n</USER_REQUEST>`),
+    [
+      "Estos son los resultados de las queries",
+      "p2p_transaction_id type trx_type comment platform device",
+      "14244716 PAGO_1_1 NATIONAL Virtual:CCA:0012|086019049777|261208|",
+      "total_p2p cuentas_destino primero ultimo",
+      "30055 3017 2026-11-01T00:04:56 2026-12-15T18:40:54",
+    ].join("\n"),
+  );
+
+  const jsonlHead = JSON.stringify({
+    type: "user",
+    uuid: "u-head-1",
+    message: { role: "user", content: screenshotPayload },
+  });
+  const title = extractFirstPromptFromTranscriptHead(jsonlHead, 72);
+  assert.equal(title.includes("pasted_content"), false);
+  assert.equal(title.startsWith("Estos son los resultados de las queries"), true);
 });
