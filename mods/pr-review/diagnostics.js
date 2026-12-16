@@ -17,6 +17,7 @@ import {
   DEFAULT_SPAWN_STORM_THRESHOLD,
   DEFAULT_WATCHER_HIGH_THRESHOLD,
   DEFAULT_EVENT_LOOP_STALL_MS,
+  DEFAULT_EVENT_LOOP_SLEEP_THRESHOLD_MS,
   createRingBuffer,
   normalizeLogEntry,
   serializeError,
@@ -27,6 +28,7 @@ import {
   selectReportsToPrune,
   isProbableOomError,
   formatCrashRecord,
+  classifyEventLoopLag,
 } from "./diagnostics-logic.js";
 
 const DEFAULT_FLUSH_DEBOUNCE_MS = 2000;
@@ -630,7 +632,15 @@ export function createModLogger(modName, opts = {}) {
       }
       return n;
     },
-    startEventLoopMonitor(cx, { intervalMs = 5000, stallThresholdMs = DEFAULT_EVENT_LOOP_STALL_MS, getPhase = null } = {}) {
+    startEventLoopMonitor(
+      cx,
+      {
+        intervalMs = 5000,
+        stallThresholdMs = DEFAULT_EVENT_LOOP_STALL_MS,
+        sleepThresholdMs = DEFAULT_EVENT_LOOP_SLEEP_THRESHOLD_MS,
+        getPhase = null,
+      } = {},
+    ) {
       if (disposed || !cx?.timer?.every) return null;
       if (loopMonitorTimer) {
         try { loopMonitorTimer.cancel?.(); } catch {}
@@ -641,7 +651,8 @@ export function createModLogger(modName, opts = {}) {
         const now = Date.now();
         const lagMs = now - lastTick - intervalMs;
         lastTick = now;
-        if (lagMs >= stallThresholdMs) {
+        // Ignore multi-minute wall-clock jumps caused by OS sleep/hibernate wakeup.
+        if (classifyEventLoopLag(lagMs, { stallThresholdMs, sleepThresholdMs }) === "stall") {
           stallCount += 1;
           const phase = typeof getPhase === "function" ? String(getPhase() || "") : "";
           record("perf", "perf.eventLoopStall", phase ? { phase, intervalMs } : { intervalMs }, undefined, lagMs, tickCx, false);

@@ -19,7 +19,11 @@ import {
   isProbableOomError,
   formatCrashRecord,
   summarizePerformanceMetrics,
+  DEFAULT_EVENT_LOOP_STALL_MS,
+  DEFAULT_EVENT_LOOP_SLEEP_THRESHOLD_MS,
+  classifyEventLoopLag,
 } from "../shared/diagnostics-logic.js";
+import { execFileSync } from "node:child_process";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
@@ -282,5 +286,106 @@ describe("shared diagnostics engine & cross-mod sync parity", () => {
     const src = readFileSync(resolve(ROOT, "shared/diagnostics.js"), "utf8");
     assert.match(src, /name:\s*"foundry\.openFolder"/);
     assert.match(src, /args:\s*\{\s*path:\s*diagDir,\s*label:\s*"Open folder"\s*\}/);
+  });
+
+  it("classifyEventLoopLag separates normal ticks, JS event-loop stalls, and OS sleep/hibernate wakeups", () => {
+    assert.equal(DEFAULT_EVENT_LOOP_STALL_MS, 1500);
+    assert.equal(DEFAULT_EVENT_LOOP_SLEEP_THRESHOLD_MS, 60_000);
+
+    assert.equal(classifyEventLoopLag(0), "ok");
+    assert.equal(classifyEventLoopLag(-500), "ok");
+    assert.equal(classifyEventLoopLag(1499), "ok");
+    assert.equal(classifyEventLoopLag(Number.NaN), "ok");
+    assert.equal(classifyEventLoopLag(Number.POSITIVE_INFINITY), "ok");
+
+    assert.equal(classifyEventLoopLag(1500), "stall");
+    assert.equal(classifyEventLoopLag(5200), "stall");
+    assert.equal(classifyEventLoopLag(59_999), "stall");
+
+    // Windows diagnostic crash logs showed 9.8h (35529580ms) and 34h (123018185ms) sleep-wake jumps
+    assert.equal(classifyEventLoopLag(60_000), "sleep");
+    assert.equal(classifyEventLoopLag(35_529_580), "sleep");
+    assert.equal(classifyEventLoopLag(123_018_185), "sleep");
+
+    assert.equal(
+      classifyEventLoopLag(4000, { stallThresholdMs: 2000, sleepThresholdMs: 5000 }),
+      "stall",
+    );
+    assert.equal(
+      classifyEventLoopLag(5000, { stallThresholdMs: 2000, sleepThresholdMs: 5000 }),
+      "sleep",
+    );
+  });
+
+  it("startEventLoopMonitor ignores OS sleep/hibernate clock jumps while recording real stalls", () => {
+    const diagUrl = new URL("../shared/diagnostics.js", import.meta.url).href;
+    const script = `
+      import moduleApi from "node:module";
+      moduleApi.registerHooks({
+        resolve(specifier, ctx, next) {
+          if (["herdr", "gpui-kit", "gpui-base", "fs/promises"].includes(specifier)) {
+            return { shortCircuit: true, url: "diagclock:" + specifier };
+          }
+          return next(specifier, ctx);
+        },
+        load(url, ctx, next) {
+          if (url === "diagclock:gpui-kit") {
+            return { shortCircuit: true, format: "module", source: "export const div = () => ({}); export const svg = () => ({});" };
+          }
+          if (url === "diagclock:gpui-base") {
+            return { shortCircuit: true, format: "module", source: "export const v_flex = () => ({}); export const h_flex = () => ({});" };
+          }
+          if (url === "diagclock:fs/promises") {
+            return { shortCircuit: true, format: "module", source: "export const exists = async () => false; export const mkdir = async () => {}; export const writeFile = async () => {};" };
+          }
+          if (url === "diagclock:herdr") {
+            return {
+              shortCircuit: true,
+              format: "module",
+              source: "export const appHome = () => '/tmp'; export const window = () => ({ platform: 'windows' }); export const spaces = () => []; export const shared = () => undefined; export const setShared = () => {}; export const notify = () => {}; export const theme = () => ({}); export const settings = () => ({}); export const layout = () => ({});",
+            };
+          }
+          return next(url, ctx);
+        },
+      });
+      let fakeNow = 1_000_000;
+      Date.now = () => fakeNow;
+      const { createModLogger } = await import(${JSON.stringify(diagUrl)});
+      const logger = createModLogger("test-mod", { version: "1.0.0" });
+      let everyFn = null;
+      const fakeCx = {
+        timer: {
+          every(_ms, fn) {
+            everyFn = fn;
+            return { cancel() {} };
+          },
+        },
+      };
+      logger.startEventLoopMonitor(fakeCx, { intervalMs: 5000, getPhase: () => "snapshots" });
+      // 1) Normal tick (5000ms elapsed -> 0ms lag)
+      fakeNow += 5000;
+      everyFn({});
+      // 2) Sleep wakeup jump (5000ms + 120000ms -> sleep, ignored)
+      fakeNow += 125_000;
+      everyFn({});
+      // 3) Real JS stall after wakeup (5000ms + 3200ms -> 3200ms stall recorded)
+      fakeNow += 8200;
+      everyFn({});
+      const stats = logger.getPerfStats();
+      const entries = logger.getEntries();
+      console.log(JSON.stringify({
+        eventLoopStalls: stats.stallCount,
+        timelineEvents: entries.map((e) => ({ event: e.event, durationMs: e.durationMs, phase: e.data?.phase })),
+      }));
+    `;
+    const raw = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+    });
+    const out = JSON.parse(raw.trim());
+    assert.equal(out.eventLoopStalls, 1);
+    const stalls = out.timelineEvents.filter((e) => e.event === "perf.eventLoopStall");
+    assert.equal(stalls.length, 1);
+    assert.equal(stalls[0].durationMs, 3200);
+    assert.equal(stalls[0].phase, "snapshots");
   });
 });

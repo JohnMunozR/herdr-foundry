@@ -77,7 +77,15 @@ import {
 } from "../mods/agent-chat/session-locator.js";
 
 import {
+  MAX_TRANSCRIPT_LINE_CHARS,
+  MAX_PARTIAL_LINE_CHARS,
+  MAX_TRANSCRIPT_ITEMS,
+  MAX_TRANSCRIPT_READ_BYTES,
+  MAX_FULL_READ_FALLBACK_BYTES,
   createParserState,
+  pruneParserState,
+  planTranscriptRead,
+  buildWindowsTailReadScript,
   feedTranscriptChunk,
   extractAgyUserRequest,
   parseClaudeUserText,
@@ -1946,4 +1954,118 @@ test("unwrapPastedContentTags removes pasted wrapper envelopes across chat, agy,
   const title = extractFirstPromptFromTranscriptHead(jsonlHead, 72);
   assert.equal(title.includes("pasted_content"), false);
   assert.equal(title.startsWith("Estos son los resultados de las queries"), true);
+});
+
+test("planTranscriptRead plans noop, full, bounded tail, incremental delta, and truncation resets cleanly", () => {
+  assert.equal(MAX_TRANSCRIPT_READ_BYTES, 2 * 1024 * 1024);
+  assert.equal(MAX_FULL_READ_FALLBACK_BYTES, 8 * 1024 * 1024);
+
+  // Empty file
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 0, prevByteOffset: 0, hasState: false, maxTailBytes: 1000 }),
+    { mode: "noop", startByte: 0, length: 0, resetState: false, dropLeadingPartial: false },
+  );
+  // Truncated to 0 with prior state -> reset
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 0, prevByteOffset: 500, hasState: true, maxTailBytes: 1000 }),
+    { mode: "noop", startByte: 0, length: 0, resetState: true, dropLeadingPartial: false },
+  );
+  // Unchanged offset
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 500, prevByteOffset: 500, hasState: true, maxTailBytes: 1000 }),
+    { mode: "noop", startByte: 500, length: 0, resetState: false, dropLeadingPartial: false },
+  );
+  // Small file <= cap
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 500, prevByteOffset: 0, hasState: false, maxTailBytes: 1000 }),
+    { mode: "full", startByte: 0, length: 500, resetState: true, dropLeadingPartial: false },
+  );
+  // First load of multi-MB file -> bounded tail with dropLeadingPartial
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 5000, prevByteOffset: 0, hasState: false, maxTailBytes: 1000 }),
+    { mode: "tail", startByte: 4000, length: 1000, resetState: true, dropLeadingPartial: true },
+  );
+  // Incremental growth within cap -> delta only
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 5250, prevByteOffset: 5000, hasState: true, maxTailBytes: 1000 }),
+    { mode: "delta", startByte: 5000, length: 250, resetState: false, dropLeadingPartial: false },
+  );
+  // Huge jump > cap -> reset & re-tail
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 8000, prevByteOffset: 5000, hasState: true, maxTailBytes: 1000 }),
+    { mode: "tail", startByte: 7000, length: 1000, resetState: true, dropLeadingPartial: true },
+  );
+  // Shrunk large file -> reset & re-tail
+  assert.deepEqual(
+    planTranscriptRead({ fileSize: 3000, prevByteOffset: 5000, hasState: true, maxTailBytes: 1000 }),
+    { mode: "tail", startByte: 2000, length: 1000, resetState: true, dropLeadingPartial: true },
+  );
+});
+
+test("feedTranscriptChunk skips >1MB oversized JSONL lines across chunks, handles CRLF, and prunes state", () => {
+  const state = createParserState("claude");
+  const validBefore = JSON.stringify({
+    type: "user",
+    uuid: "u-ok-1",
+    message: { role: "user", content: "before oversized\r\nline" },
+  });
+  const halfMega = "x".repeat(Math.floor(MAX_TRANSCRIPT_LINE_CHARS * 0.6));
+  const secondHalf = "y".repeat(Math.floor(MAX_TRANSCRIPT_LINE_CHARS * 0.6));
+  const oversizedHead = `{"type":"assistant","uuid":"huge","text":"${halfMega}`;
+  const oversizedTail = `${secondHalf}"}\r\n`;
+  const validAfter = JSON.stringify({
+    type: "assistant",
+    uuid: "a-ok-1",
+    message: { role: "assistant", content: [{ type: "text", text: "recovered cleanly" }] },
+  }) + "\r\n";
+
+  feedTranscriptChunk(state, `${validBefore}\r\n${oversizedHead}`);
+  assert.equal(state.skippingOversizedLine, false);
+  assert.equal(state.items.length, 1);
+
+  // Additional huge middle chunk crosses MAX_PARTIAL_LINE_CHARS -> drops partialLine & enters skip mode
+  feedTranscriptChunk(state, halfMega);
+  assert.equal(state.skippingOversizedLine, true);
+  assert.equal(state.partialLine, "");
+
+  // End of oversized line + valid next JSONL line
+  feedTranscriptChunk(state, `${oversizedTail}${validAfter}`);
+  assert.equal(state.skippingOversizedLine, false);
+  assert.equal(state.items.length, 2);
+  assert.equal(state.items[0].text, "before oversized\nline");
+  assert.equal(state.items[1].markdown, "recovered cleanly");
+
+  // Single-chunk line strictly larger than MAX_TRANSCRIPT_LINE_CHARS is skipped without breaking following line
+  const singleChunkOver = `{"type":"user","text":"${"z".repeat(MAX_TRANSCRIPT_LINE_CHARS + 32)}"}\n` +
+    JSON.stringify({ type: "user", uuid: "u-ok-2", message: { role: "user", content: "after single over" } }) + "\n";
+  feedTranscriptChunk(state, singleChunkOver);
+  assert.equal(state.items.length, 3);
+  assert.equal(state.items[2].text, "after single over");
+
+  // pruneParserState evicts older items when exceeding MAX_TRANSCRIPT_ITEMS + 100 and cleans openTools/agy maps
+  assert.equal(MAX_PARTIAL_LINE_CHARS, 1_048_576);
+  assert.equal(MAX_TRANSCRIPT_ITEMS, 600);
+  const bigState = createParserState("antigravity");
+  for (let i = 0; i < 710; i += 1) {
+    const item = { id: `it-${i}`, kind: "tool", text: `item ${i}` };
+    bigState.items.push(item);
+    bigState.openTools.set(`call-${i}`, item);
+    bigState.agy.slotOf.set(`call-${i}`, i);
+    bigState.agy.slot.set(i, item);
+  }
+  pruneParserState(bigState);
+  assert.equal(bigState.items.length, MAX_TRANSCRIPT_ITEMS);
+  assert.equal(bigState.items[0].id, "it-110");
+  assert.equal(bigState.openTools.has("call-0"), false);
+  assert.equal(bigState.openTools.has("call-709"), true);
+  assert.equal(bigState.agy.slot.has(0), false);
+});
+
+test("buildWindowsTailReadScript uses FileShare.ReadWrite, UTF-8 encoding, and escapes quotes", () => {
+  const script = buildWindowsTailReadScript("C:\\Dev\\user's repo\\sess.jsonl", 4096, 2048);
+  assert.match(script, /OutputEncoding = \[System\.Text\.Encoding\]::UTF8/);
+  assert.match(script, /FileShare\]::ReadWrite/);
+  assert.match(script, /'C:\\Dev\\user''s repo\\sess\.jsonl'/);
+  assert.match(script, /\[int64\]4096/);
+  assert.match(script, /\[int64\]2048/);
 });

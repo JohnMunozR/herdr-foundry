@@ -104,9 +104,13 @@ import {
   resolveClaudeSessionFile,
 } from "./session-locator.js";
 import {
+  MAX_FULL_READ_FALLBACK_BYTES,
+  MAX_TRANSCRIPT_READ_BYTES,
+  buildWindowsTailReadScript,
   createParserState,
   feedTranscriptChunk,
   parseFallbackTerminalText,
+  planTranscriptRead,
 } from "./transcript-parser.js";
 import { parseBlockedCard } from "./card-parser.js";
 import { classifyMarkdownLink } from "./markdown-view-logic.js";
@@ -343,6 +347,7 @@ export default class AgentChat extends View {
     this.lastRowMeasuredH = 0;
     this.breathTickCounter = 0;
     this.lastFallbackRaw = "";
+    this.lastTranscriptFileSig = "";
 
     this.refreshGate = createTranscriptRefreshGate();
     this.watcher = null;
@@ -383,6 +388,7 @@ export default class AgentChat extends View {
     this.draftStore?.clear?.();
     this.composerDraftKey = null;
     this.restoringComposer = false;
+    this.lastTranscriptFileSig = "";
     this.cancelModelConfirmTasks();
     this.modelCatalogCache?.clear?.();
     this.modelCatalogInFlight?.clear?.();
@@ -414,10 +420,12 @@ export default class AgentChat extends View {
       this.watcher = watchFolder(dirPath, () => {
         if (!isMainChatVisible()) return;
         try { this.watchDebounceTask?.cancel(); } catch {}
-        this.watchDebounceTask = cx.timer.after(WATCH_DEBOUNCE_MS, (cx) => {
-          this.watchDebounceTask = null;
-          this.refreshTranscript(cx, { forceLocate: false });
-        });
+        try {
+          this.watchDebounceTask = cx.timer.after(WATCH_DEBOUNCE_MS, (c) => {
+            this.watchDebounceTask = null;
+            c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: false }));
+          });
+        } catch {}
       });
     } catch {
       this.watcher = null;
@@ -525,7 +533,7 @@ export default class AgentChat extends View {
     if (!isActive && this.pollCounter % Math.max(1, Math.round(IDLE_POLL_MS / WORKING_POLL_MS)) !== 0) {
       return;
     }
-    this.refreshTranscript(cx, { forceLocate: !this.sessionPath });
+    cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: !this.sessionPath }));
   }
 
   cancelPendingSeenTask() {
@@ -756,6 +764,7 @@ export default class AgentChat extends View {
       this.autoScrollUntil = 0;
       this.lastRowMeasuredH = 0;
       this.lastFallbackRaw = "";
+      this.lastTranscriptFileSig = "";
       this.blockedCard = null;
       this.slashOutputs = [];
       this.cancelSlashCaptureTasks();
@@ -823,6 +832,7 @@ export default class AgentChat extends View {
         if (located?.path && located.path !== this.sessionPath) {
           this.sessionPath = located.path;
           this.sessionSource = located.source;
+          this.lastTranscriptFileSig = "";
           this.parserState = createParserState(kind);
           this.refreshGate.markTranscriptMutated();
           this.ensureWatcher(dirnameOf(located.path), cx);
@@ -890,7 +900,7 @@ export default class AgentChat extends View {
         try { this.refreshFollowUpTask?.cancel(); } catch {}
         this.refreshFollowUpTask = cx.timer.after(16, (c) => {
           this.refreshFollowUpTask = null;
-          this.refreshTranscript(c, { forceLocate: next.forceLocate });
+          c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: next.forceLocate }));
         });
       }
     }
@@ -957,22 +967,192 @@ export default class AgentChat extends View {
     return null;
   }
 
+  async readFileByteSlice(filePath, startByte, length, fileSize, mode = "tail") {
+    const safeStart = Math.max(0, Math.trunc(Number(startByte) || 0));
+    const safeLen = Math.max(1, Math.trunc(Number(length) || MAX_TRANSCRIPT_READ_BYTES));
+    if (typeof fs.open === "function") {
+      let fh = null;
+      try {
+        fh = await fs.open(filePath, "r");
+        const buf = new Uint8Array(safeLen);
+        let totalRead = 0;
+        while (totalRead < safeLen) {
+          const res = await fh.read(buf, totalRead, safeLen - totalRead, safeStart + totalRead);
+          const bytesRead = Number(res?.bytesRead || 0);
+          if (bytesRead <= 0) break;
+          totalRead += bytesRead;
+        }
+        if (totalRead === 0) return { text: "", bytesRead: 0, fullFileFallback: false };
+        const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
+        if (typeof TextDecoder === "function") {
+          return {
+            text: new TextDecoder("utf-8").decode(slice),
+            bytesRead: totalRead,
+            fullFileFallback: false,
+          };
+        }
+        if (typeof Buffer !== "undefined") {
+          return {
+            text: Buffer.from(slice).toString("utf8"),
+            bytesRead: totalRead,
+            fullFileFallback: false,
+          };
+        }
+      } catch {
+        // fall through to platform CLI tailer
+      } finally {
+        try { await fh?.close?.(); } catch {}
+      }
+    }
+
+    const isWin = safeWindowState()?.platform === "windows";
+    if (!isWin) {
+      const useOffsetTail = mode === "delta" && safeStart > 0;
+      const tailArg = useOffsetTail ? `+${safeStart + 1}` : String(safeLen);
+      const res = await exec("tail", ["-c", tailArg, filePath], { timeout: 3000 }).catch(() => null);
+      if (res?.code === 0 && typeof res.stdout === "string") {
+        let bytesRead = safeLen;
+        if (useOffsetTail) {
+          if (typeof TextEncoder === "function") {
+            bytesRead = new TextEncoder().encode(res.stdout).length;
+          } else if (typeof Buffer !== "undefined") {
+            bytesRead = Buffer.byteLength(res.stdout, "utf8");
+          }
+        }
+        return { text: res.stdout, bytesRead, fullFileFallback: false };
+      }
+    } else {
+      const script = buildWindowsTailReadScript(filePath, safeStart, safeLen);
+      const res = await exec("powershell", ["-NoProfile", "-Command", script], { timeout: 4000 }).catch(() => null);
+      if (res?.code === 0 && typeof res.stdout === "string") {
+        return { text: res.stdout, bytesRead: safeLen, fullFileFallback: false };
+      }
+    }
+
+    if (Number(fileSize || 0) <= MAX_FULL_READ_FALLBACK_BYTES) {
+      const full = await fs.readFile(filePath, "utf8").catch(() => null);
+      if (typeof full === "string") {
+        return { text: full, bytesRead: Number(fileSize || full.length), fullFileFallback: true };
+      }
+    }
+    return null;
+  }
+
   async readIncrementalTranscript(filePath, kind, epoch) {
-    let full = "";
-    try {
-      full = await fs.readFile(filePath, "utf8");
-    } catch {
+    const st = typeof fs.stat === "function"
+      ? await fs.stat(filePath).catch(() => null)
+      : null;
+    if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
+
+    const fileSize = Number(st?.size);
+    const hasStatSize = Boolean(st) && Number.isFinite(fileSize) && fileSize >= 0;
+    const fileSig = st
+      ? `${filePath}|${hasStatSize ? fileSize : 0}:${Math.trunc(Number(st?.mtimeMs || 0))}`
+      : "";
+    if (fileSig && fileSig === this.lastTranscriptFileSig && this.parserState) {
       return false;
     }
-    if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
-    if (typeof full !== "string") return false;
-    if (!this.parserState || full.length < this.parserState.byteOffset) {
-      this.parserState = createParserState(kind);
-    }
-    if (full.length === this.parserState.byteOffset) return false;
 
-    const chunk = full.slice(this.parserState.byteOffset);
-    this.parserState.byteOffset = full.length;
+    let chunk = "";
+    if (hasStatSize) {
+      const prevByteOffset = this.parserState?.byteOffset || 0;
+      const plan = planTranscriptRead({
+        fileSize,
+        prevByteOffset,
+        hasState: Boolean(this.parserState),
+        maxTailBytes: MAX_TRANSCRIPT_READ_BYTES,
+      });
+
+      if (plan.mode === "noop") {
+        if (plan.resetState) {
+          this.parserState = createParserState(kind);
+          this.groupedItems = [];
+          this.refreshGate.markTranscriptMutated();
+          this.lastTranscriptFileSig = fileSig;
+          return true;
+        }
+        this.lastTranscriptFileSig = fileSig;
+        return false;
+      }
+
+      if (plan.mode === "full") {
+        let full = "";
+        try {
+          full = await fs.readFile(filePath, "utf8");
+        } catch {
+          return false;
+        }
+        if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
+        if (typeof full !== "string") return false;
+        const prevCharOffset = this.parserState?.charOffset || 0;
+        if (!this.parserState || plan.resetState || full.length < prevCharOffset) {
+          this.parserState = createParserState(kind);
+        }
+        chunk = full.slice(this.parserState.charOffset || 0);
+        this.parserState.charOffset = full.length;
+        this.parserState.byteOffset = fileSize;
+      } else {
+        const sliceRes = await this.readFileByteSlice(
+          filePath,
+          plan.startByte,
+          plan.length,
+          fileSize,
+          plan.mode,
+        );
+        if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
+        if (!sliceRes || typeof sliceRes.text !== "string") return false;
+        if (sliceRes.fullFileFallback) {
+          const fullText = sliceRes.text;
+          const prevCharOffset = this.parserState?.charOffset || 0;
+          if (plan.mode === "delta" && !plan.resetState && this.parserState && fullText.length >= prevCharOffset) {
+            chunk = fullText.slice(prevCharOffset);
+          } else {
+            this.parserState = createParserState(kind);
+            if (fullText.length > MAX_TRANSCRIPT_READ_BYTES) {
+              const tailed = fullText.slice(-MAX_TRANSCRIPT_READ_BYTES);
+              const nlIdx = tailed.indexOf("\n");
+              chunk = nlIdx >= 0 ? tailed.slice(nlIdx + 1) : "";
+            } else {
+              chunk = fullText;
+            }
+          }
+          this.parserState.charOffset = fullText.length;
+          this.parserState.byteOffset = fileSize;
+        } else {
+          if (!this.parserState || plan.resetState) {
+            this.parserState = createParserState(kind);
+          }
+          if (plan.dropLeadingPartial) {
+            const nlIdx = sliceRes.text.indexOf("\n");
+            chunk = nlIdx >= 0 ? sliceRes.text.slice(nlIdx + 1) : "";
+          } else {
+            chunk = sliceRes.text;
+          }
+          const readBytes = Number(sliceRes.bytesRead) || 0;
+          const nextOffset = readBytes > 0 ? plan.startByte + readBytes : fileSize;
+          this.parserState.byteOffset = nextOffset;
+          this.parserState.charOffset = nextOffset;
+        }
+      }
+    } else {
+      let full = "";
+      try {
+        full = await fs.readFile(filePath, "utf8");
+      } catch {
+        return false;
+      }
+      if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
+      if (typeof full !== "string") return false;
+      if (!this.parserState || full.length < this.parserState.byteOffset) {
+        this.parserState = createParserState(kind);
+      }
+      if (full.length === this.parserState.byteOffset) return false;
+      chunk = full.slice(this.parserState.byteOffset);
+      this.parserState.byteOffset = full.length;
+      this.parserState.charOffset = full.length;
+    }
+
+    if (fileSig) this.lastTranscriptFileSig = fileSig;
     if (!chunk) return false;
 
     const prevCount = this.parserState.items.length;
@@ -1056,8 +1236,8 @@ export default class AgentChat extends View {
       for (const k of keysList) {
         await hc(["keys", address, k]);
       }
-      cx.timer.after(220, (c) => this.captureSlashCommandOutput(address, entryId, beforeLines, command, c));
-      cx.timer.after(700, (c) => this.captureSlashCommandOutput(address, entryId, beforeLines, command, c));
+      cx.timer.after(220, (c) => c.spawn((sCx) => this.captureSlashCommandOutput(address, entryId, beforeLines, command, sCx)));
+      cx.timer.after(700, (c) => c.spawn((sCx) => this.captureSlashCommandOutput(address, entryId, beforeLines, command, sCx)));
     } catch (err) {
       this.logger?.error?.("slash-keys", err);
     }
@@ -1510,6 +1690,8 @@ export default class AgentChat extends View {
     const sendDraftKey = buildChatDraftKey(activeTab?.id, agent.address);
 
     const isSlash = isSlashCommandMessage(text);
+    const savedDraftText = cleaned;
+    const savedAttachments = [...this.attachedFiles];
     const beforeSlashLines = isSlash ? await this.readTerminalScreenLines(agent.address) : null;
     let slashEntryId = null;
 
@@ -1551,17 +1733,42 @@ export default class AgentChat extends View {
       await hc(["send", "--force", "--json", agent.address, text]);
     } catch (err) {
       this.logger?.error?.("send-message", err);
+      this.awaitingReplyUntil = 0;
+      if (sendDraftKey) {
+        const curText = this.composer?.value?.() ?? "";
+        const canRestoreComposer = !this.closed && (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) && !curText;
+        if (canRestoreComposer) {
+          this.attachedFiles = [...savedAttachments];
+          this.typed = [savedDraftText, savedDraftText];
+          this.composerHasText = Boolean(savedDraftText.trim());
+          this.setComposerValueSilently(savedDraftText);
+          this.saveCurrentComposerDraft();
+        } else {
+          this.draftStore.set(sendDraftKey, {
+            text: savedDraftText,
+            attachedFiles: savedAttachments,
+            selectedRange: { start: savedDraftText.length, end: savedDraftText.length },
+          });
+        }
+      }
+      try {
+        notify({
+          title: "Could not send message",
+          body: String(err?.message || err || "Terminal command timed out"),
+          level: "error",
+        });
+      } catch {}
     } finally {
       this.sending = false;
       const forceLocateSession =
         !this.sessionPath || /^\/(?:clear|new|resume)(?:\s|$)/i.test(text);
-      cx.timer.after(200, (cx) => this.refreshTranscript(cx, { forceLocate: forceLocateSession }));
-      cx.timer.after(900, (cx) => this.refreshTranscript(cx, { forceLocate: forceLocateSession }));
+      cx.timer.after(200, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
+      cx.timer.after(900, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
       if (isSlash && slashEntryId) {
         this.cancelSlashCaptureTasks();
         for (const delay of [260, 650, 1300, 2200]) {
           const tHandle = cx.timer.after(delay, (c) => {
-            this.captureSlashCommandOutput(agent.address, slashEntryId, beforeSlashLines || [], text, c);
+            c.spawn((sCx) => this.captureSlashCommandOutput(agent.address, slashEntryId, beforeSlashLines || [], text, sCx));
           });
           this.slashCaptureTasks.push(tHandle);
         }
@@ -1599,7 +1806,7 @@ export default class AgentChat extends View {
         for (const k of keys) {
           await hc(["keys", agent.address, k]);
         }
-        cx.timer.after(140, (cx) => this.refreshTranscript(cx, { forceLocate: false }));
+        cx.timer.after(140, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: false })));
       } catch (err) {
         this.logger?.error?.("toggle-card-option", err);
       }
@@ -1616,7 +1823,7 @@ export default class AgentChat extends View {
       }
       this.blockedCard = null;
       this.submittingOptionIndex = null;
-      cx.timer.after(200, (cx) => this.refreshTranscript(cx, { forceLocate: false }));
+      cx.timer.after(200, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: false })));
     } catch (err) {
       this.submittingOptionIndex = null;
       this.logger?.error?.("submit-card-option", err);
@@ -1635,7 +1842,7 @@ export default class AgentChat extends View {
       }
       this.blockedCard = null;
       this.submittingOptionIndex = null;
-      cx.timer.after(200, (cx) => this.refreshTranscript(cx, { forceLocate: false }));
+      cx.timer.after(200, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: false })));
     } catch (err) {
       this.logger?.error?.("confirm-blocked-card", err);
     }
@@ -2550,7 +2757,9 @@ export default class AgentChat extends View {
                           .cursor_pointer()
                           .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                           .on_click((_e, clickCx) => {
-                            this.sendSlashTerminalKeys(addr, opt.submitKeys || ["Enter"], item.id, item.beforeLines || [], item.command, clickCx);
+                            clickCx.spawn((sCx) =>
+                              this.sendSlashTerminalKeys(addr, opt.submitKeys || ["Enter"], item.id, item.beforeLines || [], item.command, sCx),
+                            );
                           })
                           .child(div().font_family(fonts.mono).text_size(10).text_color(p.inkMuted).child(String(opt.index)))
                           .child(div().font_family(fonts.sans).text_size(11.5).text_color(p.inkPrimary).truncate().max_w(260).child(opt.label))
@@ -2581,7 +2790,9 @@ export default class AgentChat extends View {
                         .cursor_pointer()
                         .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                         .on_click((_e, clickCx) => {
-                          this.sendSlashTerminalKeys(addr, ctl.keys, item.id, item.beforeLines || [], item.command, clickCx);
+                          clickCx.spawn((sCx) =>
+                            this.sendSlashTerminalKeys(addr, ctl.keys, item.id, item.beforeLines || [], item.command, sCx),
+                          );
                         })
                         .child(div().font_family(fonts.mono).text_size(10).text_color(p.inkSecondary).child(ctl.label))
                     )
@@ -3209,7 +3420,7 @@ export default class AgentChat extends View {
                           ? s.opacity(0.92)
                           : s.border_color(isDanger ? p.signalRed : p.lineInk).bg(p.recessed)
                       )
-                      .on_click((_e, cx) => this.submitCardOption(opt, cx))
+                      .on_click((_e, clickCx) => clickCx.spawn((sCx) => this.submitCardOption(opt, sCx)))
                       .when(Boolean(card.multiSelect), (el) =>
                         el.child(
                           div()
@@ -3267,7 +3478,7 @@ export default class AgentChat extends View {
                     .bg(p.instrumentGreen)
                     .cursor_pointer()
                     .hover((s) => s.opacity(0.92))
-                    .on_click((_e, cx) => this.confirmBlockedCard(cx))
+                    .on_click((_e, clickCx) => clickCx.spawn((sCx) => this.confirmBlockedCard(sCx)))
                     .child(
                       div()
                         .font_family(fonts.sans)
@@ -3343,8 +3554,8 @@ export default class AgentChat extends View {
       this.switchToTerminal(cx);
     } else {
       const forceLocate = /^\/(?:resume|clear|new)(?:\s|$)/i.test(commandText);
-      cx.timer.after(300, (c) => this.refreshTranscript(c, { forceLocate }));
-      cx.timer.after(1100, (c) => this.refreshTranscript(c, { forceLocate }));
+      cx.timer.after(300, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate })));
+      cx.timer.after(1100, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate })));
     }
   }
 
@@ -3799,10 +4010,10 @@ export default class AgentChat extends View {
       const handle = cx.timer.after(delay, (c) => {
         if (this.closed) return;
         if (chatKey) {
-          this.probeTerminalModel(agent, chatKey, catalogModels, c, { force: true });
+          c.spawn((sCx) => this.probeTerminalModel(agent, chatKey, catalogModels, sCx, { force: true }));
         }
         if (this.sessionPath) {
-          this.refreshTranscript(c, { forceLocate: false });
+          c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: false }));
         }
       });
       this.modelConfirmTasks.push(handle);
@@ -3896,7 +4107,7 @@ export default class AgentChat extends View {
                 .border_color(p.lineStrong)
                 .cursor_pointer()
                 .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
-                .on_click((_e, clickCx) => this.runCommandInTerminal(terminalCmd, clickCx, { switchView: true }))
+                .on_click((_e, clickCx) => clickCx.spawn((sCx) => this.runCommandInTerminal(terminalCmd, sCx, { switchView: true })))
                 .child(svg(ICON.terminal).size(10.5).text_color(p.inkSecondary))
                 .child(div().font_family(fonts.sans).text_size(10.5).font_medium().text_color(p.inkPrimary).child(terminalLabel))
             )
@@ -4335,7 +4546,7 @@ export default class AgentChat extends View {
                     .when(s.isCurrent, (el) => el.border_1().border_color(p.line))
                     .hover((st) => st.bg(p.recessed))
                     .on_click((_e, clickCx) =>
-                      this.runCommandInTerminal(`/resume ${s.id}`, clickCx, { switchView: false })
+                      clickCx.spawn((sCx) => this.runCommandInTerminal(`/resume ${s.id}`, sCx, { switchView: false }))
                     )
                     .child(
                       div()
@@ -4572,9 +4783,9 @@ export default class AgentChat extends View {
                       .cursor_pointer()
                       .when(sendActive, (el) => el.hover((s) => s.opacity(0.92)))
                       .tooltip(canSend ? "Send message (Enter)" : isWorking ? "Interrupt agent (Ctrl+C)" : "Type a message")
-                      .on_click((_e, cx) => {
-                        if (canSend) this.sendComposerMessage(cx);
-                        else if (isWorking) this.interruptAgent(cx);
+                      .on_click((_e, clickCx) => {
+                        if (canSend) clickCx.spawn((sCx) => this.sendComposerMessage(sCx));
+                        else if (isWorking) clickCx.spawn((sCx) => this.interruptAgent(sCx));
                       })
                       .child(
                         svg(canSend ? ICON.send : isWorking ? ICON.stop : ICON.send)

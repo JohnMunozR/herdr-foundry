@@ -25,8 +25,8 @@ import {
   normCmpStr,
   isSameOrChildPath,
   resolveNormalizedPath,
-  isSupportedDirentList,
-  direntIsDir,
+  extractScanDirNames,
+  shouldRunBackgroundPoll,
   hasRelevantWatchChange,
   isRelevantWorktreeGitDirChange,
   getParentDir,
@@ -489,7 +489,7 @@ function syntaxTokenColor(kind, t) {
   return diffSyntaxTokenColor(kind, t);
 }
 
-const REPO_CACHE_TTL_MS = 60000;
+const REPO_CACHE_TTL_MS = 120000;
 const BUS_MAX_AGE_MS = 90000;
 const WATCH_DEBOUNCE_MS = 800;
 const TRANSCRIPT_THROTTLE_MS = 4000;
@@ -552,21 +552,21 @@ async function fsScanRepos(targetRoot, depth2 = true) {
     return [targetRoot];
   }
   const level1 = await safeReaddir(targetRoot, { withFileTypes: true });
-  if (!level1 || !isSupportedDirentList(level1)) return null;
+  const level1Names = extractScanDirNames(level1, DISCOVER_SKIP_DIRS);
+  if (!level1Names) return null;
   const found = [];
-  const level1Dirs = level1.filter((e1) => direntIsDir(e1) && e1.name && !DISCOVER_SKIP_DIRS.has(e1.name));
-  await runWithConcurrency(level1Dirs, DISCOVER_FS_CONCURRENCY, async (e1) => {
-    const p1 = join(targetRoot, e1.name);
+  await runWithConcurrency(level1Names, DISCOVER_FS_CONCURRENCY, async (name1) => {
+    const p1 = join(targetRoot, name1);
     if (await safeExists(join(p1, ".git"))) {
       found.push(p1);
       return;
     }
     if (!depth2) return;
     const level2 = await safeReaddir(p1, { withFileTypes: true });
-    if (!level2 || !isSupportedDirentList(level2)) return;
-    const level2Dirs = level2.filter((e2) => direntIsDir(e2) && e2.name && !DISCOVER_SKIP_DIRS.has(e2.name));
-    await runWithConcurrency(level2Dirs, DISCOVER_FS_CONCURRENCY, async (e2) => {
-      const p2 = join(p1, e2.name);
+    const level2Names = extractScanDirNames(level2, DISCOVER_SKIP_DIRS);
+    if (!level2Names) return;
+    await runWithConcurrency(level2Names, DISCOVER_FS_CONCURRENCY, async (name2) => {
+      const p2 = join(p1, name2);
       if (await safeExists(join(p2, ".git"))) {
         found.push(p2);
       }
@@ -888,7 +888,8 @@ export default class ChangesReview extends View {
     this.hostIsWindows = window()?.platform === "windows";
     this.watchedRoots = new Map();
     this.watchDebounceTask = null;
-    this.candidateCache = null;
+    this.candidateCacheMap = new Map();
+    this.pollTickCount = 0;
     this.baseRefCache = new Map();
     this.cleanSnapshotCache = new Map();
     this.workspaceWorktreeMainRoot = "";
@@ -978,7 +979,26 @@ export default class ChangesReview extends View {
       this.logger?.startEventLoopMonitor?.(cx, { getPhase: () => this.refreshPhase });
       if (this.wasVisible) this.refresh(cx);
       this.pollTask = cx.timer.every(30000, (cx) => {
-        if (isChangesVisible()) this.refresh(cx);
+        if (!isChangesVisible()) return;
+        this.pollTickCount = (this.pollTickCount || 0) + 1;
+        const activeAgent = this.findActiveAgent();
+        const termEntry = activeAgent?.address
+          ? (terminals() || []).find((tm) => tm.address === activeAgent.address)
+          : null;
+        const agentStatus = activeAgent?.status || termEntry?.status || "idle";
+        if (
+          !shouldRunBackgroundPoll({
+            tickCount: this.pollTickCount,
+            isRemote: Boolean(this.on),
+            watcherCount: this.watchedRoots?.size || 0,
+            hasError: Boolean(this.error),
+            hasLoadedOnce: Boolean(this.hasLoadedOnce),
+            agentStatus,
+          })
+        ) {
+          return;
+        }
+        this.refresh(cx);
       });
     }
   }
@@ -1790,7 +1810,7 @@ export default class ChangesReview extends View {
         if (key() === context) this.panelNote = `Commit failed:\n${e.message || e}`;
       } finally {
         this.busy = false;
-        this.candidateCache = null;
+        this.candidateCacheMap?.clear();
         this.baseRefCache.clear();
         this.cleanSnapshotCache.clear();
         this.refresh(cx, { force: true });
@@ -1922,7 +1942,7 @@ export default class ChangesReview extends View {
     }
     persistFlowWorktreeBindings(sessionTabId, nextBindings);
     this.worktreePickerOpen = false;
-    this.candidateCache = null;
+    this.candidateCacheMap?.clear();
     this.logger?.action("review.selectWorktree", {
       mainRoot,
       target: targetRootOrMain || "auto",
@@ -2013,7 +2033,6 @@ export default class ChangesReview extends View {
       this.error = null;
       this.panelNote = null;
       this.stopAllWatchers();
-      this.candidateCache = null;
       this.baseRefCache.clear();
       this.cleanSnapshotCache.clear();
       this.workspaceWorktreeMainRoot = "";
@@ -2082,8 +2101,8 @@ export default class ChangesReview extends View {
     if (force) {
       this.lastTimeoutAt = 0;
       this.consecutiveTimeouts = 0;
-      this.candidateCache = null;
       if (!recoveringFromTimeout) {
+        this.candidateCacheMap?.clear();
         this.baseRefCache.clear();
         this.cleanSnapshotCache.clear();
       }
@@ -2129,6 +2148,7 @@ export default class ChangesReview extends View {
         const stalledPhase = this.refreshPhase || "refresh";
         this.refreshGen += 1;
         this.loading = false;
+        this.refreshPhase = "";
         this.lastTimeoutAt = Date.now();
         this.consecutiveTimeouts = (Number(this.consecutiveTimeouts) || 0) + 1;
         const msg = formatRefreshTimeoutError(stalledPhase, watchdogMs);
@@ -2281,11 +2301,44 @@ export default class ChangesReview extends View {
             let signals = this.agentJsonlSignalsCache?.get(sigKey) || null;
             if (!signals) {
               let rawSlice = "";
-              if (!isWindows && Number(st?.size || 0) > AGENT_JSONL_TAIL_BYTES) {
-                const tailRes = await exec("tail", ["-c", String(AGENT_JSONL_TAIL_BYTES), jsonlPath], { timeout: 2500 }).catch(() => null);
-                rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+              const stSize = Number(st?.size || 0);
+              if (stSize > AGENT_JSONL_TAIL_BYTES) {
+                if (typeof fsPromises.open === "function") {
+                  let fh = null;
+                  try {
+                    fh = await fsPromises.open(jsonlPath, "r");
+                    const startPos = Math.max(0, stSize - AGENT_JSONL_TAIL_BYTES);
+                    const readLen = stSize - startPos;
+                    const buf = new Uint8Array(readLen);
+                    let totalRead = 0;
+                    while (totalRead < readLen) {
+                      const res = await fh.read(buf, totalRead, readLen - totalRead, startPos + totalRead);
+                      const bytesRead = Number(res?.bytesRead || 0);
+                      if (bytesRead <= 0) break;
+                      totalRead += bytesRead;
+                    }
+                    if (totalRead > 0) {
+                      const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
+                      if (typeof TextDecoder === "function") rawSlice = new TextDecoder("utf-8").decode(slice);
+                      else if (typeof Buffer !== "undefined") rawSlice = Buffer.from(slice).toString("utf8");
+                    }
+                  } catch {
+                    rawSlice = "";
+                  } finally {
+                    try { await fh?.close?.(); } catch {}
+                  }
+                }
+                if (!rawSlice && !isWindows) {
+                  const tailRes = await exec("tail", ["-c", String(AGENT_JSONL_TAIL_BYTES), jsonlPath], { timeout: 2500 }).catch(() => null);
+                  rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+                } else if (!rawSlice && isWindows) {
+                  const escapedJsonl = jsonlPath.replace(/'/g, "''");
+                  const psTail = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $s = [Math]::Max([int64]0, $fs.Length - [int64]${AGENT_JSONL_TAIL_BYTES}); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $n = [int]($fs.Length - $s); if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } finally { $fs.Dispose() }`;
+                  const tailRes = await exec("powershell", ["-NoProfile", "-Command", psTail], { timeout: 3500 }).catch(() => null);
+                  rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+                }
               }
-              if (!rawSlice) {
+              if (!rawSlice && stSize <= 8 * 1024 * 1024) {
                 const full = await fsPromises.readFile(jsonlPath, "utf8").catch(() => "");
                 rawSlice = full.length > AGENT_JSONL_TAIL_BYTES ? full.slice(-AGENT_JSONL_TAIL_BYTES) : full;
               }
@@ -2363,8 +2416,9 @@ export default class ChangesReview extends View {
         } else {
           const cacheKey = `${workspaceRoot}|${on || ""}|${extraCwds.slice().sort().join(",")}`;
           const now = Date.now();
-          if (!force && this.candidateCache && this.candidateCache.key === cacheKey && (now - this.candidateCache.ts) < REPO_CACHE_TTL_MS) {
-            candidateServices = this.candidateCache.services.map((s) => ({ ...s }));
+          const cachedCandidates = !force ? this.candidateCacheMap?.get(cacheKey) : null;
+          if (cachedCandidates && (now - cachedCandidates.ts) < REPO_CACHE_TTL_MS) {
+            candidateServices = cachedCandidates.services.map((s) => ({ ...s }));
           } else {
             this.refreshPhase = "discover";
             const discoverStart = Date.now();
@@ -2374,7 +2428,12 @@ export default class ChangesReview extends View {
               candidatesCount: Array.isArray(candidateServices) ? candidateServices.length : 0,
               workspaceRoot,
             }, cx);
-            this.candidateCache = { key: cacheKey, services: candidateServices.map((s) => ({ ...s })), ts: Date.now() };
+            setBoundedCacheEntry(
+              this.candidateCacheMap,
+              cacheKey,
+              { services: candidateServices.map((s) => ({ ...s })), ts: Date.now() },
+              8,
+            );
           }
         }
 
@@ -2891,15 +2950,24 @@ export default class ChangesReview extends View {
           if (relevantDeferred.length > 0) {
             this.refreshPhase = "snapshots-siblings";
             const siblingBudgetMs = Math.max(2_500, watchdogMs - (Date.now() - refreshStartedAt) - 3_500);
-            const rawDeferred = await runWithConcurrency(
-              relevantDeferred,
-              SNAPSHOT_CONCURRENCY,
-              snapshotService,
-              isStale,
-              { budgetMs: siblingBudgetMs, minCompleted: 1 },
+            const partialDeferred = [];
+            await raceWithTimeout(
+              runWithConcurrency(
+                relevantDeferred,
+                SNAPSHOT_CONCURRENCY,
+                async (service) => {
+                  const snap = await snapshotService(service);
+                  if (snap && !snap.stale) partialDeferred.push(snap);
+                  return snap;
+                },
+                isStale,
+                { budgetMs: siblingBudgetMs, minCompleted: 1 },
+              ),
+              siblingBudgetMs,
+              { fallback: null, timer: cx?.timer || null },
             );
             if (isStale()) return;
-            deferredResults = rawDeferred.filter(Boolean);
+            deferredResults = partialDeferred;
           }
         }
 
@@ -5669,7 +5737,7 @@ export default class ChangesReview extends View {
               .hover((s) => s.border_color(p.lineInk).bg(p.surface))
               .on_click((_ev, retryCx) => {
                 this.error = null;
-                this.candidateCache = null;
+                this.candidateCacheMap?.clear();
                 this.refresh(retryCx, { force: true });
                 retryCx.notify();
               })

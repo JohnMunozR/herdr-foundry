@@ -18,7 +18,7 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 - **Pure Logic Modules (zero GPUI/Herdr imports, tested via `tests/agent-chat-logic.test.mjs`):**
   - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `detectModelProviderKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`, `parseNonNegativeInt`, `shouldMarkAgentSeen`, `planSeenLabelUpdate`, `createSeenMarkerTracker`, `buildChatDraftKey`, `clampSelectionRange`, `createChatDraftStore`, `decodeBase64Utf8`, `parseClaudeModelCatalog`, `parseClaudeAdditionalModels`, `parseOpenCodeModelsOutput`, `parsePiModelsOutput`, `parseTomlStringValue`, `parseCodexModelsCache`, `findMatchingCatalogModel`, `extractModelFromTerminalLines`, `detectModelSwitchRejection`, `mergeModelCatalog`, `resolveActiveModelState`, `buildModelDropdownEntries`, `buildModelSwitchCommand`, `unwrapPastedContentTags`.
   - `session-locator.js`: `encodeClaudeProjectDir`, `parseClaudePidSession`, `extractAgyConversationIdFromPath`, `resolveClaudeSessionFile`, `resolveAgySessionFile`.
-  - `transcript-parser.js`: `createParserState`, `feedTranscriptChunk`, `extractAgyUserRequest`, `parseFallbackTerminalText`.
+  - `transcript-parser.js`: `MAX_TRANSCRIPT_LINE_CHARS`, `MAX_PARTIAL_LINE_CHARS`, `MAX_TRANSCRIPT_ITEMS`, `MAX_TRANSCRIPT_READ_BYTES`, `MAX_FULL_READ_FALLBACK_BYTES`, `createParserState`, `pruneParserState`, `planTranscriptRead`, `buildWindowsTailReadScript`, `feedTranscriptChunk`, `extractAgyUserRequest`, `parseFallbackTerminalText`.
   - `card-parser.js`: `parseBlockedCard`.
 
 ## Shared State Keys
@@ -45,4 +45,6 @@ Because `#main-stack` hides `#main-terminal` whenever `#main-chat` is active, He
 - MUST NEVER send approval or question keystrokes (`hc keys`) automatically on timers or render frames; keystrokes dispatch ONLY on explicit user action.
 - MUST ONLY acknowledge seen state (`herdr.seen=<turn>`) via deferred `hc label` (never synchronously inside `render()`, never when `#main-chat` is hidden, `window()` is unfocused/hidden/null, or `checking()` is `true`, and never when `agent.status !== "done"` or with a value exceeding `turn`).
 - MUST NOT run Git commands or depend on compiled native sidecars or `localStorage`.
+- MUST keep transcript reading and parsing memory-bounded: stat-skip unchanged transcript files (`size:mtimeMs`), byte-slice/tail files larger than `MAX_TRANSCRIPT_READ_BYTES` without full-file `fs.readFile` beyond `MAX_FULL_READ_FALLBACK_BYTES`, scan chunks with single-pass `indexOf("\n")` skipping oversized JSONL lines cleanly, and prune parsed state (`MAX_TRANSCRIPT_ITEMS`).
+- MUST capture a fresh `AsyncApp` context (`cx.spawn((sCx) => ...)`) before awaiting inside `on_click` / `timer` callbacks and restore draft text/attachments with a user notification if `hc send` rejects or times out.
 - MUST reuse canonical `shared/` modules (`markdown-view.js`, `markdown-view-logic.js`, `markdown-syntax.js`, `code-syntax.js`, `code-wrap.js`, `dropdown.js`, `dropdown-logic.js`, `diagnostics.js`, `diagnostics-logic.js`) via `scripts/sync-shared.mjs`.

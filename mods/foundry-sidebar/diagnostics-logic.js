@@ -13,6 +13,7 @@ export const DEFAULT_SPAWN_STORM_WINDOW_MS = 10_000;
 export const DEFAULT_SPAWN_STORM_THRESHOLD = 20;
 export const DEFAULT_WATCHER_HIGH_THRESHOLD = 24;
 export const DEFAULT_EVENT_LOOP_STALL_MS = 1500;
+export const DEFAULT_EVENT_LOOP_SLEEP_THRESHOLD_MS = 60_000;
 
 const FORBIDDEN_KEY_SET = new Set([
   "content",
@@ -528,4 +529,30 @@ export function selectReportsToPrune(
     }
   }
   return toDelete;
+}
+
+/**
+ * Classify a timer tick's wall-clock lag into normal execution, a genuine JS
+ * event-loop stall, or an OS sleep/hibernate wakeup gap (wall clock jumped while
+ * the process was suspended).
+ */
+export function classifyEventLoopLag(
+  lagMs,
+  {
+    stallThresholdMs = DEFAULT_EVENT_LOOP_STALL_MS,
+    sleepThresholdMs = DEFAULT_EVENT_LOOP_SLEEP_THRESHOLD_MS,
+  } = {},
+) {
+  const lag = Number(lagMs);
+  const stall = Number.isFinite(Number(stallThresholdMs)) && Number(stallThresholdMs) > 0
+    ? Number(stallThresholdMs)
+    : DEFAULT_EVENT_LOOP_STALL_MS;
+  if (!Number.isFinite(lag) || lag < stall) {
+    return "ok";
+  }
+  const sleep = Number(sleepThresholdMs);
+  if (Number.isFinite(sleep) && sleep > 0 && sleep >= stall && lag >= sleep) {
+    return "sleep";
+  }
+  return "stall";
 }

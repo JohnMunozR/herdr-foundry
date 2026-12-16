@@ -106,6 +106,9 @@ const mockState = {
   hcImpl: null,
   execCalls: [],
   execImpl: null,
+  fsStatImpl: null,
+  fsOpenImpl: null,
+  fsReadFileImpl: null,
   notifyCalls: [],
   runCalls: [],
   watchHandles: [],
@@ -133,7 +136,19 @@ moduleApi.registerHooks({
         format: "module",
         source: `
           import * as realFs from "node:fs/promises";
-          export * from "node:fs/promises";
+          const st = () => globalThis.__AGENT_CHAT_FUNC_MOCK__;
+          export const access = (...a) => realFs.access(...a);
+          export const mkdir = (...a) => realFs.mkdir(...a);
+          export const readdir = (...a) => realFs.readdir(...a);
+          export const writeFile = (...a) => realFs.writeFile(...a);
+          export const rm = (...a) => realFs.rm(...a);
+          export const mkdtemp = (...a) => realFs.mkdtemp(...a);
+          export const lstat = (...a) => realFs.lstat(...a);
+          export const realpath = (...a) => realFs.realpath(...a);
+          export const readlink = (...a) => realFs.readlink(...a);
+          export const stat = (...a) => (typeof st().fsStatImpl === "function" ? st().fsStatImpl(realFs.stat, ...a) : realFs.stat(...a));
+          export const open = (...a) => (typeof st().fsOpenImpl === "function" ? st().fsOpenImpl(realFs.open, ...a) : realFs.open(...a));
+          export const readFile = (...a) => (typeof st().fsReadFileImpl === "function" ? st().fsReadFileImpl(realFs.readFile, ...a) : realFs.readFile(...a));
           export async function exists(p) {
             try { await realFs.access(p); return true; } catch { return false; }
           }
@@ -400,6 +415,9 @@ describe("AgentChat end-to-end functional flows", () => {
     mockState.hcImpl = null;
     mockState.execCalls = [];
     mockState.execImpl = null;
+    mockState.fsStatImpl = null;
+    mockState.fsOpenImpl = null;
+    mockState.fsReadFileImpl = null;
     mockState.notifyCalls = [];
     mockState.runCalls = [];
     mockState.watchHandles = [];
@@ -1109,5 +1127,376 @@ describe("AgentChat end-to-end functional flows", () => {
     } finally {
       await fs.rm(fakeHome, { recursive: true, force: true });
     }
+  });
+
+  it("never captures revoking synchronous click/timer cx across await in cards, slash menus, and composer Send/Stop", async () => {
+    const findNodeById = (root, id) => {
+      if (!root || typeof root !== "object") return null;
+      if (root._id === id) return root;
+      for (const ch of root._children || []) {
+        const hit = findNodeById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const afterTasks = [];
+    const everyTasks = [];
+    const spawned = [];
+    const revokedHits = [];
+
+    function makeAsyncCx() {
+      const asyncCx = {
+        notify() {},
+        focus_handle() {
+          return { focus() {} };
+        },
+        spawn(fn) {
+          const p = Promise.resolve().then(() => fn(makeAsyncCx()));
+          spawned.push(p);
+          return p;
+        },
+        timer: {
+          after(ms, fn) {
+            const task = {
+              ms,
+              fn,
+              cancelled: false,
+              ran: false,
+              cancel() {
+                this.cancelled = true;
+              },
+            };
+            afterTasks.push(task);
+            return task;
+          },
+          every(ms, fn) {
+            const task = {
+              ms,
+              fn,
+              cancelled: false,
+              cancel() {
+                this.cancelled = true;
+              },
+            };
+            everyTasks.push(task);
+            return task;
+          },
+        },
+      };
+      return asyncCx;
+    }
+
+    function makeStrictCallbackCx(label) {
+      let revoked = false;
+      queueMicrotask(() => {
+        revoked = true;
+      });
+      const guard = (method) => {
+        if (revoked) {
+          const err = new TypeError(`cx is no longer valid (${label}.${method})`);
+          revokedHits.push(err.message);
+          throw err;
+        }
+      };
+      const cbCx = {
+        notify() {
+          guard("notify");
+        },
+        focus_handle() {
+          guard("focus_handle");
+          return { focus() {} };
+        },
+        spawn(fn) {
+          guard("spawn");
+          const p = Promise.resolve().then(() => fn(makeAsyncCx()));
+          spawned.push(p);
+          return p;
+        },
+        timer: {
+          after(ms, fn) {
+            guard("timer.after");
+            const task = {
+              ms,
+              fn,
+              cancelled: false,
+              ran: false,
+              cancel() {
+                this.cancelled = true;
+              },
+            };
+            afterTasks.push(task);
+            return task;
+          },
+          every(ms, fn) {
+            guard("timer.every");
+            const task = {
+              ms,
+              fn,
+              cancelled: false,
+              cancel() {
+                this.cancelled = true;
+              },
+            };
+            everyTasks.push(task);
+            return task;
+          },
+        },
+      };
+      return cbCx;
+    }
+
+    async function flushStrict({ maxRounds = 12, maxAfterMs = 250 } = {}) {
+      for (let round = 0; round < maxRounds; round += 1) {
+        let didWork = false;
+        const ready = afterTasks.filter((t) => !t.cancelled && !t.ran && t.ms <= maxAfterMs);
+        for (const t of ready) {
+          t.ran = true;
+          didWork = true;
+          t.fn(makeStrictCallbackCx(`timer(${t.ms})`));
+        }
+        if (spawned.length > 0) {
+          const batch = spawned.splice(0, spawned.length);
+          didWork = true;
+          await Promise.all(batch);
+        }
+        await Promise.resolve();
+        if (!didWork && spawned.length === 0) break;
+      }
+    }
+
+    const view = new AgentChat();
+    const loggedErrors = [];
+    const origLoggerErr = view.logger?.error?.bind(view.logger);
+    if (view.logger) {
+      view.logger.error = (ev, err, data, ctxArg) => {
+        loggedErrors.push({ ev, msg: String(err?.message || err) });
+        return origLoggerErr?.(ev, err, data, ctxArg);
+      };
+    }
+
+    const initCx = makeStrictCallbackCx("init");
+    activeCx = initCx;
+    view.init({}, initCx);
+    view.render(makeStrictCallbackCx("render-init"));
+    await flushStrict();
+
+    // 1. Single-select blocked card (#card-opt-1)
+    view.blockedCard = {
+      kind: "approval",
+      title: "Allow tool?",
+      multiSelect: false,
+      options: [
+        { index: 1, label: "Yes", submitKeys: ["y"] },
+        { index: 2, label: "No", submitKeys: ["n"] },
+      ],
+    };
+    const render1Cx = makeStrictCallbackCx("render-card1");
+    activeCx = render1Cx;
+    const tree1 = view.render(render1Cx);
+    findNodeById(tree1, "card-opt-1")._handlers.click({}, makeStrictCallbackCx("click-card-opt-1"));
+    await flushStrict();
+    assert.ok(mockState.hcCalls.some((a) => a[0] === "keys" && a[1] === "t1" && a[2] === "y"));
+
+    // 2. Multi-select confirm (#card-multi-confirm)
+    view.blockedCard = {
+      kind: "question",
+      title: "Select features",
+      multiSelect: true,
+      options: [{ index: 1, label: "Alpha", selected: true, toggleKeys: ["Space"] }],
+    };
+    const tree2 = view.render(makeStrictCallbackCx("render-card2"));
+    findNodeById(tree2, "card-multi-confirm")._handlers.click({}, makeStrictCallbackCx("click-card-confirm"));
+    await flushStrict();
+    assert.ok(mockState.hcCalls.some((a) => a[0] === "keys" && a[1] === "t1" && a[2] === "Enter"));
+
+    // 3. Slash interactive menu option & key clicks
+    view.slashOutputs.push({
+      id: "sl-menu-1",
+      kind: "slash_output",
+      command: "/model",
+      output: "Pick model",
+      isInteractiveMenu: true,
+      menuOptions: [{ index: 1, label: "Sonnet", submitKeys: ["Enter"] }],
+      beforeLines: [],
+    });
+    view.rebuildVisibleRows();
+    const tree3 = view.render(makeStrictCallbackCx("render-slash"));
+    findNodeById(tree3, "slash-opt-sl-menu-1-0")._handlers.click({}, makeStrictCallbackCx("click-slash-opt"));
+    findNodeById(tree3, "slash-key-sl-menu-1-↑")._handlers.click({}, makeStrictCallbackCx("click-slash-key"));
+    await flushStrict();
+    assert.ok(mockState.hcCalls.some((a) => a[0] === "keys" && a[1] === "t1" && a[2] === "Up"));
+
+    // 4. Composer Send click
+    view.composer._userType("Run checks", makeAsyncCx());
+    const tree4 = view.render(makeStrictCallbackCx("render-send"));
+    findNodeById(tree4, "agent-chat-send")._handlers.click({}, makeStrictCallbackCx("click-send"));
+    await flushStrict();
+    assert.ok(mockState.hcCalls.some((a) => a[0] === "send" && a[3] === "t1" && a[4] === "Run checks"));
+
+    // 5. Working Stop click (interruptAgent)
+    setWorld({
+      agentsList: [
+        { address: "t1", pane: "p1", tab: "tb-a", status: "working", app: "claude-code", focused: true },
+      ],
+    });
+    const tree5 = view.render(makeStrictCallbackCx("render-stop"));
+    findNodeById(tree5, "agent-chat-send")._handlers.click({}, makeStrictCallbackCx("click-stop"));
+    await flushStrict();
+    assert.ok(mockState.hcCalls.some((a) => a[0] === "keys" && a[1] === "t1" && a[2] === "Ctrl+c"));
+
+    assert.deepEqual(revokedHits, []);
+    assert.deepEqual(loggedErrors, []);
+    view.close();
+  });
+
+  it("tails >2MB transcripts via bounded fs.open slice without full readFile, skips unchanged stats, and reads deltas", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agent-chat-big-jsonl-"));
+    try {
+      const pid = 51515;
+      const sessionId = "big-transcript";
+      const sessionsDir = path.join(fakeHome, ".claude", "sessions");
+      const projectsDir = path.join(fakeHome, ".claude", "projects", "-repo");
+      await fs.mkdir(sessionsDir, { recursive: true });
+      await fs.mkdir(projectsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(sessionsDir, `${pid}.json`),
+        JSON.stringify({ pid, sessionId, cwd: "/repo" }),
+        "utf8",
+      );
+
+      const bigPath = path.join(projectsDir, `${sessionId}.jsonl`);
+      const padPayload = "A".repeat(420);
+      const chunks = [];
+      let totalBytes = 0;
+      let idx = 0;
+      while (totalBytes < 2_150_000) {
+        const line = JSON.stringify({
+          type: "assistant",
+          uuid: `old-${idx}`,
+          message: { role: "assistant", content: [{ type: "text", text: `OLD_MSG_${idx} ${padPayload}` }] },
+        }) + "\n";
+        chunks.push(line);
+        totalBytes += Buffer.byteLength(line, "utf8");
+        idx += 1;
+      }
+      chunks.push(
+        JSON.stringify({
+          type: "user",
+          uuid: "u-recent-1",
+          message: { role: "user", content: "RECENT_USER_PROMPT" },
+        }) + "\n",
+      );
+      chunks.push(
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-recent-1",
+          message: { role: "assistant", content: [{ type: "text", text: "RECENT_ASSISTANT_REPLY" }] },
+        }) + "\n",
+      );
+      await fs.writeFile(bigPath, chunks.join(""), "utf8");
+
+      const bigReadFileCalls = [];
+      const bigOpenCalls = [];
+      mockState.home = fakeHome;
+      mockState.fsReadFileImpl = async (realReadFile, filePath, ...rest) => {
+        if (filePath === bigPath) bigReadFileCalls.push(filePath);
+        return realReadFile(filePath, ...rest);
+      };
+      mockState.fsOpenImpl = async (realOpen, filePath, ...rest) => {
+        if (filePath === bigPath) bigOpenCalls.push(filePath);
+        return realOpen(filePath, ...rest);
+      };
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "get" && args[1] === "t1") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({ address: "t1", cwd: "/repo", foreground: { pid } }),
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      await cx.flush({ maxAfterMs: 500 });
+
+      assert.deepEqual(bigReadFileCalls, []);
+      assert.equal(bigOpenCalls.length, 1);
+      assert.ok(view.groupedItems.some((it) => String(it.text || it.markdown || "").includes("RECENT_USER_PROMPT")));
+      assert.ok(view.groupedItems.some((it) => String(it.text || it.markdown || "").includes("RECENT_ASSISTANT_REPLY")));
+      assert.equal(view.groupedItems.some((it) => String(it.text || it.markdown || "").includes("OLD_MSG_0")), false);
+      assert.equal(view.parserState.items.length <= 600, true);
+
+      // Re-reading unchanged file is skipped via stat size:mtimeMs signature
+      await view.refreshTranscript(cx, { forceLocate: false });
+      assert.equal(bigOpenCalls.length, 1);
+
+      // Appending a small delta reads via bounded open() delta slice without full readFile
+      const handle = await fs.open(bigPath, "a");
+      try {
+        await handle.write(
+          JSON.stringify({
+            type: "assistant",
+            uuid: "a-delta-2",
+            message: { role: "assistant", content: [{ type: "text", text: "DELTA_APPEND_REPLY" }] },
+          }) + "\n",
+        );
+      } finally {
+        await handle.close();
+      }
+      await view.refreshTranscript(cx, { forceLocate: false });
+
+      assert.deepEqual(bigReadFileCalls, []);
+      assert.equal(bigOpenCalls.length, 2);
+      assert.ok(view.groupedItems.some((it) => String(it.text || it.markdown || "").includes("DELTA_APPEND_REPLY")));
+      assert.ok(view.groupedItems.some((it) => String(it.text || it.markdown || "").includes("RECENT_ASSISTANT_REPLY")));
+
+      view.close();
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
+
+  it("restores draft text and attachments and notifies error when hc send rejects or times out", async () => {
+    mockState.hcImpl = async (args) => {
+      if (args[0] === "send") {
+        throw new Error("hc send timed out after 30000ms");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.render(cx);
+    await cx.flush();
+
+    view.composer._userType("Revisar PR #42", cx);
+    view.addAttachedFiles(["/repo/foo.ts"], cx);
+    const tree = view.render(cx);
+    const findBtn = (root, id) => {
+      if (!root || typeof root !== "object") return null;
+      if (root._id === id) return root;
+      for (const ch of root._children || []) {
+        const hit = findBtn(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    findBtn(tree, "agent-chat-send")._handlers.click({}, cx);
+    await cx.flush();
+
+    assert.equal(view.composer.value(), "Revisar PR #42");
+    assert.equal(view.composerHasText, true);
+    assert.deepEqual(view.attachedFiles, ["/repo/foo.ts"]);
+    const errToast = mockState.notifyCalls.find((n) => n?.title === "Could not send message");
+    assert.ok(errToast, "expected Could not send message notification");
+    assert.equal(errToast.level, "error");
+    assert.match(errToast.body, /timed out after 30000ms/);
+
+    view.close();
   });
 });

@@ -119,6 +119,8 @@ import {
   computeReviewCommentWrapCols,
   extractHcReadText,
   selectPathsToStageForCommit,
+  extractScanDirNames,
+  shouldRunBackgroundPoll,
 } from "../mods/changes-review/review-logic.js";
 import {
   statFileEntry as filesSearchStatFileEntry,
@@ -3341,5 +3343,62 @@ describe("changes-review review-logic", () => {
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("extractScanDirNames supports both Dirent[] and plain string[] without PowerShell fallback", () => {
+    const fakeDirents = [
+      { name: "ms-wallet", isDirectory: () => true },
+      { name: "node_modules", isDirectory: () => true },
+      { name: "README.md", isDirectory: () => false },
+      { name: "ms-card", isDirectory: true },
+    ];
+    assert.deepEqual(extractScanDirNames(fakeDirents), ["ms-wallet", "ms-card"]);
+    assert.deepEqual(extractScanDirNames(["ms-wallet", "node_modules", ".git", "ms-card"]), [
+      "ms-wallet",
+      "ms-card",
+    ]);
+    assert.deepEqual(extractScanDirNames([]), []);
+    assert.equal(extractScanDirNames(null), null);
+    assert.equal(extractScanDirNames([{ name: "bad" }]), null);
+  });
+
+  test("shouldRunBackgroundPoll throttles idle local refreshes when watchers are active", () => {
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 1, watcherCount: 5, hasLoadedOnce: true, agentStatus: "idle" }), false);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 2, watcherCount: 5, hasLoadedOnce: true, agentStatus: "idle" }), false);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 3, watcherCount: 5, hasLoadedOnce: true, agentStatus: "idle" }), false);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 4, watcherCount: 5, hasLoadedOnce: true, agentStatus: "idle" }), true);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 8, watcherCount: 5, hasLoadedOnce: true, agentStatus: "idle" }), true);
+
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 1, isRemote: true, watcherCount: 5 }), true);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 1, watcherCount: 0 }), true);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 1, watcherCount: 5, hasError: true }), true);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 1, watcherCount: 5, hasLoadedOnce: false }), true);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 1, watcherCount: 5, agentStatus: "working" }), true);
+    assert.equal(shouldRunBackgroundPoll({ tickCount: 1, watcherCount: 5, agentStatus: "blocked" }), true);
+  });
+
+  test("regression: changes-review main.js preserves candidateCacheMap across tab switches, bounds snapshots-siblings, resets refreshPhase on timeout, and avoids multi-MB readFile on Windows", () => {
+    const mainSrc = readFileSync(join(fileURLToPath(import.meta.url), "../../mods/changes-review/main.js"), "utf8");
+    assert.match(mainSrc, /const REPO_CACHE_TTL_MS = 120000;/);
+    assert.match(mainSrc, /this\.candidateCacheMap = new Map\(\);/);
+    assert.match(mainSrc, /extractScanDirNames\(level1, DISCOVER_SKIP_DIRS\)/);
+    assert.match(mainSrc, /shouldRunBackgroundPoll\(\{/);
+
+    // Watchdog resets refreshPhase so post-timeout logs/errors do not report stale phase
+    const watchdogIdx = mainSrc.indexOf("formatRefreshTimeoutError(stalledPhase, watchdogMs)");
+    assert.ok(watchdogIdx > 0);
+    const watchdogWindow = mainSrc.slice(Math.max(0, watchdogIdx - 350), watchdogIdx);
+    assert.match(watchdogWindow, /this\.refreshPhase = "";/);
+
+    // snapshots-siblings uses raceWithTimeout
+    const siblingsIdx = mainSrc.indexOf('this.refreshPhase = "snapshots-siblings"');
+    assert.ok(siblingsIdx > 0);
+    const siblingsWindow = mainSrc.slice(siblingsIdx, siblingsIdx + 650);
+    assert.match(siblingsWindow, /raceWithTimeout\(/);
+
+    // loadJsonlSignalsForTab uses fsPromises.open / FileShare::ReadWrite and caps readFile fallback at 8MB
+    assert.match(mainSrc, /fsPromises\.open\(jsonlPath, "r"\)/);
+    assert.match(mainSrc, /FileShare\]::ReadWrite/);
+    assert.match(mainSrc, /stSize <= 8 \* 1024 \* 1024/);
   });
 });

@@ -11,6 +11,12 @@ import {
   unwrapPastedContentTags,
 } from "./chat-logic.js";
 
+export const MAX_TRANSCRIPT_LINE_CHARS = 1_048_576;
+export const MAX_PARTIAL_LINE_CHARS = 1_048_576;
+export const MAX_TRANSCRIPT_ITEMS = 600;
+export const MAX_TRANSCRIPT_READ_BYTES = 2 * 1024 * 1024;
+export const MAX_FULL_READ_FALLBACK_BYTES = 8 * 1024 * 1024;
+
 export function createParserState(kind = "claude") {
   return {
     kind,
@@ -31,7 +37,9 @@ export function createParserState(kind = "claude") {
     },
     seq: 0,
     partialLine: "",
+    skippingOversizedLine: false,
     byteOffset: 0,
+    charOffset: 0,
   };
 }
 
@@ -55,18 +63,187 @@ function formatJsonPreview(obj) {
 }
 
 /**
- * Feed an incremental UTF-8 text chunk into the parser state.
- * Buffers incomplete trailing lines across chunk boundaries.
+ * Bound in-memory transcript items and open tracking maps so long-running sessions
+ * stay well within QuickJS heap limits.
+ */
+export function pruneParserState(state, maxItems = MAX_TRANSCRIPT_ITEMS) {
+  if (!state || !Array.isArray(state.items)) return state;
+  const cap = Number.isFinite(Number(maxItems)) && Number(maxItems) > 0
+    ? Math.trunc(Number(maxItems))
+    : MAX_TRANSCRIPT_ITEMS;
+  if (state.items.length > cap + 100) {
+    const evictedCount = state.items.length - cap;
+    const evicted = state.items.slice(0, evictedCount);
+    state.items = state.items.slice(evictedCount);
+    const evictedSet = new Set(evicted);
+    if (state.openTools instanceof Map) {
+      for (const [toolId, item] of state.openTools.entries()) {
+        if (evictedSet.has(item)) {
+          state.openTools.delete(toolId);
+          const slotStep = state.agy?.slotOf?.get(toolId);
+          if (slotStep !== undefined) {
+            state.agy.slot.delete(slotStep);
+            state.agy.slotOf.delete(toolId);
+          }
+          state.agy?.callStep?.delete(toolId);
+        }
+      }
+    }
+  }
+  if (state.agy?.early instanceof Map && state.agy.early.size > 64) {
+    const keys = Array.from(state.agy.early.keys());
+    for (let i = 0; i < keys.length - 64; i += 1) {
+      state.agy.early.delete(keys[i]);
+    }
+  }
+  if (state.agy?.injected instanceof Set && state.agy.injected.size > 256) {
+    const vals = Array.from(state.agy.injected.values());
+    state.agy.injected = new Set(vals.slice(-256));
+  }
+  return state;
+}
+
+/**
+ * Plan how to read a JSONL transcript without loading multi-megabyte files into memory.
+ */
+export function planTranscriptRead({
+  fileSize,
+  prevByteOffset = 0,
+  hasState = false,
+  maxTailBytes = MAX_TRANSCRIPT_READ_BYTES,
+} = {}) {
+  const size = Number.isFinite(Number(fileSize)) ? Math.max(0, Math.trunc(Number(fileSize))) : 0;
+  const prev = Number.isFinite(Number(prevByteOffset)) ? Math.max(0, Math.trunc(Number(prevByteOffset))) : 0;
+  const cap = Number.isFinite(Number(maxTailBytes)) && Number(maxTailBytes) > 0
+    ? Math.trunc(Number(maxTailBytes))
+    : MAX_TRANSCRIPT_READ_BYTES;
+
+  if (size <= 0) {
+    return {
+      mode: "noop",
+      startByte: 0,
+      length: 0,
+      resetState: Boolean(hasState && prev > 0),
+      dropLeadingPartial: false,
+    };
+  }
+  if (hasState && size === prev) {
+    return {
+      mode: "noop",
+      startByte: size,
+      length: 0,
+      resetState: false,
+      dropLeadingPartial: false,
+    };
+  }
+  if (size <= cap) {
+    return {
+      mode: "full",
+      startByte: 0,
+      length: size,
+      resetState: !hasState || size < prev,
+      dropLeadingPartial: false,
+    };
+  }
+  if (!hasState || size < prev || (size - prev) > cap) {
+    const startByte = Math.max(0, size - cap);
+    return {
+      mode: "tail",
+      startByte,
+      length: size - startByte,
+      resetState: true,
+      dropLeadingPartial: startByte > 0,
+    };
+  }
+  return {
+    mode: "delta",
+    startByte: prev,
+    length: size - prev,
+    resetState: false,
+    dropLeadingPartial: false,
+  };
+}
+
+/**
+ * Build a PowerShell one-liner that reads a bounded UTF-8 byte slice using FileShare.ReadWrite
+ * so active Windows CLI transcripts can be tailed without locking or full-file RAM spikes.
+ */
+export function buildWindowsTailReadScript(filePath, startByte = 0, length = MAX_TRANSCRIPT_READ_BYTES) {
+  const escaped = String(filePath || "").replace(/'/g, "''");
+  const start = Math.max(0, Math.trunc(Number(startByte) || 0));
+  const len = Math.max(1, Math.trunc(Number(length) || MAX_TRANSCRIPT_READ_BYTES));
+  return [
+    `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
+    `$p = '${escaped}'`,
+    `$fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)`,
+    `try {`,
+    `  $start = [Math]::Min([int64]${start}, $fs.Length)`,
+    `  $null = $fs.Seek($start, [System.IO.SeekOrigin]::Begin)`,
+    `  $toRead = [int][Math]::Min([int64]${len}, $fs.Length - $start)`,
+    `  if ($toRead -gt 0) {`,
+    `    $buf = New-Object byte[] $toRead`,
+    `    $read = 0`,
+    `    while ($read -lt $toRead) {`,
+    `      $n = $fs.Read($buf, $read, $toRead - $read)`,
+    `      if ($n -le 0) { break }`,
+    `      $read += $n`,
+    `    }`,
+    `    if ($read -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($buf, 0, $read)) }`,
+    `  }`,
+    `} finally { $fs.Dispose() }`,
+  ].join("; ");
+}
+
+/**
+ * Feed an incremental UTF-8 text chunk into the parser state using single-pass newline scanning.
+ * Avoids giant `combined.split("\n")` allocations and skips pathological oversized lines.
  */
 export function feedTranscriptChunk(state, chunkText) {
   if (!state || typeof chunkText !== "string" || chunkText.length === 0) return state;
-  const combined = state.partialLine + chunkText;
-  const lines = combined.split("\n");
-  state.partialLine = lines.pop() ?? "";
 
-  for (const raw of lines) {
+  let pos = 0;
+  const len = chunkText.length;
+
+  if (state.skippingOversizedLine) {
+    const nl = chunkText.indexOf("\n", pos);
+    if (nl === -1) {
+      state.partialLine = "";
+      return state;
+    }
+    state.skippingOversizedLine = false;
+    state.partialLine = "";
+    pos = nl + 1;
+  }
+
+  while (pos < len) {
+    const nlIdx = chunkText.indexOf("\n", pos);
+    if (nlIdx === -1) {
+      const remLen = len - pos;
+      const curPartialLen = typeof state.partialLine === "string" ? state.partialLine.length : 0;
+      if (curPartialLen + remLen > MAX_PARTIAL_LINE_CHARS) {
+        state.partialLine = "";
+        state.skippingOversizedLine = true;
+      } else {
+        const tail = pos === 0 ? chunkText : chunkText.slice(pos);
+        state.partialLine = curPartialLen > 0 ? state.partialLine + tail : tail;
+      }
+      break;
+    }
+
+    const segLen = nlIdx - pos;
+    const prevPartial = typeof state.partialLine === "string" ? state.partialLine : "";
+    state.partialLine = "";
+    const totalLen = prevPartial.length + segLen;
+    if (totalLen > MAX_TRANSCRIPT_LINE_CHARS) {
+      pos = nlIdx + 1;
+      continue;
+    }
+
+    const raw = prevPartial ? prevPartial + chunkText.slice(pos, nlIdx) : chunkText.slice(pos, nlIdx);
+    pos = nlIdx + 1;
     const trimmed = raw.trim();
     if (!trimmed) continue;
+
     let obj;
     try {
       obj = JSON.parse(trimmed);
@@ -76,6 +253,8 @@ export function feedTranscriptChunk(state, chunkText) {
     if (!obj || typeof obj !== "object") continue;
     feedTranscriptObject(state, obj);
   }
+
+  pruneParserState(state);
   return state;
 }
 

@@ -221,6 +221,31 @@ export function direntIsDir(entry) {
     : Boolean(entry?.isDirectory);
 }
 
+/**
+ * Extract directory candidate names from `readdir(..., { withFileTypes: true })`,
+ * supporting both standard Dirent objects and GPUI runtimes that return plain string names.
+ */
+export function extractScanDirNames(entries, skipDirs = DISCOVER_SKIP_DIRS) {
+  if (!Array.isArray(entries)) return null;
+  if (entries.length === 0) return [];
+  const skip = skipDirs instanceof Set ? skipDirs : DISCOVER_SKIP_DIRS;
+  if (isSupportedDirentList(entries)) {
+    const out = [];
+    for (const e of entries) {
+      if (direntIsDir(e) && e.name && !skip.has(e.name)) out.push(e.name);
+    }
+    return out;
+  }
+  if (entries.every((e) => typeof e === "string")) {
+    const out = [];
+    for (const name of entries) {
+      if (name && !skip.has(name)) out.push(name);
+    }
+    return out;
+  }
+  return null;
+}
+
 export function getRelToRepo(changedPath, repoRoot) {
   const normP = normPathStr(changedPath);
   const normRoot = normPathStr(repoRoot);
@@ -3544,4 +3569,27 @@ export function computeReviewCommentWrapCols(wrapCols) {
   const raw = Number(wrapCols);
   const baseCols = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 80;
   return Math.max(12, baseCols - 6);
+}
+
+/**
+ * Throttle idle local background polling when filesystem watchers are active
+ * to avoid unnecessary `git` spawn storms in large multi-repo workspaces.
+ */
+export function shouldRunBackgroundPoll({
+  tickCount = 0,
+  isRemote = false,
+  watcherCount = 0,
+  hasError = false,
+  hasLoadedOnce = true,
+  agentStatus = "idle",
+} = {}) {
+  if (isRemote || !hasLoadedOnce || hasError || Number(watcherCount) <= 0) {
+    return true;
+  }
+  const status = String(agentStatus || "idle").toLowerCase();
+  if (status === "working" || status === "blocked") {
+    return true;
+  }
+  const tick = Number.isFinite(Number(tickCount)) ? Math.max(0, Math.trunc(Number(tickCount))) : 0;
+  return tick % 4 === 0;
 }
