@@ -1,7 +1,7 @@
 {
   "background": "#FFFFFF",
   "foreground": "#141413",
-  "selection": "#FFF0EB",
+  "selection": "#B8D8F8",
   "cursor": "#FF3B00",
   "ansi": [
     "#151514", "#C72E00", "#009E4F", "#8F5A00", "#2F5D8A", "#684F8F", "#246B73", "#565651",
@@ -26,7 +26,7 @@
     "solid": "#FF3B00",
     "solid_foreground": "#FFFFFF",
     "ring": "#FF3B00",
-    "selection": "#FFF0EB",
+    "selection": "#B8D8F8",
     "working": "#FF3B00",
     "blocked": "#FF3B00",
     "done": "#009E4F",

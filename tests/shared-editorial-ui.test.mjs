@@ -88,6 +88,29 @@ test("foundry themes match Open Factory Obsidian Chassis Dark & Field Chalk Ligh
   assert.equal(light.colors.accent, "#FF3B00");
   assert.equal(light.colors.done, "#009E4F");
 
+  assert.equal(dark.selection, "#326699");
+  assert.equal(dark.colors.selection, "#326699");
+  assert.equal(light.selection, "#B8D8F8");
+  assert.equal(light.colors.selection, "#B8D8F8");
+
+  const srgbLuminance = (hex) => {
+    const [r, g, b] = [1, 3, 5]
+      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (a, b) => {
+    const la = srgbLuminance(a);
+    const lb = srgbLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+
+  assert.ok(contrastRatio(dark.colors.selection, dark.colors.background) >= 2.5);
+  assert.ok(contrastRatio(dark.colors.selection, dark.colors.raised) >= 2.2);
+  assert.ok(contrastRatio(dark.colors.foreground, dark.colors.selection) >= 4.5);
+  assert.ok(contrastRatio(light.colors.selection, light.colors.background) >= 1.4);
+  assert.ok(contrastRatio(light.colors.foreground, light.colors.selection) >= 7.0);
+
   const darkPalette = resolveEditorialPalette({
     ...dark.colors,
     ansi0: dark.ansi[0],
