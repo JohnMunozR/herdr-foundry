@@ -40,6 +40,8 @@ import {
   readLocalLinkedWorktrees as readLocalLinkedWorktreesShared,
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
+  extractSessionSignalsFromJsonl,
+  buildWorktreeServiceIdentity,
   serviceMentionedInTranscript as sharedServiceMentionedInTranscript,
   normalizeTranscriptForMatching,
   includesBoundedToken,
@@ -307,8 +309,11 @@ export function isRelevantWorktreeGitDirChange(changedPaths, worktreeGitDir) {
     if (target.endsWith(".lock")) continue;
     if (
       target === "index" ||
+      target.endsWith("/index") ||
       target === "head" ||
+      target.endsWith("/head") ||
       target === "gitdir" ||
+      target.endsWith("/gitdir") ||
       target === "merge_head" ||
       target === "rebase-head" ||
       target === "cherry_pick_head" ||
@@ -787,8 +792,11 @@ export function filterSessionWorkingEntries(entries, baselineRepo, sessionStarte
  * uncommitted working-tree entries. Files already modified in `baseHash..HEAD` commits (`committedPaths`)
  * are always visible; uncommitted files matching `baselineRepo.dirtyFiles` remain hidden.
  */
-export function partitionSessionUnifiedEntries(entries, baselineRepo, committedPaths = null, sessionStartedAt = 0) {
+export function partitionSessionUnifiedEntries(entries, baselineRepo, committedPaths = null, sessionStartedAt = 0, opts = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return { visible: [], hidden: [] };
+  if (opts?.skipPreExistingFilter) {
+    return { visible: entries.filter(Boolean), hidden: [] };
+  }
   const committedSet = committedPaths instanceof Set
     ? committedPaths
     : new Set(Array.isArray(committedPaths) ? committedPaths : []);
@@ -974,13 +982,17 @@ export function evaluateRepoSessionActivity({
   headHash = "",
   repoMatchesTranscript = false,
   changedFileMatchesTranscript = false,
+  editedInTranscript = false,
+  isActiveWorktree = false,
 } = {}) {
   if (
     hasNewWorkingEdit ||
     inPaneCwd ||
     inWorkspaceRoot ||
     sameFeatureBranch ||
-    changedFileMatchesTranscript
+    changedFileMatchesTranscript ||
+    editedInTranscript ||
+    isActiveWorktree
   ) {
     return true;
   }
@@ -1334,21 +1346,24 @@ export function buildFreshSessionBaseline(repoSnapshots, { workspaceRoot = "", s
     const normRoot = normBaselineRoot(res?.service?.root ?? res?.root ?? "");
     if (!normRoot) continue;
     const dirtyFiles = {};
-    // Prefer `workingFiles` (working-tree only) so committed branch changes are never baselined as dirty.
-    const workingList = Array.isArray(res?.workingFiles)
-      ? res.workingFiles
-      : (Array.isArray(res?.files) ? res.files : []);
-    for (const f of workingList) {
-      const rel = normBaselineRel(f?.relFile ?? f?.path ?? "");
-      if (!rel) continue;
-      const mtimeMs = Number(f?.mtimeMs || 0);
-      if (anchored && mtimeMs > 0 && mtimeMs >= startedAtNum) {
-        continue;
+    // Linked worktrees are dedicated per-development checkouts: never hide edits as pre-existing.
+    if (!res?.service?.isWorktree) {
+      // Prefer `workingFiles` (working-tree only) so committed branch changes are never baselined as dirty.
+      const workingList = Array.isArray(res?.workingFiles)
+        ? res.workingFiles
+        : (Array.isArray(res?.files) ? res.files : []);
+      for (const f of workingList) {
+        const rel = normBaselineRel(f?.relFile ?? f?.path ?? "");
+        if (!rel) continue;
+        const mtimeMs = Number(f?.mtimeMs || 0);
+        if (anchored && mtimeMs > 0 && mtimeMs >= startedAtNum) {
+          continue;
+        }
+        dirtyFiles[rel] = {
+          status: String(f?.workingStatus || f?.status || "M"),
+          sig: String(f?.sig || ""),
+        };
       }
-      dirtyFiles[rel] = {
-        status: String(f?.workingStatus || f?.status || "M"),
-        sig: String(f?.sig || ""),
-      };
     }
     const repoEntry = { dirtyFiles };
     const startHead = String(res?.headHash || "").trim();
@@ -1482,7 +1497,14 @@ export function filterUnbaselinedRepoEntries(entries, sessionStartedAt, opts = {
   }
   const startedAtMs = Number(sessionStartedAt || 0);
   const hasAnyMtime = entries.some((e) => Number(e?.mtimeMs || 0) > 0);
-  const { isAttributed = false } = opts || {};
+  const { isAttributed = false, editedInTranscript = false } = opts || {};
+
+  if (isAttributed && editedInTranscript) {
+    return {
+      sessionFiles: entries.filter(Boolean),
+      backfillDirtyFiles: {},
+    };
+  }
 
   if (hasAnyMtime) {
     const sessionFiles = [];
@@ -1538,6 +1560,8 @@ export {
   parseWorktreeMainRepoFromGitDir,
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
+  extractSessionSignalsFromJsonl,
+  buildWorktreeServiceIdentity,
   normalizeTranscriptForMatching,
   includesBoundedToken,
   resolveSessionWorktreeBindings,
@@ -1841,12 +1865,18 @@ const ORIGIN_BASE_REF_PRIORITY = [
   "origin/master",
   "origin/release",
   "origin/ci",
+  "origin/dev",
+  "origin/trunk",
+  "origin/staging",
   "development",
   "develop",
   "main",
   "master",
   "release",
   "ci",
+  "dev",
+  "trunk",
+  "staging",
 ];
 
 /**
@@ -1929,12 +1959,18 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
     "refs/remotes/origin/master",
     "refs/remotes/origin/release",
     "refs/remotes/origin/ci",
+    "refs/remotes/origin/dev",
+    "refs/remotes/origin/trunk",
+    "refs/remotes/origin/staging",
     "refs/heads/development",
     "refs/heads/develop",
     "refs/heads/main",
     "refs/heads/master",
     "refs/heads/release",
     "refs/heads/ci",
+    "refs/heads/dev",
+    "refs/heads/trunk",
+    "refs/heads/staging",
   ];
   const onBaseBranch = Boolean(cleanBranch && cleanBranch !== "HEAD" && BASE_BRANCH_NAMES.has(cleanBranch));
   if (onBaseBranch) {
@@ -1966,8 +2002,8 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
   let matchedCandidateRef = "";
 
   if (onBaseBranch) {
-    // Working directly on a base branch: anchor strictly to `origin/<branch>` (or `origin/HEAD` /
-    // local `<branch>`) so working on `development` never floods with `origin/master..development`.
+    // Working directly on a base branch: anchor strictly to `origin/<branch>` (or local `<branch>`)
+    // so working on `development` never cross-diffs against `origin/main`.
     const baseCands = [];
     const seenBase = new Set();
     const pushBase = (ref) => {
@@ -1977,14 +2013,10 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
       baseCands.push(r);
     };
     const remoteCurrent = `origin/${cleanBranch}`;
-    if (avail.has(remoteCurrent)) pushBase(remoteCurrent);
-    if (symShortRef) pushBase(symShortRef);
-    for (const ref of ORIGIN_BASE_REF_PRIORITY) {
-      if (ref.startsWith("origin/") && avail.has(ref)) pushBase(ref);
-    }
-    if (baseCands.length === 0 && avail.has(cleanBranch)) pushBase(cleanBranch);
-    for (const ref of ORIGIN_BASE_REF_PRIORITY) {
-      if (!ref.startsWith("origin/") && avail.has(ref)) pushBase(ref);
+    if (avail.has(remoteCurrent) || symShortRef === remoteCurrent) {
+      pushBase(remoteCurrent);
+    } else if (avail.has(cleanBranch)) {
+      pushBase(cleanBranch);
     }
 
     for (const cand of baseCands) {
@@ -2076,7 +2108,9 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
           // 2. Unhinted feature branch: if `HEAD` is already at or an ancestor of any base branch
           //    (e.g. freshly cut off `origin/development` with 0 commits), do NOT diff against an older base.
           const mergedIntoBase = valid.find((r) => r.mbHash === cleanHead);
-          if (!mergedIntoBase) {
+          if (mergedIntoBase) {
+            matchedCandidateRef = mergedIntoBase.cand;
+          } else {
             const uniqueHashes = Array.from(new Set(valid.map((r) => r.mbHash)));
             if (uniqueHashes.length === 1) {
               return storeCache({ hasHead: true, baseRef: valid[0].cand, baseHash: valid[0].mbHash, baseSource: "base" });

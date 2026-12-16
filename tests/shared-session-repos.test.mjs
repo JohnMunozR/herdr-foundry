@@ -9,6 +9,11 @@ import {
   selectRelevantDeferredRepos,
   resolveSessionWorktreeBindings,
   normalizeTranscriptForMatching,
+  resolveNormalizedPath,
+  extractWorktreeAddTargetsFromTranscript,
+  extractSessionSignalsFromJsonl,
+  buildWorktreeServiceIdentity,
+  normCmpStr,
   MAX_TRANSCRIPT_MATCH_CHARS,
   WORKTREE_MAIN_OVERRIDE,
 } from "../shared/session-repos-logic.js";
@@ -157,5 +162,141 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     const elapsedMs = Date.now() - t0;
     assert.deepEqual(matched.map((s) => s.name), ["ms-card"]);
     assert.ok(elapsedMs < 500, `Expected 100-sibling scan to finish quickly, took ${elapsedMs}ms`);
+  });
+
+  test("tilde expansion, ANSI stripping, chained cd+worktree parsing, JSONL extraction, and non-colliding identities", () => {
+    // 1. resolveNormalizedPath expands ~ and ~/ on POSIX and Windows
+    assert.equal(resolveNormalizedPath("/ws/app", "~/Projects/wt-a", "/home/nmr"), "/home/nmr/Projects/wt-a");
+    assert.equal(resolveNormalizedPath("C:/Dev", "~", "C:\\Users\\nmr"), "C:/Users/nmr");
+    assert.equal(resolveNormalizedPath("/ws/app", "~/keep-without-home"), "/ws/app/~/keep-without-home");
+
+    // 2. normalizeTranscriptForMatching strips ANSI escapes cleanly
+    const ansiTranscript = "\x1b[32mEdited\x1b[0m \x1b[1m/ws/ms-wallet-wt/src/Pay.java\x1b[0m\n";
+    const normAnsi = normalizeTranscriptForMatching(ansiTranscript, false);
+    assert.equal(normAnsi.includes("/ws/ms-wallet-wt/src/Pay.java"), true);
+    assert.equal(normAnsi.includes("\x1b"), false);
+
+    // 3. extractWorktreeAddTargetsFromTranscript tracks chained cd / pushd / git -C
+    const chainedTargets = extractWorktreeAddTargetsFromTranscript([
+      "cd ../ms-wallet && git worktree add ../ms-wallet-worktrees/feat-p2p -b feat/p2p",
+      "pushd C:\\Dev\\ms-api ; git worktree add ..\\ms-api-wt\\BMB-1",
+      "git -C /ws/ms-auth worktree add /ws/ms-auth/.worktrees/hotfix origin/main",
+    ].join("\n"));
+    assert.deepEqual(chainedTargets, [
+      { path: "../ms-wallet-worktrees/feat-p2p", gitCwd: "../ms-wallet" },
+      { path: "..\\ms-api-wt\\BMB-1", gitCwd: "C:\\Dev\\ms-api" },
+      { path: "/ws/ms-auth/.worktrees/hotfix", gitCwd: "/ws/ms-auth" },
+    ]);
+
+    // 4. extractSessionSignalsFromJsonl parses Claude Code & Agy mutating calls while ignoring read-only calls
+    const claudeJsonl = [
+      JSON.stringify({
+        type: "assistant",
+        cwd: "/ws/ms-wallet",
+        message: {
+          content: [
+            { type: "tool_use", name: "Read", input: { file_path: "/ws/ms-untouched/README.md" } },
+            { type: "tool_use", name: "Edit", input: { file_path: "/ws/ms-wallet-worktrees/feat-p2p/src/Pay.java" } },
+            { type: "tool_use", name: "Write", input: { path: "~/worktrees/ms-auth/src/Auth.ts" } },
+            {
+              type: "tool_use",
+              name: "Bash",
+              input: { command: "cd /ws/ms-business-api && git worktree add ../ms-business-api-worktrees/feat-p2p -b feat/p2p" },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          { name: "read_file", args: { Path: "/ws/ms-ignored/Secret.java" } },
+          { name: "replace_file_content", args: { TargetFile: "/ws/ms-ledger/.worktrees/fix/Ledger.java" } },
+          { name: "run_command", args: { Cwd: "/ws/ms-gateway", CommandLine: "git add ./src/Gateway.ts && git commit -m ok" } },
+        ],
+      }),
+    ].join("\n");
+
+    const signals = extractSessionSignalsFromJsonl(claudeJsonl, { homeDir: "/home/nmr" });
+    assert.equal(signals.editedPaths.includes("/ws/ms-untouched/README.md"), false);
+    assert.equal(signals.editedPaths.includes("/ws/ms-ignored/Secret.java"), false);
+    assert.equal(signals.editedPaths.includes("/ws/ms-wallet-worktrees/feat-p2p/src/Pay.java"), true);
+    assert.equal(signals.editedPaths.includes("/home/nmr/worktrees/ms-auth/src/Auth.ts"), true);
+    assert.equal(signals.editedPaths.includes("/ws/ms-business-api-worktrees/feat-p2p"), true);
+    assert.equal(signals.editedPaths.includes("/ws/ms-ledger/.worktrees/fix/Ledger.java"), true);
+    assert.equal(signals.editedPaths.includes("/ws/ms-gateway/src/Gateway.ts"), true);
+    assert.deepEqual(signals.worktreeAddTargets, [
+      { path: "../ms-business-api-worktrees/feat-p2p", gitCwd: "/ws/ms-business-api" },
+    ]);
+
+    // 5. buildWorktreeServiceIdentity distinguishes identically named worktrees across services
+    const idA = buildWorktreeServiceIdentity(
+      { root: "/ws/ms-wallet-worktrees/feat-p2p", name: "feat-p2p", mainRepoRoot: "/ws/ms-wallet" },
+      "/ws/ms-wallet",
+      false,
+    );
+    const idB = buildWorktreeServiceIdentity(
+      { root: "/ws/ms-business-api-worktrees/feat-p2p", name: "feat-p2p", mainRepoRoot: "/ws/ms-business-api" },
+      "/ws/ms-wallet",
+      false,
+    );
+    assert.notEqual(idA.id, idB.id);
+    assert.equal(idA.id, "wt:ms-wallet::feat-p2p");
+    assert.equal(idB.id, "wt:ms-business-api::feat-p2p");
+    assert.equal(idA.name, "ms-wallet/feat-p2p");
+    assert.equal(idB.name, "ms-business-api/feat-p2p");
+  });
+
+  test("resolveSessionWorktreeBindings resolves multi-service & multiple worktrees alongside direct main-repo edits and containers", () => {
+    const wtWallet = "/ws/ms-wallet-worktrees/feat-p2p";
+    const mainWallet = "/ws/ms-wallet";
+    const wtBiz1 = "/ws/ms-biz-worktrees/feat-p2p";
+    const wtBiz2 = "/ws/ms-biz-worktrees/hotfix";
+    const mainBiz = "/ws/ms-biz";
+    const wtLedger = "/ws/ms-ledger-wt/fix";
+    const mainLedger = "/ws/ms-ledger";
+
+    const res = resolveSessionWorktreeBindings({
+      workspaceRoot: wtWallet,
+      paneCwds: [wtWallet],
+      workspaceWorktreeMeta: { isWorktree: true, mainRepoRoot: mainWallet, worktreeName: "feat-p2p", worktreeGitDir: `${mainWallet}/.git/worktrees/feat-p2p` },
+      editedPaths: [
+        `${wtWallet}/src/Wallet.java`,
+        `${wtBiz1}/src/Biz.java`,
+        `${wtBiz2}/src/Hotfix.java`,
+        `${wtLedger}/src/Ledger.java`,
+        `${mainLedger}/src/DirectMain.java`,
+      ],
+      linkedWorktreesByMain: new Map([
+        [mainWallet, [{ root: wtWallet, name: "feat-p2p", mainRepoRoot: mainWallet }]],
+        [mainBiz, [
+          { root: wtBiz1, name: "feat-p2p", mainRepoRoot: mainBiz },
+          { root: wtBiz2, name: "hotfix", mainRepoRoot: mainBiz },
+        ]],
+        [mainLedger, [{ root: wtLedger, name: "fix", mainRepoRoot: mainLedger }]],
+      ]),
+    });
+
+    assert.equal(res.activeWorktreeRoots.has(normCmpStr(wtWallet)), true);
+    assert.equal(res.activeWorktreeRoots.has(normCmpStr(wtBiz1)), true);
+    assert.equal(res.activeWorktreeRoots.has(normCmpStr(wtBiz2)), true);
+    assert.equal(res.activeWorktreeRoots.has(normCmpStr(wtLedger)), true);
+    assert.equal(res.shadowedMainRoots.has(normCmpStr(mainWallet)), true);
+    assert.equal(res.shadowedMainRoots.has(normCmpStr(mainBiz)), true);
+    // mainLedger had an explicit direct edit outside its worktree, so it stays un-shadowed!
+    assert.equal(res.shadowedMainRoots.has(normCmpStr(mainLedger)), false);
+
+    // Container workspace with a worktree-bound child still keeps other non-sibling children in secondaryPrimary
+    const container = "/ws/platform";
+    const svcA = { id: "svc-a", name: "svc-a", root: "/ws/platform/svc-a", isSibling: false };
+    const svcAWt = { id: "wt:svc-a::feat", name: "svc-a/feat", root: "/ws/worktrees/svc-a-feat", isSibling: true, isWorktree: true };
+    const svcB = { id: "svc-b", name: "svc-b", root: "/ws/platform/svc-b", isSibling: false };
+    const part = selectSnapshotCandidateRepos([svcA, svcAWt, svcB], {
+      workspaceRoot: container,
+      activeWorktreeRoots: new Set([normCmpStr(svcAWt.root)]),
+      shadowedMainRoots: new Set([normCmpStr(svcA.root)]),
+    });
+    assert.equal(part.corePrimary.some((s) => s.root === svcAWt.root), true);
+    assert.equal(part.secondaryPrimary.some((s) => s.root === svcB.root), true);
+    assert.equal(part.primary.some((s) => s.root === svcA.root), false);
   });
 });

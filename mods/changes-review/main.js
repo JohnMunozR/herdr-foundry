@@ -5,7 +5,7 @@ import { readdir, exists } from "fs/promises";
 import { join } from "path";
 import {
   spaces, panes, focused, agents, terminals, exec, readTextFile, watchFolder,
-  theme, settings, notify, hc, run, layout, props, shared, setShared, window, appHome,
+  theme, settings, notify, hc, run, layout, props, shared, setShared, window, appHome, home,
 } from "herdr";
 import {
   RADIUS_XS,
@@ -24,6 +24,7 @@ import {
   normPathStr,
   normCmpStr,
   isSameOrChildPath,
+  resolveNormalizedPath,
   isSupportedDirentList,
   direntIsDir,
   hasRelevantWatchChange,
@@ -65,6 +66,10 @@ import {
   inspectLocalGitWorktreeMeta,
   readLocalLinkedWorktrees,
   parseGitWorktreeListPorcelain,
+  extractWorktreeAddTargetsFromTranscript,
+  extractSessionSignalsFromJsonl,
+  buildWorktreeServiceIdentity,
+  serviceMentionedInTranscript,
   resolveSessionWorktreeBindings,
   runWithConcurrency,
   selectSnapshotCandidateRepos,
@@ -122,6 +127,24 @@ const reviewWrapCache = new WeakMap();
 const REVIEW_ROW_HEIGHT = 20;
 const REVIEW_HUNK_ROW_HEIGHT = 26;
 const REVIEW_COMPOSER_EST_HEIGHT = 156;
+const AGENT_JSONL_TAIL_BYTES = 393_216;
+const WORKTREE_CACHE_TTL_MS = 15_000;
+
+function setBoundedCacheEntry(map, keyStr, value, maxEntries = 16) {
+  if (!(map instanceof Map) || !keyStr) return;
+  if (map.has(keyStr)) map.delete(keyStr);
+  else if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(keyStr, value);
+}
+
+function encodeClaudeProjectDirSlug(cwd) {
+  const normalized = String(cwd || "").trim().replace(/[\\/]+$/, "");
+  if (!normalized) return "";
+  return normalized.replace(/[^a-zA-Z0-9-]/g, "-");
+}
 
 function readPlainObject(val) {
   return val && typeof val === "object" && !Array.isArray(val) ? val : {};
@@ -688,25 +711,6 @@ async function discoverRepos(workspaceRoot, on, isWindows = false, extraCwds = [
   return services;
 }
 
-function escapeRegexStr(str) {
-  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function repoMatchesTranscript(service, _files, transcript) {
-  if (!transcript) return false;
-  const normRoot = String(service.root || "").replace(/\\/g, "/").replace(/\/+$/, "");
-  if (normRoot && transcript.includes(normRoot)) return true;
-  if (service.relPath && service.relPath.length >= 2) {
-    const relRe = new RegExp(`(?:^|[\\s"'\`(:\\/])${escapeRegexStr(service.relPath)}/`);
-    if (relRe.test(transcript)) return true;
-  }
-  if (service.name && service.name.length >= 3) {
-    const nameRe = new RegExp(`(?:^|[\\s"'\`(:\\/])${escapeRegexStr(service.name)}/`);
-    if (nameRe.test(transcript)) return true;
-  }
-  return false;
-}
-
 async function loadServiceSessionSnapshot(service, on, opts = {}, execFn = exec) {
   return collectServiceSessionSnapshot(service, on, opts, { exec: execFn, fsPromises });
 }
@@ -865,6 +869,8 @@ export default class ChangesReview extends View {
     this.busy = false;
     this.pendingRefresh = false;
     this.pendingRefreshForce = false;
+    this.pendingRefreshSignals = false;
+    this.watchDebounceRefreshSignals = false;
     this.refreshGen = 0;
     this.refreshPhase = "";
     this.refreshWatchdogTask = null;
@@ -888,12 +894,17 @@ export default class ChangesReview extends View {
     this.workspaceWorktreeMainRoot = "";
     this.workspaceWorktrees = [];
     this.activeWorkspaceWorktree = null;
+    this.activeSessionWorktrees = [];
     this.workspaceIsDirectWorktree = false;
     this.worktreePickerOpen = false;
     this.activeRefreshCount = 0;
     this.lastTimeoutAt = 0;
     this.consecutiveTimeouts = 0;
-    this.lastTranscriptScan = { ts: 0, sig: "", text: "" };
+    this.lastTranscriptScan = { ts: 0, sig: "", text: "", editedPaths: [], worktreeAddTargets: [] };
+    this.agentJsonlPathCache = new Map();
+    this.agentJsonlSignalsCache = new Map();
+    this.linkedWorktreeCache = new Map();
+    this.lastObservedAgentSig = "";
     this.lastConsumedBusTs = 0;
     this.lastConsumedBusSig = "";
     this.renderRefreshTask = null;
@@ -982,6 +993,8 @@ export default class ChangesReview extends View {
     this.refreshWatchdogTask = null;
     try { this.watchDebounceTask?.cancel?.(); } catch {}
     this.watchDebounceTask = null;
+    this.watchDebounceRefreshSignals = false;
+    this.pendingRefreshSignals = false;
     try { this.agentTabSyncTask?.cancel?.(); } catch {}
     this.agentTabSyncTask = null;
     try { this.sharedSyncTask?.cancel?.(); } catch {}
@@ -1000,6 +1013,11 @@ export default class ChangesReview extends View {
     try { this.pollTask?.cancel?.(); } catch {}
     this.pollTask = null;
     this.stopAllWatchers();
+    this.agentJsonlPathCache?.clear?.();
+    this.agentJsonlSignalsCache?.clear?.();
+    this.linkedWorktreeCache?.clear?.();
+    this.activeSessionWorktrees = [];
+    this.lastObservedAgentSig = "";
     try { this.input?.release(); } catch {}
     try { this.commentInput?.release(); } catch {}
   }
@@ -1794,10 +1812,14 @@ export default class ChangesReview extends View {
       try { this.watchDebounceTask.cancel(); } catch {}
       this.watchDebounceTask = null;
     }
+    this.watchDebounceRefreshSignals = false;
   }
 
-  scheduleRefresh(cx, delayMs = WATCH_DEBOUNCE_MS) {
+  scheduleRefresh(cx, delayMs = WATCH_DEBOUNCE_MS, opts = {}) {
     if (this.isViewerMode()) return;
+    if (opts?.refreshSignals) {
+      this.watchDebounceRefreshSignals = true;
+    }
     if (this.watchDebounceTask) {
       try { this.watchDebounceTask.cancel(); } catch {}
       this.watchDebounceTask = null;
@@ -1805,12 +1827,14 @@ export default class ChangesReview extends View {
     const ctx = this.context;
     this.watchDebounceTask = cx.timer.after(delayMs, (cx) => {
       this.watchDebounceTask = null;
+      const refreshSignals = Boolean(this.watchDebounceRefreshSignals);
+      this.watchDebounceRefreshSignals = false;
       if (key() !== ctx) return;
       if (!isChangesVisible()) {
         this.needsRefreshOnShow = true;
         return;
       }
-      this.refresh(cx, { fromWatch: true });
+      this.refresh(cx, { fromWatch: true, refreshSignals });
     });
   }
 
@@ -1827,7 +1851,8 @@ export default class ChangesReview extends View {
     for (const s of targets) {
       if (!s?.root) continue;
       const norm = normPathStr(s.root);
-      if (norm && !desired.has(norm)) desired.set(norm, { rawRoot: s.root, isWorktreeGitDir: false });
+      const isWtDirFlag = Boolean(s.isWorktreeGitDir);
+      if (norm && !desired.has(norm)) desired.set(norm, { rawRoot: s.root, isWorktreeGitDir: isWtDirFlag });
       if (s.worktreeGitDir) {
         const normGit = normPathStr(s.worktreeGitDir);
         if (normGit && !desired.has(normGit)) {
@@ -1864,7 +1889,7 @@ export default class ChangesReview extends View {
               this.needsRefreshOnShow = true;
               continue;
             }
-            this.scheduleRefresh(cx, WATCH_DEBOUNCE_MS);
+            this.scheduleRefresh(cx, WATCH_DEBOUNCE_MS, isWorktreeGitDir ? { refreshSignals: true } : undefined);
           } catch {
             watchEntry.handle = null;
             if (this.watchedRoots.get(normRoot)?.token !== token || this.context !== ctx) break;
@@ -1959,15 +1984,19 @@ export default class ChangesReview extends View {
     if (this.loading) {
       this.pendingRefresh = true;
       if (opts?.force) this.pendingRefreshForce = true;
+      if (opts?.refreshSignals) this.pendingRefreshSignals = true;
       return;
     }
     this.pendingRefresh = false;
     this.pendingRefreshForce = false;
+    const queuedRefreshSignals = Boolean(this.pendingRefreshSignals);
+    this.pendingRefreshSignals = false;
     this.recordActiveTerminalTabNow();
     const loc = location(), context = key();
     const workspaceRoot = loc.cwd;
     const on = loc.on;
     const force = Boolean(opts?.force);
+    const refreshSignals = Boolean(force || opts?.refreshSignals || queuedRefreshSignals);
 
     const contextChanged = context !== this.context;
     if (contextChanged) {
@@ -1990,17 +2019,21 @@ export default class ChangesReview extends View {
       this.workspaceWorktreeMainRoot = "";
       this.workspaceWorktrees = [];
       this.activeWorkspaceWorktree = null;
+      this.activeSessionWorktrees = [];
       this.workspaceIsDirectWorktree = false;
       this.worktreePickerOpen = false;
       this.lastTimeoutAt = 0;
       this.consecutiveTimeouts = 0;
-      this.lastTranscriptScan = { ts: 0, sig: "", text: "" };
+      this.lastTranscriptScan = { ts: 0, sig: "", text: "", editedPaths: [], worktreeAddTargets: [] };
+      this.lastObservedAgentSig = "";
       this.lastConsumedBusTs = 0;
       this.lastConsumedBusSig = "";
       this.hasLoadedOnce = false;
       this.needsRefreshOnShow = false;
       this.pendingRefresh = false;
       this.pendingRefreshForce = false;
+      this.pendingRefreshSignals = false;
+      this.watchDebounceRefreshSignals = false;
       this.closed = false;
       this.limited = false;
       this.localReviewedFiles.clear();
@@ -2036,7 +2069,8 @@ export default class ChangesReview extends View {
     // and workspace/tab context switches always run immediately.
     if (!force && !contextChanged) {
       if (this.activeRefreshCount > 0) {
-        if (opts?.fromWatch) this.pendingRefresh = true;
+        if (opts?.fromWatch || opts?.refreshSignals) this.pendingRefresh = true;
+        if (opts?.refreshSignals) this.pendingRefreshSignals = true;
         return;
       }
       const backoffMs = computeRefreshTimeoutBackoffMs(this.consecutiveTimeouts || (this.lastTimeoutAt > 0 ? 1 : 0));
@@ -2129,25 +2163,180 @@ export default class ChangesReview extends View {
     this.activeRefreshCount += 1;
     cx.spawn(async (cx) => {
       try {
+        const userHomeDir = (() => {
+          try { return typeof home === "function" ? String(home() || "").trim() : ""; } catch { return ""; }
+        })();
         let sessionTranscriptLoaded = false;
         let sessionTranscriptText = "";
+        let sessionEditedPaths = [];
+        let sessionWorktreeAddTargets = [];
+
+        const resolveAgentJsonlPathForAddr = async (addr, pids, hintCwd, fgName) => {
+          if (on || !userHomeDir) return "";
+          const cached = !force ? this.agentJsonlPathCache?.get(addr) : null;
+          if (cached?.path && (Date.now() - cached.ts) < 30_000) {
+            if (await safeExists(cached.path)) return cached.path;
+          }
+
+          const claudeSessionsDir = `${userHomeDir}/.claude/sessions`;
+          const claudeProjectsDir = `${userHomeDir}/.claude/projects`;
+          for (const pid of pids) {
+            let rawPid = "";
+            try {
+              rawPid = await fsPromises.readFile(`${claudeSessionsDir}/${pid}.json`, "utf8");
+            } catch {
+              rawPid = "";
+            }
+            if (!rawPid) continue;
+            const parsedPid = parseHcJsonOutput(rawPid);
+            const sessId = typeof parsedPid?.sessionId === "string" ? parsedPid.sessionId.trim() : "";
+            if (!sessId) continue;
+            const sessCwd = (typeof parsedPid?.cwd === "string" && parsedPid.cwd.trim()) ? parsedPid.cwd.trim() : hintCwd;
+            const slug = encodeClaudeProjectDirSlug(sessCwd);
+            if (slug) {
+              const exact = `${claudeProjectsDir}/${slug}/${sessId}.jsonl`;
+              if (await safeExists(exact)) {
+                setBoundedCacheEntry(this.agentJsonlPathCache, addr, { path: exact, ts: Date.now() }, 16);
+                return exact;
+              }
+            }
+            const projDirs = await safeReaddir(claudeProjectsDir);
+            if (Array.isArray(projDirs)) {
+              for (const d of projDirs) {
+                const name = typeof d === "string" ? d : d?.name;
+                if (!name) continue;
+                const cand = `${claudeProjectsDir}/${name}/${sessId}.jsonl`;
+                if (await safeExists(cand)) {
+                  setBoundedCacheEntry(this.agentJsonlPathCache, addr, { path: cand, ts: Date.now() }, 16);
+                  return cand;
+                }
+              }
+            }
+            return "";
+          }
+
+          const lowerFg = String(fgName || "").toLowerCase();
+          if (!isWindows && (lowerFg.includes("agy") || lowerFg.includes("antigravity"))) {
+            const agyDir = `${userHomeDir}/.gemini/antigravity-cli`;
+            for (const pid of pids) {
+              const fdRes = await exec(
+                "sh",
+                ["-c", 'for f in /proc/"$1"/fd/*; do readlink "$f" 2>/dev/null; done', "sh", String(pid)],
+                { timeout: 2000 },
+              ).catch(() => null);
+              const lines = String(fdRes?.stdout || "").split(/\r?\n/);
+              for (const target of lines) {
+                const lockMatch = /\/presence\/([a-zA-Z0-9_-]+)\.lock$/.exec(target.replace(/\\/g, "/").trim());
+                if (!lockMatch) continue;
+                const convId = lockMatch[1];
+                for (const fname of ["transcript_full.jsonl", "transcript.jsonl"]) {
+                  const cand = `${agyDir}/brain/${convId}/.system_generated/logs/${fname}`;
+                  if (await safeExists(cand)) {
+                    setBoundedCacheEntry(this.agentJsonlPathCache, addr, { path: cand, ts: Date.now() }, 16);
+                    return cand;
+                  }
+                }
+              }
+            }
+          }
+          return "";
+        };
+
+        const loadJsonlSignalsForTab = async () => {
+          if (on || !userHomeDir || tabTermAddrs.length === 0) {
+            return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
+          }
+          const addrs = tabTermAddrs.slice(0, 3);
+          const agentsList = agents() || [];
+          const getResults = await Promise.all(
+            addrs.map((addr) => hcReadBounded(["get", addr, "--json"], cx)),
+          );
+          if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
+
+          const pathSet = new Set();
+          const wtAdds = [];
+          const cmdChunks = [];
+          const seenJsonl = new Set();
+
+          for (let i = 0; i < addrs.length; i += 1) {
+            const addr = addrs[i];
+            const rawGet = extractHcReadText(getResults[i]);
+            const info = parseHcJsonOutput(rawGet) || (typeof getResults[i] === "object" && !("stdout" in (getResults[i] || {})) ? getResults[i] : null);
+            const pids = [];
+            for (const v of [info?.foreground?.pid, info?.pid, ...(Array.isArray(info?.pids) ? info.pids : [])]) {
+              const n = Number(v);
+              if (Number.isInteger(n) && n > 1 && !pids.includes(n)) pids.push(n);
+            }
+            if (pids.length === 0) continue;
+            const matchedAgent = agentsList.find((a) => a.address === addr);
+            const fgName = info?.foreground?.name || (Array.isArray(info?.foreground?.argv) ? info.foreground.argv[0] : "") || matchedAgent?.app || "";
+            const hintCwd = info?.foreground?.cwd || info?.cwd || tabPaneCwds[0] || workspaceRoot || "";
+            const jsonlPath = await resolveAgentJsonlPathForAddr(addr, pids, hintCwd, fgName);
+            if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
+            if (!jsonlPath || seenJsonl.has(jsonlPath)) continue;
+            seenJsonl.add(jsonlPath);
+
+            const st = await fsPromises.stat(jsonlPath).catch(() => null);
+            const sigKey = `${jsonlPath}|${Number(st?.size || 0)}:${Math.trunc(Number(st?.mtimeMs || 0))}`;
+            let signals = this.agentJsonlSignalsCache?.get(sigKey) || null;
+            if (!signals) {
+              let rawSlice = "";
+              if (!isWindows && Number(st?.size || 0) > AGENT_JSONL_TAIL_BYTES) {
+                const tailRes = await exec("tail", ["-c", String(AGENT_JSONL_TAIL_BYTES), jsonlPath], { timeout: 2500 }).catch(() => null);
+                rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+              }
+              if (!rawSlice) {
+                const full = await fsPromises.readFile(jsonlPath, "utf8").catch(() => "");
+                rawSlice = full.length > AGENT_JSONL_TAIL_BYTES ? full.slice(-AGENT_JSONL_TAIL_BYTES) : full;
+              }
+              if (Number(st?.size || 0) > AGENT_JSONL_TAIL_BYTES || rawSlice.length >= AGENT_JSONL_TAIL_BYTES) {
+                const nlIdx = rawSlice.indexOf("\n");
+                if (nlIdx >= 0) rawSlice = rawSlice.slice(nlIdx + 1);
+              }
+              signals = extractSessionSignalsFromJsonl(rawSlice, { isWindows, homeDir: userHomeDir });
+              setBoundedCacheEntry(this.agentJsonlSignalsCache, sigKey, signals, 16);
+            }
+            for (const p of signals.editedPaths || []) pathSet.add(p);
+            for (const wt of signals.worktreeAddTargets || []) wtAdds.push(wt);
+            if (signals.commandText) cmdChunks.push(signals.commandText);
+          }
+
+          return {
+            editedPaths: Array.from(pathSet),
+            worktreeAddTargets: wtAdds,
+            commandText: cmdChunks.join("\n"),
+          };
+        };
+
         const ensureSessionTranscript = async (phaseName = "transcript") => {
           if (sessionTranscriptLoaded) return sessionTranscriptText;
           sessionTranscriptLoaded = true;
           if (!tabTermAddrs.length) return "";
           const trSig = "tab::" + tabTermAddrs.join(",");
           const nowTs = Date.now();
-          if (!force && this.lastTranscriptScan && this.lastTranscriptScan.sig === trSig && (nowTs - this.lastTranscriptScan.ts) < TRANSCRIPT_THROTTLE_MS) {
+          if (!refreshSignals && this.lastTranscriptScan && this.lastTranscriptScan.sig === trSig && (nowTs - this.lastTranscriptScan.ts) < TRANSCRIPT_THROTTLE_MS) {
             sessionTranscriptText = this.lastTranscriptScan.text;
+            sessionEditedPaths = Array.isArray(this.lastTranscriptScan.editedPaths) ? this.lastTranscriptScan.editedPaths : [];
+            sessionWorktreeAddTargets = Array.isArray(this.lastTranscriptScan.worktreeAddTargets) ? this.lastTranscriptScan.worktreeAddTargets : [];
             return sessionTranscriptText;
           }
           this.refreshPhase = phaseName;
-          const reads = await Promise.all(
-            tabTermAddrs.slice(0, 3).map((addr) => hcReadBounded(["read", "--lines", "180", addr], cx))
-          );
-          const rawTranscript = reads.map(extractHcReadText).filter(Boolean).join("\n");
-          sessionTranscriptText = normalizeTranscriptForMatching(rawTranscript, false);
-          this.lastTranscriptScan = { sig: trSig, ts: nowTs, text: sessionTranscriptText };
+          const [reads, jsonlSignals] = await Promise.all([
+            Promise.all(tabTermAddrs.slice(0, 3).map((addr) => hcReadBounded(["read", "--lines", "180", addr], cx))),
+            loadJsonlSignalsForTab(),
+          ]);
+          const scrollTranscript = reads.map(extractHcReadText).filter(Boolean).join("\n");
+          sessionEditedPaths = jsonlSignals.editedPaths || [];
+          sessionWorktreeAddTargets = jsonlSignals.worktreeAddTargets || [];
+          const combinedRaw = [scrollTranscript, jsonlSignals.commandText, sessionEditedPaths.join("\n")].filter(Boolean).join("\n");
+          sessionTranscriptText = normalizeTranscriptForMatching(combinedRaw, false);
+          this.lastTranscriptScan = {
+            sig: trSig,
+            ts: nowTs,
+            text: sessionTranscriptText,
+            editedPaths: sessionEditedPaths,
+            worktreeAddTargets: sessionWorktreeAddTargets,
+          };
           return sessionTranscriptText;
         };
 
@@ -2214,10 +2403,18 @@ export default class ChangesReview extends View {
 
         const SNAPSHOT_CONCURRENCY = 4;
 
-        // Discover Git linked worktrees (zero-git local `.git/worktrees` reads; single lock-free
-        // `git worktree list --porcelain` fallback over SSH) and resolve per-tab worktree isolation
-        // so a session working in a worktree NEVER mixes in edits made by another agent in the main repo.
+        // Discover Git linked worktrees across all session-relevant & sibling microservices
+        // (zero-git local `.git` / `.git/worktrees` reads + JSONL session signals; lock-free
+        // `git worktree list --porcelain` over SSH) and resolve per-tab worktree isolation so
+        // worktrees touched across one or multiple services appear accurately in Review.
         this.refreshPhase = "worktree-detect";
+        const persistedWorktreeBindings = readPlainObject(tabFlowObj?.worktreeBindings);
+        let worktreeTranscript = "";
+        if (tabTermAddrs.length > 0) {
+          worktreeTranscript = await ensureSessionTranscript("worktree-detect");
+          if (isStale()) return;
+        }
+
         let workspaceWorktreeMeta = { isWorktree: false, mainRepoRoot: normWs, worktreeName: "", worktreeGitDir: "" };
         const linkedWorktreesByMain = new Map();
         const addLinkedWorktreesForMain = (mainRoot, wtList) => {
@@ -2235,40 +2432,222 @@ export default class ChangesReview extends View {
           if (existing.length > 0) linkedWorktreesByMain.set(cmpMain, existing);
         };
 
+        const candidateByCmpRoot = new Map();
+        for (const svc of candidateServices) {
+          if (!svc?.root) continue;
+          candidateByCmpRoot.set(normCmpStr(svc.root, isWindows), svc);
+        }
+        const ensureCandidateForGitRoot = (rootPath, meta = null) => {
+          const normRoot = normPathStr(rootPath);
+          const cmpRoot = normCmpStr(normRoot, isWindows);
+          if (!normRoot || !cmpRoot) return null;
+          let cand = candidateByCmpRoot.get(cmpRoot);
+          if (!cand) {
+            const isInsideWs = isSameOrChildPath(normRoot, normWs, isWindows);
+            const relPath = isInsideWs && cmpRoot !== cmpWs ? normRoot.slice(normWs.length + 1) : "";
+            const name = normRoot.split("/").filter(Boolean).pop() || "root";
+            const id = relPath || (cmpRoot === cmpWs ? "." : `../${name}`);
+            cand = { id, name, relPath, root: normRoot, isSibling: !isInsideWs };
+            candidateServices.push(cand);
+            candidateByCmpRoot.set(cmpRoot, cand);
+          }
+          if (meta?.isWorktree && meta.mainRepoRoot) {
+            const wtLike = {
+              root: normRoot,
+              name: normRoot.split("/").filter(Boolean).pop() || meta.worktreeName || cand.name,
+              mainRepoRoot: meta.mainRepoRoot,
+              worktreeName: meta.worktreeName || "",
+            };
+            const identity = buildWorktreeServiceIdentity(wtLike, normWs, isWindows);
+            cand.id = identity.id;
+            cand.name = identity.name;
+            cand.relPath = identity.relPath;
+            cand.isSibling = identity.isSibling;
+            cand.isWorktree = true;
+            cand.mainRepoRoot = meta.mainRepoRoot;
+            cand.worktreeGitDir = meta.worktreeGitDir || "";
+            cand.worktreeName = meta.worktreeName || wtLike.name;
+          }
+          return cand;
+        };
+
+        const readLinkedWorktreesCached = async (mainRoot) => {
+          const normMain = normPathStr(mainRoot);
+          const cmpMain = normCmpStr(normMain, isWindows);
+          if (!normMain || !cmpMain) return [];
+          const cached = !refreshSignals ? this.linkedWorktreeCache?.get(cmpMain) : null;
+          if (cached && (Date.now() - cached.ts) < WORKTREE_CACHE_TTL_MS) {
+            return cached.list;
+          }
+          const list = await readLocalLinkedWorktrees(normMain, fsPromises).catch(() => []);
+          setBoundedCacheEntry(this.linkedWorktreeCache, cmpMain, { list, ts: Date.now() }, 64);
+          return list;
+        };
+
         if (!on) {
           workspaceWorktreeMeta = await inspectLocalGitWorktreeMeta(workspaceRoot, fsPromises);
           if (isStale()) return;
-          const mainRootsToScan = new Map();
-          const wsMainRoot = workspaceWorktreeMeta.isWorktree ? workspaceWorktreeMeta.mainRepoRoot : normWs;
-          if (wsMainRoot) mainRootsToScan.set(normCmpStr(wsMainRoot, isWindows), wsMainRoot);
-          for (const svc of candidateServices) {
-            if (!svc?.root || svc.isSibling) continue;
-            const normSvcRoot = normPathStr(svc.root);
-            const cmpSvcRoot = normCmpStr(normSvcRoot, isWindows);
-            if (cmpSvcRoot && !mainRootsToScan.has(cmpSvcRoot)) {
-              mainRootsToScan.set(cmpSvcRoot, normSvcRoot);
+
+          // Resolve git roots directly from JSONL mutating paths, `git worktree add` targets,
+          // active tab pane cwds, persisted bindings, and prior sessionRepos (finds nested `.worktrees/*`
+          // and external worktrees anywhere on disk without relying solely on shallow folder scans).
+          const seedDirs = new Set();
+          const addSeedPath = (rawPath, isDir = false) => {
+            const norm = resolveNormalizedPath("", rawPath, userHomeDir);
+            if (!norm) return;
+            if (norm.includes("/.git/") || norm.endsWith("/.git")) return;
+            const target = isDir ? norm : (getParentDir(norm) || norm);
+            if (target) seedDirs.add(target);
+          };
+          for (const c of tabPaneCwds) addSeedPath(c, true);
+          for (const r of prevSessionReposList) addSeedPath(r, true);
+          for (const [k, v] of Object.entries(persistedWorktreeBindings)) {
+            addSeedPath(k, true);
+            if (v?.root && v.root !== WORKTREE_MAIN_OVERRIDE) addSeedPath(v.root, true);
+            if (Array.isArray(v?.roots)) {
+              for (const r of v.roots) addSeedPath(r, true);
             }
           }
+          for (const p of sessionEditedPaths) addSeedPath(p, false);
+          for (const addEntry of sessionWorktreeAddTargets) {
+            const baseCands = [];
+            if (addEntry.gitCwd) baseCands.push(resolveNormalizedPath(normWs, addEntry.gitCwd, userHomeDir));
+            baseCands.push(normWs, ...tabPaneCwds);
+            for (const base of baseCands) {
+              const resolved = resolveNormalizedPath(base, addEntry.path, userHomeDir);
+              if (resolved) addSeedPath(resolved, true);
+            }
+          }
+
+          const seedList = Array.from(seedDirs).slice(0, 64);
+          const seedGitRoots = await runWithConcurrency(
+            seedList,
+            12,
+            (dir) => findLocalGitRoot(dir, 6).catch(() => null),
+            isStale,
+          );
+          if (isStale()) return;
+
+          for (const gitRoot of seedGitRoots) {
+            if (gitRoot) ensureCandidateForGitRoot(gitRoot);
+          }
+
+          // Inspect `.git` metadata on non-sibling candidates, seed-discovered candidates, and
+          // transcript-mentioned siblings so linked worktrees anywhere get their `mainRepoRoot`.
+          const normTranscriptForWt = worktreeTranscript ? normalizeTranscriptForMatching(worktreeTranscript, isWindows) : "";
+          const inspectTargets = [];
+          const seenInspect = new Set();
+          for (const svc of candidateServices) {
+            if (!svc?.root) continue;
+            const cmpRoot = normCmpStr(svc.root, isWindows);
+            if (!cmpRoot || seenInspect.has(cmpRoot)) continue;
+            const mentioned = Boolean(
+              !svc.isSibling ||
+              sessionEditedPaths.some((p) => isSameOrChildPath(p, svc.root, isWindows)) ||
+              (normTranscriptForWt && serviceMentionedInTranscript(svc, normTranscriptForWt, isWindows, true)),
+            );
+            if (mentioned) {
+              seenInspect.add(cmpRoot);
+              inspectTargets.push(svc);
+            }
+          }
+          const inspectedMetas = await runWithConcurrency(
+            inspectTargets,
+            16,
+            (svc) => inspectLocalGitWorktreeMeta(svc.root, fsPromises).catch(() => null),
+            isStale,
+          );
+          if (isStale()) return;
+          for (let i = 0; i < inspectTargets.length; i += 1) {
+            const svc = inspectTargets[i];
+            const meta = inspectedMetas[i];
+            if (meta?.isWorktree && meta.mainRepoRoot) {
+              ensureCandidateForGitRoot(svc.root, meta);
+            }
+          }
+
+          const mainRootsToScan = new Map();
+          const queueMainScan = (rawRoot) => {
+            const normMain = normPathStr(rawRoot);
+            const cmpMain = normCmpStr(normMain, isWindows);
+            if (normMain && cmpMain && !mainRootsToScan.has(cmpMain)) {
+              mainRootsToScan.set(cmpMain, normMain);
+            }
+          };
+          const wsMainRoot = workspaceWorktreeMeta.isWorktree ? workspaceWorktreeMeta.mainRepoRoot : normWs;
+          queueMainScan(wsMainRoot);
+          for (const svc of candidateServices) {
+            if (!svc?.root) continue;
+            if (!svc.isSibling || svc.isWorktree) {
+              queueMainScan(svc.isWorktree && svc.mainRepoRoot ? svc.mainRepoRoot : svc.root);
+            }
+          }
+          for (const [k, v] of Object.entries(persistedWorktreeBindings)) {
+            if (v?.root !== WORKTREE_MAIN_OVERRIDE) queueMainScan(k);
+          }
+          // Prioritized sibling microservice `.git/worktrees` discovery (transcript-mentioned first, cap 64)
+          const siblingScanPool = candidateServices
+            .filter((s) => s?.root && s.isSibling && !s.isWorktree)
+            .sort((a, b) => {
+              const aHit = normTranscriptForWt && serviceMentionedInTranscript(a, normTranscriptForWt, isWindows, true) ? 0 : 1;
+              const bHit = normTranscriptForWt && serviceMentionedInTranscript(b, normTranscriptForWt, isWindows, true) ? 0 : 1;
+              return aHit - bHit;
+            });
+          for (const sib of siblingScanPool) {
+            if (mainRootsToScan.size >= 64) break;
+            queueMainScan(sib.root);
+          }
+
           const scanList = Array.from(mainRootsToScan.values());
-          const wtResults = await Promise.all(
-            scanList.map((mainRoot) => readLocalLinkedWorktrees(mainRoot, fsPromises).catch(() => [])),
+          const wtResults = await runWithConcurrency(
+            scanList,
+            16,
+            (mainRoot) => readLinkedWorktreesCached(mainRoot),
+            isStale,
           );
           if (isStale()) return;
           for (let i = 0; i < scanList.length; i += 1) {
             addLinkedWorktreesForMain(scanList[i], wtResults[i]);
           }
         } else {
-          const wtListRes = await boundedExec("git", [...READ, "worktree", "list", "--porcelain"], {
-            cwd: workspaceRoot,
-            on,
-            timeout: Math.min(DEFAULT_GIT_EXEC_TIMEOUT_MS, 5_000),
-          }).catch(() => null);
+          const sshWtTargets = [workspaceRoot];
+          const seenSsh = new Set([cmpWs]);
+          const normTranscriptForSsh = worktreeTranscript ? normalizeTranscriptForMatching(worktreeTranscript, isWindows) : "";
+          for (const extraRoot of [...tabPaneCwds, ...prevSessionReposList, ...Object.keys(persistedWorktreeBindings)]) {
+            const norm = normPathStr(extraRoot);
+            const cmp = normCmpStr(norm, isWindows);
+            if (norm && cmp && !seenSsh.has(cmp) && sshWtTargets.length < 8) {
+              seenSsh.add(cmp);
+              sshWtTargets.push(norm);
+            }
+          }
+          for (const svc of candidateServices) {
+            if (sshWtTargets.length >= 8) break;
+            if (!svc?.root) continue;
+            const cmp = normCmpStr(svc.root, isWindows);
+            if (cmp && !seenSsh.has(cmp) && normTranscriptForSsh && serviceMentionedInTranscript(svc, normTranscriptForSsh, isWindows, true)) {
+              seenSsh.add(cmp);
+              sshWtTargets.push(normPathStr(svc.root));
+            }
+          }
+          const wtListResults = await runWithConcurrency(
+            sshWtTargets,
+            4,
+            (cwdRoot) => boundedExec("git", [...READ, "worktree", "list", "--porcelain"], {
+              cwd: cwdRoot,
+              on,
+              timeout: Math.min(DEFAULT_GIT_EXEC_TIMEOUT_MS, 5_000),
+            }).catch(() => null),
+            isStale,
+          );
           if (isStale()) return;
-          if (wtListRes?.code === 0 && wtListRes.stdout) {
+          for (let i = 0; i < sshWtTargets.length; i += 1) {
+            const wtListRes = wtListResults[i];
+            if (wtListRes?.code !== 0 || !wtListRes.stdout) continue;
             const parsedWt = parseGitWorktreeListPorcelain(wtListRes.stdout);
             if (parsedWt.mainRepoRoot) {
               const cmpMain = normCmpStr(parsedWt.mainRepoRoot, isWindows);
-              if (cmpMain && cmpMain !== cmpWs) {
+              if (i === 0 && cmpMain && cmpMain !== cmpWs) {
                 const selfEntry = parsedWt.worktrees.find((w) => normCmpStr(w.root, isWindows) === cmpWs);
                 workspaceWorktreeMeta = {
                   isWorktree: true,
@@ -2282,21 +2661,9 @@ export default class ChangesReview extends View {
           }
         }
 
-        // Inject discovered linked worktrees into `candidateServices` (including nested `.worktrees/*`
-        // or external worktrees) and enrich existing candidates with worktree metadata.
-        const candidateByCmpRoot = new Map();
-        for (const svc of candidateServices) {
-          if (!svc?.root) continue;
-          candidateByCmpRoot.set(normCmpStr(svc.root, isWindows), svc);
-        }
+        // Inject discovered linked worktrees into `candidateServices` using collision-safe identities.
         if (workspaceWorktreeMeta.isWorktree) {
-          const wsCand = candidateByCmpRoot.get(cmpWs);
-          if (wsCand) {
-            wsCand.isWorktree = true;
-            wsCand.mainRepoRoot = workspaceWorktreeMeta.mainRepoRoot;
-            wsCand.worktreeGitDir = workspaceWorktreeMeta.worktreeGitDir || "";
-            wsCand.worktreeName = workspaceWorktreeMeta.worktreeName || wsCand.name;
-          }
+          ensureCandidateForGitRoot(workspaceRoot, workspaceWorktreeMeta);
         }
         for (const wtList of linkedWorktreesByMain.values()) {
           for (const wt of wtList) {
@@ -2304,20 +2671,21 @@ export default class ChangesReview extends View {
             if (!cmpWt) continue;
             const existingCand = candidateByCmpRoot.get(cmpWt);
             if (existingCand) {
-              existingCand.isWorktree = true;
-              existingCand.mainRepoRoot = wt.mainRepoRoot;
-              existingCand.worktreeGitDir = wt.worktreeGitDir || "";
-              existingCand.worktreeName = wt.worktreeName || existingCand.name;
+              ensureCandidateForGitRoot(wt.root, {
+                isWorktree: true,
+                mainRepoRoot: wt.mainRepoRoot,
+                worktreeGitDir: wt.worktreeGitDir || "",
+                worktreeName: wt.worktreeName || existingCand.name,
+              });
               if (!existingCand.branch && wt.branch) existingCand.branch = wt.branch;
             } else {
-              const isInsideWs = isSameOrChildPath(wt.root, normWs, isWindows);
-              const relPath = isInsideWs && cmpWt !== cmpWs ? wt.root.slice(normWs.length + 1) : "";
+              const identity = buildWorktreeServiceIdentity(wt, normWs, isWindows);
               const wtService = {
-                id: relPath || `../${wt.name}`,
-                name: wt.name,
-                relPath,
+                id: identity.id,
+                name: identity.name,
+                relPath: identity.relPath,
                 root: wt.root,
-                isSibling: !isInsideWs,
+                isSibling: identity.isSibling,
                 isWorktree: true,
                 mainRepoRoot: wt.mainRepoRoot,
                 worktreeGitDir: wt.worktreeGitDir || "",
@@ -2327,30 +2695,6 @@ export default class ChangesReview extends View {
               candidateServices.push(wtService);
               candidateByCmpRoot.set(cmpWt, wtService);
             }
-          }
-        }
-
-        const persistedWorktreeBindings = readPlainObject(tabFlowObj?.worktreeBindings);
-        let worktreeTranscript = "";
-        if (linkedWorktreesByMain.size > 0 && !workspaceWorktreeMeta.isWorktree && tabTermAddrs.length > 0) {
-          // Only read session transcript for worktree detection when needed (skip if already
-          // resolved by manual override or active pane cwd).
-          const normCwdsForCheck = tabPaneCwds.map((c) => normPathStr(c)).filter(Boolean);
-          let needTranscriptForWorktree = false;
-          for (const [cmpMain, wtList] of linkedWorktreesByMain.entries()) {
-            const manualHit = Object.entries(persistedWorktreeBindings).some(
-              ([k, v]) => normCmpStr(k, isWindows) === cmpMain && v?.mode === "manual",
-            );
-            if (manualHit) continue;
-            const cwdHit = wtList.some((w) => normCwdsForCheck.some((c) => isSameOrChildPath(c, w.root, isWindows)));
-            if (!cwdHit) {
-              needTranscriptForWorktree = true;
-              break;
-            }
-          }
-          if (needTranscriptForWorktree) {
-            worktreeTranscript = await ensureSessionTranscript("worktree-detect");
-            if (isStale()) return;
           }
         }
 
@@ -2364,6 +2708,9 @@ export default class ChangesReview extends View {
           workspaceRoot,
           paneCwds: tabPaneCwds,
           transcript: worktreeTranscript,
+          editedPaths: sessionEditedPaths,
+          extraWorktreeAddTargets: sessionWorktreeAddTargets,
+          homeDir: userHomeDir,
           linkedWorktreesByMain,
           workspaceWorktreeMeta,
           persistedBindings: persistedWorktreeBindings,
@@ -2394,6 +2741,42 @@ export default class ChangesReview extends View {
               mode: wsActiveBinding.mode,
             }
           : null;
+        const activeSessionWts = [];
+        const seenSessionWt = new Set();
+        for (const binding of activeWorktreeBindings.values()) {
+          const list = Array.isArray(binding?.worktrees) && binding.worktrees.length > 0
+            ? binding.worktrees
+            : (binding?.worktree ? [binding.worktree] : []);
+          for (const w of list) {
+            const cmpWt = normCmpStr(w?.root, isWindows);
+            if (!cmpWt || seenSessionWt.has(cmpWt)) continue;
+            seenSessionWt.add(cmpWt);
+            const svcMatch = candidateByCmpRoot.get(cmpWt);
+            activeSessionWts.push({
+              root: normPathStr(w.root),
+              name: svcMatch?.name || w.name,
+              branch: w.branch || svcMatch?.branch || "",
+              mainRepoRoot: binding.mainRepoRoot,
+              source: binding.source,
+              mode: binding.mode,
+            });
+          }
+        }
+        for (const cmpWt of activeWorktreeRoots) {
+          if (seenSessionWt.has(cmpWt)) continue;
+          const svcMatch = candidateByCmpRoot.get(cmpWt);
+          if (!svcMatch) continue;
+          seenSessionWt.add(cmpWt);
+          activeSessionWts.push({
+            root: normPathStr(svcMatch.root),
+            name: svcMatch.name,
+            branch: svcMatch.branch || "",
+            mainRepoRoot: svcMatch.mainRepoRoot || "",
+            source: "auto",
+            mode: "auto",
+          });
+        }
+        this.activeSessionWorktrees = activeSessionWts;
         if (this.workspaceWorktrees.length === 0) {
           this.worktreePickerOpen = false;
         }
@@ -2607,6 +2990,10 @@ export default class ChangesReview extends View {
             ? normalizeTranscriptForMatching(sessionTranscript, isWindows)
             : "";
 
+          const normSessionEditedPaths = sessionEditedPaths
+            .map((p) => resolveNormalizedPath("", p, userHomeDir))
+            .filter(Boolean);
+
           for (const res of serviceResults) {
             const normRoot = normPathStr(res.service?.root);
             const cmpRoot = normCmpStr(normRoot, isWindows);
@@ -2618,13 +3005,17 @@ export default class ChangesReview extends View {
             const rawUnifiedFiles = Array.isArray(res.files) ? res.files : [];
             const rawWorkingFiles = Array.isArray(res.workingFiles) ? res.workingFiles : [];
             const inActiveWorktree = Boolean(cmpRoot && activeWorktreeRoots.has(cmpRoot));
+            const isWorktreeRepo = Boolean(res.service?.isWorktree || inActiveWorktree);
             const inPaneCwd = Boolean(normRoot && normPaneCwds.some((c) => isSameOrChildPath(c, normRoot, isWindows)));
             const inWorkspaceRoot = Boolean((cmpRoot && cmpWs && cmpRoot === cmpWs) || inActiveWorktree);
             const sameFeatureBranch = isMatchingFeatureBranch(res.branch || res.service?.branch, activeFeatureBranches);
             const inSessionRepos = Boolean(cmpRoot && prevSessionRepos.has(cmpRoot));
-            const needsTranscriptCheck = Boolean(normSessionTranscript && !inWorkspaceRoot && !inPaneCwd && !sameFeatureBranch);
+            const editedInTranscript = Boolean(
+              normRoot && normSessionEditedPaths.some((p) => isSameOrChildPath(p, normRoot, isWindows)),
+            );
+            const needsTranscriptCheck = Boolean(normSessionTranscript && !inWorkspaceRoot && !inPaneCwd && !sameFeatureBranch && !editedInTranscript);
             const matchedTranscript = needsTranscriptCheck
-              ? repoMatchesTranscript(res.service, rawUnifiedFiles, sessionTranscript)
+              ? serviceMentionedInTranscript(res.service, normSessionTranscript, isWindows, true)
               : false;
             const changedFileMatchedTranscript = needsTranscriptCheck
               ? changedFilesMatchTranscript(res.service, rawUnifiedFiles, normSessionTranscript, isWindows, true)
@@ -2634,7 +3025,21 @@ export default class ChangesReview extends View {
             let visibleWorkingFiles = [];
             let hiddenCount = 0;
 
-            if (baselineRepo) {
+            if (isWorktreeRepo) {
+              // Dedicated per-development worktrees always compare cleanly in full against origin/<base>.
+              sessionFiles = rawUnifiedFiles;
+              visibleWorkingFiles = rawWorkingFiles;
+              hiddenCount = 0;
+              if (!baselineRepo && normRoot) {
+                baselineRepo = {
+                  dirtyFiles: {},
+                  ...(res.headHash ? { startHead: res.headHash } : {}),
+                  ...(res.branch ? { startBranch: res.branch } : {}),
+                };
+                sessionBaseline.repos[normRoot] = baselineRepo;
+                baselineDirtyChanged = true;
+              }
+            } else if (baselineRepo) {
               // Backfill missing startHead/startBranch for pre-upgrade disk baselines.
               if (res.headHash && !baselineRepo.startHead) {
                 baselineRepo.startHead = res.headHash;
@@ -2655,9 +3060,10 @@ export default class ChangesReview extends View {
                 inPaneCwd ||
                 inWorkspaceRoot ||
                 sameFeatureBranch ||
+                editedInTranscript ||
                 changedFileMatchedTranscript
               );
-              const unbaselinedRes = filterUnbaselinedRepoEntries(rawWorkingFiles, startedAt, { isAttributed });
+              const unbaselinedRes = filterUnbaselinedRepoEntries(rawWorkingFiles, startedAt, { isAttributed, editedInTranscript });
               visibleWorkingFiles = unbaselinedRes.sessionFiles;
               const newBaselineRepo = {
                 dirtyFiles: unbaselinedRes.backfillDirtyFiles,
@@ -2685,14 +3091,16 @@ export default class ChangesReview extends View {
               headHash: res.headHash || "",
               repoMatchesTranscript: matchedTranscript,
               changedFileMatchesTranscript: changedFileMatchedTranscript,
+              editedInTranscript,
+              isActiveWorktree: inActiveWorktree,
             });
 
-            if (hasActivity || !res.service?.isSibling || inActiveWorktree) {
+            if (!isWorktreeRepo && (hasActivity || !res.service?.isSibling)) {
               totalHiddenPreExisting += hiddenCount;
             }
 
-            const displayFiles = this.showAllWorkingChanges ? rawUnifiedFiles : sessionFiles;
-            const displayDirtyFiles = this.showAllWorkingChanges ? rawWorkingFiles : visibleWorkingFiles;
+            const displayFiles = (this.showAllWorkingChanges || isWorktreeRepo) ? rawUnifiedFiles : sessionFiles;
+            const displayDirtyFiles = (this.showAllWorkingChanges || isWorktreeRepo) ? rawWorkingFiles : visibleWorkingFiles;
             const dirtyPaths = displayDirtyFiles.map((w) => w.path).filter(Boolean);
             const stagePaths = selectPathsToStageForCommit(displayDirtyFiles);
 
@@ -2791,16 +3199,25 @@ export default class ChangesReview extends View {
         if (sessionTabId) {
           const existingBus = safeShared("foundry.services", null);
           const sameBusWorkspace = Boolean(existingBus && normCmpStr(existingBus.workspaceRoot, isWindows) === cmpWs);
-          const nextCandidates = (sameBusWorkspace && Array.isArray(existingBus.candidates))
+          const candidateList = candidateServices.map((s) => ({
+            id: s.id,
+            name: s.name,
+            relPath: s.relPath || "",
+            root: s.root,
+            isSibling: Boolean(s.isSibling),
+            branch: s.branch || "",
+            isWorktree: Boolean(s.isWorktree),
+            mainRepoRoot: s.mainRepoRoot || "",
+          }));
+          const existingCandSet = new Set(
+            (Array.isArray(existingBus?.candidates) ? existingBus.candidates : [])
+              .map((c) => normCmpStr(c?.root, isWindows))
+              .filter(Boolean),
+          );
+          const hasExtraDiscoveredCands = candidateList.some((c) => !existingCandSet.has(normCmpStr(c.root, isWindows)));
+          const nextCandidates = (sameBusWorkspace && Array.isArray(existingBus.candidates) && !hasExtraDiscoveredCands)
             ? existingBus.candidates
-            : candidateServices.map((s) => ({
-                id: s.id,
-                name: s.name,
-                relPath: s.relPath || "",
-                root: s.root,
-                isSibling: Boolean(s.isSibling),
-                branch: s.branch || "",
-              }));
+            : candidateList;
           const servicesSig = sessionTabId + "::" + normWs + "::" + nextCandidates.length + "::" + services.map((s) => `${normPathStr(s.root)}@${s.branch || ""}:${s.workingCount || 0}:${s.aheadCount || 0}`).join(",");
           const existingBusSig = existingBus && sameBusWorkspace && (existingBus.tabId || null) === sessionTabId
             ? (existingBus.sig || (sessionTabId + "::" + normWs + "::" + (existingBus.candidates?.length ?? -1) + "::" + (existingBus.services || []).map((s) => `${normPathStr(s.root)}@${s.branch || ""}:${s.workingCount || 0}:${s.aheadCount || 0}`).join(",")))
@@ -2871,8 +3288,16 @@ export default class ChangesReview extends View {
           this.syncLocalReviewedFromMap(reconciled.nextMap);
         }
 
-        // Watch only active/session-relevant repositories (never unrelated sibling repos in a shared parent directory).
-        const watchTargets = snapshottedServices.length > 0 ? snapshottedServices : [{ root: workspaceRoot }];
+        // Watch active/session-relevant repositories plus active main `.git/worktrees` dir
+        // so newly created worktrees during a live agent conversation trigger refresh immediately.
+        const watchTargets = snapshottedServices.length > 0 ? [...snapshottedServices] : [{ root: workspaceRoot }];
+        if (!on && wsMainRootNorm) {
+          const wtContainerDir = `${wsMainRootNorm}/.git/worktrees`;
+          if (await safeExists(wtContainerDir)) {
+            watchTargets.push({ root: wtContainerDir, isWorktreeGitDir: true });
+          }
+        }
+        if (isStale()) return;
         this.watch(watchTargets, cx);
 
         this.limited = this.files.length > 1000;
@@ -2964,11 +3389,13 @@ export default class ChangesReview extends View {
           try { cx.notify(); } catch {}
           if (this.pendingRefresh && !this._viewerClosed && key() === context) {
             const nextForce = Boolean(this.pendingRefreshForce);
+            const nextRefreshSignals = Boolean(this.pendingRefreshSignals);
             this.pendingRefresh = false;
             this.pendingRefreshForce = false;
+            this.pendingRefreshSignals = false;
             cx.timer.after(0, (nextCx) => {
               if (!this._viewerClosed && key() === context) {
-                this.refresh(nextCx, nextForce ? { force: true } : { fromWatch: true });
+                this.refresh(nextCx, nextForce ? { force: true } : { fromWatch: true, refreshSignals: nextRefreshSignals });
               }
             });
           }
@@ -4834,6 +5261,23 @@ export default class ChangesReview extends View {
     const sendEnabled = Boolean(sessionReviews.length > 0 && !this.sendingReview);
     const agent = this.findActiveAgent();
     const agentName = agent ? (agent.title || agent.app || agent.address) : null;
+    if (agent?.address) {
+      const termEntry = (terminals() || []).find((tm) => tm.address === agent.address);
+      const agentState = String(agent.status || termEntry?.status || "idle");
+      const agentTurn = Number(termEntry?.turn ?? agent.turn ?? 0);
+      const nextAgentSig = `${agent.address}|${agentState}|${agentTurn}`;
+      if (this.lastObservedAgentSig && this.lastObservedAgentSig !== nextAgentSig) {
+        const [prevAddr, prevState, prevTurnStr] = this.lastObservedAgentSig.split("|");
+        const prevTurn = Number(prevTurnStr || 0);
+        if (
+          prevAddr === agent.address &&
+          ((prevState === "working" && agentState !== "working") || agentTurn > prevTurn)
+        ) {
+          this.scheduleRefresh(cx, 300, { refreshSignals: true });
+        }
+      }
+      this.lastObservedAgentSig = nextAgentSig;
+    }
     const highlightedOpenKey = (revTab && activeDiff && activeDiff.sourceTabId === ctx.sourceTabId)
       ? activeDiff.openFileKey
       : this.open;
@@ -4900,17 +5344,28 @@ export default class ChangesReview extends View {
       )
 
       // Contextual Git worktree isolation scope bar (rendered ONLY when linked worktrees exist)
-      .when(this.workspaceWorktrees.length > 0 || this.workspaceIsDirectWorktree, (el) => {
+      .when(this.workspaceWorktrees.length > 0 || this.workspaceIsDirectWorktree || this.activeSessionWorktrees.length > 0, (el) => {
         const activeWt = this.activeWorkspaceWorktree;
         const wtList = this.workspaceWorktrees || [];
+        const sessionWts = this.activeSessionWorktrees || [];
+        const extraSessionWts = sessionWts.filter(
+          (w) => !activeWt || normCmpStr(w.root, this.isWindows) !== normCmpStr(activeWt.root, this.isWindows),
+        );
+        const totalActiveWts = (activeWt ? 1 : 0) + extraSessionWts.length;
         const mainName = normPathStr(this.workspaceWorktreeMainRoot || this.workspaceRoot || "").split("/").filter(Boolean).pop() || "main";
-        const isIsolated = Boolean(activeWt);
-        const scopeTooltip = isIsolated
-          ? `Reviewing linked worktree ${activeWt.root}. Main repo ${mainName} is isolated so edits from other agents will not mix into this review.`
-          : `Reviewing main repository ${mainName}. ${wtList.length} linked ${wtList.length === 1 ? "worktree" : "worktrees"} detected.`;
+        const isIsolated = Boolean(activeWt) || extraSessionWts.length > 0;
+        const multiServiceList = sessionWts.map((w) => `${w.name}${w.branch ? ` [${w.branch}]` : ""}: ${w.root}`).join("\n");
+        const scopeTooltip = extraSessionWts.length > 0
+          ? `Reviewing ${totalActiveWts} active worktrees across session services:\n${multiServiceList}`
+          : activeWt
+            ? `Reviewing linked worktree ${activeWt.root}. Main repo ${mainName} is isolated so edits from other agents will not mix into this review.`
+            : `Reviewing main repository ${mainName}. ${wtList.length} linked ${wtList.length === 1 ? "worktree" : "worktrees"} detected.`;
 
         const singleWt = !this.workspaceIsDirectWorktree && wtList.length === 1 ? wtList[0] : null;
         const multiWt = !this.workspaceIsDirectWorktree && wtList.length > 1;
+        const badgeLabel = isIsolated
+          ? (totalActiveWts > 1 ? `Worktrees (${totalActiveWts})` : "Worktree")
+          : "Main";
 
         return el.child(
           v_flex()
@@ -4939,7 +5394,7 @@ export default class ChangesReview extends View {
                     .text_size(9.5)
                     .font_semibold()
                     .text_color(isIsolated ? p.signalRedInk : p.inkSecondary)
-                    .child(isIsolated ? "Worktree" : "Main"),
+                    .child(badgeLabel),
                 )
                 .child(
                   h_flex()
@@ -4948,14 +5403,20 @@ export default class ChangesReview extends View {
                     .gap(6)
                     .items_center()
                     .tooltip(scopeTooltip)
-                    .when(isIsolated, (row) =>
+                    .when(Boolean(activeWt), (row) =>
                       row
                         .child(div().truncate().text_size(10.5).font_medium().text_color(p.inkPrimary).child(activeWt.name))
                         .when(Boolean(activeWt.branch), (br) =>
                           br.child(div().truncate().font_family(fonts.mono).text_size(10).text_color(p.inkSecondary).child(activeWt.branch))
                         )
+                        .when(extraSessionWts.length > 0, (ex) =>
+                          ex.child(div().flex_none().font_family(fonts.mono).text_size(9.5).text_color(p.signalRedInk).child(`+${extraSessionWts.length}`))
+                        )
                     )
-                    .when(!isIsolated, (row) =>
+                    .when(!activeWt && extraSessionWts.length > 0, (row) =>
+                      row.child(div().truncate().text_size(10.5).font_medium().text_color(p.inkPrimary).child(extraSessionWts.map((w) => w.name).join(", ")))
+                    )
+                    .when(!activeWt && extraSessionWts.length === 0, (row) =>
                       row.child(div().truncate().text_size(10.5).text_color(p.inkSecondary).child(`Main repo (${mainName})`))
                     ),
                 )

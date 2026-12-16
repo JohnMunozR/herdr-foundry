@@ -88,9 +88,14 @@ export function parseGitHeadBranch(headContent) {
  * Resolve `rawTarget` against `baseDir` with pure cross-platform `/` normalization,
  * collapsing `.` and `..` segments cleanly for POSIX, Windows drive (`C:/...`), and UNC (`//...`) paths.
  */
-export function resolveNormalizedPath(baseDir, rawTarget) {
-  const cleanTarget = String(rawTarget || "").trim().replace(/\\/g, "/");
+export function resolveNormalizedPath(baseDir, rawTarget, homeDir = "") {
+  let cleanTarget = String(rawTarget || "").trim().replace(/\\/g, "/");
   if (!cleanTarget) return normPathStr(baseDir);
+  const cleanHome = normPathStr(homeDir);
+  if (cleanHome) {
+    if (cleanTarget === "~") cleanTarget = cleanHome;
+    else if (cleanTarget.startsWith("~/")) cleanTarget = `${cleanHome}/${cleanTarget.slice(2)}`;
+  }
 
   let combined;
   if (/^(?:[a-zA-Z]:\/|\/|\/\/)/.test(cleanTarget)) {
@@ -418,9 +423,69 @@ function tokenizeSimpleShellArgs(argStr) {
 
 const WORKTREE_ADD_FLAGS_WITH_VALUE = new Set(["-b", "-B", "--reason", "--orphan"]);
 
+function splitShellChainSegments(line) {
+  const segments = [];
+  let cur = "";
+  let quote = "";
+  const s = String(line || "");
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (quote === "\"" && ch === "\\" && i + 1 < s.length) {
+        cur += ch + s[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      cur += ch;
+      continue;
+    }
+    if (ch === "\"" || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";") {
+      segments.push(cur);
+      cur = "";
+      continue;
+    }
+    if ((ch === "&" && s[i + 1] === "&") || (ch === "|" && s[i + 1] === "|")) {
+      segments.push(cur);
+      cur = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "|" || ch === "&") {
+      segments.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) segments.push(cur);
+  return segments;
+}
+
+function parseCdSegmentDir(seg) {
+  const cleanSeg = String(seg || "").trim().replace(/^(?:[$%>❯›•#]\s+)+/, "");
+  const m = /^(?:cd|pushd|Set-Location)\s+(.*)$/i.exec(cleanSeg);
+  if (!m) return "";
+  const tokens = tokenizeSimpleShellArgs(m[1]);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok || tok === "--") continue;
+    if (tok === "-Path" && i + 1 < tokens.length) return tokens[i + 1];
+    if (tok.startsWith("-") || /^\/[dl]$/i.test(tok)) continue;
+    return tok;
+  }
+  return "";
+}
+
 /**
  * Extract target path(s) from `git worktree add [options] <path>` invocations in a session
- * terminal transcript, supporting `-C <dir>`, `-b/-B <branch>`, quoted paths, and Windows separators.
+ * terminal transcript, tracking `cd`/`pushd`/`Set-Location` across chained shell segments (`&&`, `;`),
+ * `-C <dir>`, `-b/-B <branch>`, quoted paths, and Windows separators.
  * Returns `{ path, gitCwd }[]` in chronological order (oldest -> newest).
  */
 export function extractWorktreeAddTargetsFromTranscript(transcript) {
@@ -428,47 +493,273 @@ export function extractWorktreeAddTargetsFromTranscript(transcript) {
   const clean = stripAnsiEscapes(transcript);
   if (!clean) return [];
   const matches = [];
-  const cmdRe = /\bgit\s+([^\r\n;|&]*?\bworktree\s+add\b[^\r\n;|&]*)/gi;
-  let m;
-  while ((m = cmdRe.exec(clean)) !== null) {
-    const tokens = tokenizeSimpleShellArgs(m[1]);
-    let gitCwd = "";
-    let addIdx = -1;
-    for (let i = 0; i < tokens.length; i += 1) {
-      if (tokens[i] === "-C" && i + 1 < tokens.length) {
-        gitCwd = tokens[i + 1];
-        i += 1;
+  const cmdRe = /\bgit\s+([^\r\n;|&]*?\bworktree\s+add\b[^\r\n;|&]*)/i;
+  for (const rawLine of clean.split(/\r?\n/)) {
+    if (!rawLine || !rawLine.toLowerCase().includes("worktree")) continue;
+    let lineCwd = "";
+    for (const seg of splitShellChainSegments(rawLine)) {
+      const cdDir = parseCdSegmentDir(seg);
+      if (cdDir) {
+        lineCwd = lineCwd ? resolveNormalizedPath(lineCwd, cdDir) : cdDir;
         continue;
       }
-      if (tokens[i].toLowerCase() === "worktree" && tokens[i + 1]?.toLowerCase() === "add") {
-        addIdx = i + 2;
+      const m = cmdRe.exec(seg);
+      if (!m) continue;
+      const tokens = tokenizeSimpleShellArgs(m[1]);
+      let gitCwd = lineCwd;
+      let addIdx = -1;
+      for (let i = 0; i < tokens.length; i += 1) {
+        if (tokens[i] === "-C" && i + 1 < tokens.length) {
+          const cArg = tokens[i + 1];
+          gitCwd = gitCwd ? resolveNormalizedPath(gitCwd, cArg) : cArg;
+          i += 1;
+          continue;
+        }
+        if (tokens[i].toLowerCase() === "worktree" && tokens[i + 1]?.toLowerCase() === "add") {
+          addIdx = i + 2;
+          break;
+        }
+      }
+      if (addIdx < 0) continue;
+      let targetPath = "";
+      for (let i = addIdx; i < tokens.length; i += 1) {
+        const t = tokens[i];
+        if (t === "--") {
+          targetPath = tokens[i + 1] || "";
+          break;
+        }
+        if (WORKTREE_ADD_FLAGS_WITH_VALUE.has(t)) {
+          i += 1;
+          continue;
+        }
+        if (t.startsWith("-")) continue;
+        targetPath = t;
         break;
       }
-    }
-    if (addIdx < 0) continue;
-    let targetPath = "";
-    for (let i = addIdx; i < tokens.length; i += 1) {
-      const t = tokens[i];
-      if (t === "--") {
-        targetPath = tokens[i + 1] || "";
-        break;
+      if (targetPath) {
+        matches.push({ path: targetPath, gitCwd });
       }
-      if (WORKTREE_ADD_FLAGS_WITH_VALUE.has(t)) {
-        i += 1;
-        continue;
-      }
-      if (t.startsWith("-")) continue;
-      targetPath = t;
-      break;
-    }
-    if (targetPath) {
-      matches.push({ path: targetPath, gitCwd });
     }
   }
   return matches;
 }
 
 export const MAX_TRANSCRIPT_MATCH_CHARS = 65_536;
+const MAX_JSONL_EDITED_PATHS = 512;
+const MAX_JSONL_COMMANDS = 256;
+
+const CLAUDE_MUTATING_TOOL_NAMES = new Set([
+  "edit",
+  "write",
+  "multiedit",
+  "notebookedit",
+  "createfile",
+  "deletefile",
+]);
+
+const AGY_MUTATING_TOOL_NAMES = new Set([
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
+  "create_file",
+  "delete_file",
+  "apply_patch",
+]);
+
+const AGY_SHELL_TOOL_NAMES = new Set(["run_command", "bash", "shell"]);
+
+const MUTATING_SHELL_CMD_RE =
+  /\b(?:git\s+(?:-\S+(?:\s+\S+)?\s+)*(?:worktree\s+add|commit|add|mv|rm|checkout|switch)|sed\s+-i|tee|touch|mkdir|cp)\b|(?:^|[^-])>{1,2}\s*\S/i;
+
+function looksLikePathToken(rawTok) {
+  const s = String(rawTok || "").trim().replace(/^[("'`]+|[)"'`,;]+$/g, "");
+  if (!s || s.length < 2) return false;
+  if (/^(?:[a-zA-Z]+:\/\/|\/dev\/|-)/.test(s)) return false;
+  if (/^s[\/|#:].*[\/|#:].*$/.test(s)) return false;
+  return (
+    s.startsWith("/") ||
+    s.startsWith("~/") ||
+    s.startsWith("./") ||
+    s.startsWith("../") ||
+    s.startsWith(".\\") ||
+    s.startsWith("..\\") ||
+    /^[a-zA-Z]:[\\/]/.test(s)
+  );
+}
+
+/**
+ * Extract mutating file paths, shell commands, and `git worktree add` targets from
+ * Claude Code or Antigravity (`agy`) JSONL transcripts while ignoring read-only lookups.
+ */
+export function extractSessionSignalsFromJsonl(jsonlText, { isWindows: _isWindows = false, homeDir = "" } = {}) {
+  const empty = { editedPaths: [], commands: [], commandText: "", worktreeAddTargets: [] };
+  if (typeof jsonlText !== "string" || !jsonlText.trim()) return empty;
+
+  const editedSet = new Set();
+  const commands = [];
+  const worktreeAddTargets = [];
+
+  const pushEditedPath = (rawPath, baseCwd = "") => {
+    if (editedSet.size >= MAX_JSONL_EDITED_PATHS) return;
+    if (typeof rawPath !== "string" || !rawPath.trim()) return;
+    const norm = resolveNormalizedPath(baseCwd, rawPath, homeDir);
+    if (norm) editedSet.add(norm);
+  };
+
+  const handleShellCommand = (rawCmd, baseCwd = "") => {
+    const raw = String(rawCmd || "").trim();
+    if (!raw) return;
+    const flattened = raw
+      .replace(/\\\r?\n/g, " ")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => Boolean(l) && !l.startsWith("#"))
+      .join(" ; ");
+    if (!flattened) return;
+
+    const effectiveCmd = baseCwd
+      ? `cd "${String(baseCwd).replace(/"/g, '\\"')}" && ${flattened}`
+      : flattened;
+    if (commands.length < MAX_JSONL_COMMANDS) {
+      commands.push(effectiveCmd);
+    }
+
+    const wtAdds = extractWorktreeAddTargetsFromTranscript(effectiveCmd);
+    for (const wt of wtAdds) {
+      worktreeAddTargets.push(wt);
+      const wtBase = wt.gitCwd
+        ? resolveNormalizedPath(baseCwd, wt.gitCwd, homeDir)
+        : normPathStr(baseCwd);
+      const wtResolved = resolveNormalizedPath(wtBase, wt.path, homeDir);
+      if (wtResolved) editedSet.add(wtResolved);
+    }
+
+    if (!MUTATING_SHELL_CMD_RE.test(flattened)) return;
+
+    let curCwd = normPathStr(baseCwd);
+    for (const seg of splitShellChainSegments(flattened)) {
+      const cdDir = parseCdSegmentDir(seg);
+      if (cdDir) {
+        const nextDir = resolveNormalizedPath(curCwd, cdDir, homeDir);
+        if (nextDir) {
+          curCwd = nextDir;
+        }
+        continue;
+      }
+      const tokens = tokenizeSimpleShellArgs(seg);
+      let segCwd = curCwd;
+      for (let i = 0; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        if (tok === "-C" && i + 1 < tokens.length) {
+          const resolvedDir = resolveNormalizedPath(curCwd, tokens[i + 1], homeDir);
+          if (resolvedDir) segCwd = resolvedDir;
+          i += 1;
+          continue;
+        }
+        if (looksLikePathToken(tok)) {
+          pushEditedPath(tok, segCwd);
+        }
+      }
+    }
+  };
+
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
+    const s = rawLine.trim();
+    if (!s || s[0] !== "{") continue;
+    let obj;
+    try {
+      obj = JSON.parse(s);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== "object") continue;
+    const entryCwd = typeof obj.cwd === "string" ? obj.cwd.trim() : "";
+
+    // Claude Code assistant message with tool_use content blocks
+    if (obj.type === "assistant" && Array.isArray(obj.message?.content)) {
+      for (const block of obj.message.content) {
+        if (!block || typeof block !== "object" || block.type !== "tool_use") continue;
+        const name = String(block.name || "").trim().toLowerCase();
+        const inp = block.input && typeof block.input === "object" ? block.input : null;
+        if (!inp) continue;
+        if (CLAUDE_MUTATING_TOOL_NAMES.has(name)) {
+          pushEditedPath(inp.file_path ?? inp.path ?? inp.notebook_path, entryCwd);
+          if (Array.isArray(inp.edits)) {
+            for (const ed of inp.edits) {
+              pushEditedPath(ed?.file_path ?? ed?.path, entryCwd);
+            }
+          }
+        } else if (name === "bash" && typeof inp.command === "string") {
+          handleShellCommand(inp.command, entryCwd);
+        }
+      }
+      continue;
+    }
+
+    // Antigravity (`agy`) planner response with tool_calls
+    if (obj.type === "PLANNER_RESPONSE" && Array.isArray(obj.tool_calls)) {
+      for (const call of obj.tool_calls) {
+        if (!call || typeof call !== "object") continue;
+        const name = String(call.name || "").trim().toLowerCase();
+        const args = call.args && typeof call.args === "object" ? call.args : null;
+        if (!args) continue;
+        if (AGY_MUTATING_TOOL_NAMES.has(name)) {
+          pushEditedPath(args.Path ?? args.TargetFile ?? args.path ?? args.file_path, entryCwd);
+        } else if (AGY_SHELL_TOOL_NAMES.has(name)) {
+          const cmd = args.CommandLine ?? args.command ?? "";
+          const cmdCwd = typeof (args.Cwd ?? args.cwd) === "string" ? (args.Cwd ?? args.cwd) : entryCwd;
+          handleShellCommand(cmd, cmdCwd);
+        }
+      }
+    }
+  }
+
+  return {
+    editedPaths: Array.from(editedSet),
+    commands,
+    commandText: commands.join("\n"),
+    worktreeAddTargets,
+  };
+}
+
+/**
+ * Compute unique service ID and non-colliding display label for a linked Git worktree
+ * so multiple microservices using the same branch/worktree basename never collide in Review.
+ */
+export function buildWorktreeServiceIdentity(wt, workspaceRoot = "", isWindows = false) {
+  const normWt = normPathStr(wt?.root || "");
+  const normWs = normPathStr(workspaceRoot || "");
+  const normMain = normPathStr(wt?.mainRepoRoot || "");
+  const mainName = normMain.split("/").filter(Boolean).pop() || "";
+  const wtBase = String(wt?.name || "").trim() || (normWt.split("/").filter(Boolean).pop() || wt?.worktreeName || "worktree");
+
+  const isInsideWs = Boolean(normWs && normWt && isSameOrChildPath(normWt, normWs, isWindows));
+  const isWsExact = Boolean(normWs && normWt && normCmpStr(normWt, isWindows) === normCmpStr(normWs, isWindows));
+  const relPath = isInsideWs && !isWsExact ? normWt.slice(normWs.length + 1) : "";
+
+  const lowMain = mainName.toLowerCase();
+  const lowBase = wtBase.toLowerCase();
+  const name =
+    !mainName ||
+    lowBase === lowMain ||
+    lowBase.startsWith(`${lowMain}-`) ||
+    lowBase.startsWith(`${lowMain}_`)
+      ? wtBase
+      : `${mainName}/${wtBase}`;
+
+  const id = isWsExact
+    ? "."
+    : relPath || (mainName ? `wt:${mainName}::${wtBase}` : `../${wtBase}`);
+
+  return {
+    id,
+    name,
+    relPath,
+    isSibling: !isInsideWs,
+  };
+}
 
 /**
  * Normalize a terminal transcript once for bounded, zero-OOM token matching.
@@ -481,6 +772,7 @@ export function normalizeTranscriptForMatching(transcript, isWindows = false, ma
   if (s.length > maxChars) {
     s = s.slice(s.length - maxChars);
   }
+  s = stripAnsiEscapes(s);
   if (s.includes("\\")) {
     s = s.replace(/\\/g, "/");
   }
@@ -577,6 +869,9 @@ export function resolveSessionWorktreeBindings({
   workspaceRoot = "",
   paneCwds = [],
   transcript = "",
+  editedPaths = [],
+  extraWorktreeAddTargets = [],
+  homeDir = "",
   linkedWorktreesByMain = null,
   workspaceWorktreeMeta = null,
   persistedBindings = null,
@@ -591,6 +886,13 @@ export function resolveSessionWorktreeBindings({
   const normWs = normPathStr(workspaceRoot);
   const cmpWs = normCmpStr(normWs, isWindows);
   const normPaneCwds = (Array.isArray(paneCwds) ? paneCwds : []).map((c) => normPathStr(c)).filter(Boolean);
+  const normEditedPaths = Array.from(
+    new Set(
+      (Array.isArray(editedPaths) ? editedPaths : [])
+        .map((p) => resolveNormalizedPath("", p, homeDir))
+        .filter(Boolean),
+    ),
+  );
   const rawPersisted = persistedBindings && typeof persistedBindings === "object" && !Array.isArray(persistedBindings)
     ? persistedBindings
     : {};
@@ -599,14 +901,24 @@ export function resolveSessionWorktreeBindings({
     const normK = normPathStr(k);
     const cmpK = normCmpStr(normK, isWindows);
     if (!cmpK || !v || typeof v !== "object") continue;
+    const rootsList = Array.isArray(v.roots)
+      ? v.roots.map((r) => normPathStr(r)).filter(Boolean)
+      : [];
+    const primaryRoot = v.root === WORKTREE_MAIN_OVERRIDE ? WORKTREE_MAIN_OVERRIDE : normPathStr(v.root);
+    if (primaryRoot && primaryRoot !== WORKTREE_MAIN_OVERRIDE && !rootsList.some((r) => normCmpStr(r, isWindows) === normCmpStr(primaryRoot, isWindows))) {
+      rootsList.unshift(primaryRoot);
+    }
     persistedByCmpMain.set(cmpK, {
       mainRepoRoot: normK,
-      root: v.root === WORKTREE_MAIN_OVERRIDE ? WORKTREE_MAIN_OVERRIDE : normPathStr(v.root),
+      root: primaryRoot,
+      roots: rootsList,
       mode: v.mode === "manual" ? "manual" : "auto",
     });
   }
 
-  // Case 1: Workspace root itself is a linked worktree -> always shadow its main repository.
+  let wsMainCmpBound = "";
+
+  // Case 1: Workspace root itself is a linked worktree -> bind and shadow its main repository.
   if (workspaceWorktreeMeta?.isWorktree && workspaceWorktreeMeta.mainRepoRoot && normWs) {
     const mainNorm = normPathStr(workspaceWorktreeMeta.mainRepoRoot);
     const cmpMain = normCmpStr(mainNorm, isWindows);
@@ -620,29 +932,89 @@ export function resolveSessionWorktreeBindings({
         branch: "",
         createdAtMs: 0,
       };
-      activeBindings.set(cmpMain, { mainRepoRoot: mainNorm, worktree: selfWt, source: "workspace", mode: "workspace" });
+      activeBindings.set(cmpMain, { mainRepoRoot: mainNorm, worktree: selfWt, worktrees: [selfWt], source: "workspace", mode: "workspace" });
       shadowedMainRoots.add(cmpMain);
       activeWorktreeRoots.add(cmpWs);
+      wsMainCmpBound = cmpMain;
     }
   }
 
-  const addTargets = transcript ? extractWorktreeAddTargetsFromTranscript(transcript) : [];
+  const addTargets = [
+    ...(Array.isArray(extraWorktreeAddTargets) ? extraWorktreeAddTargets : []),
+    ...(transcript ? extractWorktreeAddTargetsFromTranscript(transcript) : []),
+  ];
   const mapEntries = linkedWorktreesByMain instanceof Map
     ? Array.from(linkedWorktreesByMain.entries())
     : (linkedWorktreesByMain && typeof linkedWorktreesByMain === "object" ? Object.entries(linkedWorktreesByMain) : []);
+
+  const hasDirectMainEditForRepo = (mainNorm, worktrees) => {
+    const cmpMain = normCmpStr(mainNorm, isWindows);
+    return normEditedPaths.some(
+      (p) =>
+        normCmpStr(p, isWindows) !== cmpMain &&
+        isSameOrChildPath(p, mainNorm, isWindows) &&
+        !isSameOrChildPath(p, `${mainNorm}/.git`, isWindows) &&
+        !worktrees.some((w) => isSameOrChildPath(p, w.root, isWindows)),
+    );
+  };
 
   for (const [rawMainKey, rawList] of mapEntries) {
     const worktrees = Array.isArray(rawList) ? rawList.filter((w) => Boolean(w?.root)) : [];
     if (worktrees.length === 0) continue;
     const mainNorm = normPathStr(worktrees[0].mainRepoRoot || rawMainKey);
     const cmpMain = normCmpStr(mainNorm, isWindows);
-    if (!cmpMain || activeBindings.has(cmpMain)) continue;
+    if (!cmpMain) continue;
 
     const findWtByRoot = (targetRoot) => {
       const cmpTarget = normCmpStr(targetRoot, isWindows);
       if (!cmpTarget) return null;
       return worktrees.find((w) => normCmpStr(w.root, isWindows) === cmpTarget) || null;
     };
+
+    const resolveAddTargetWorktrees = () => {
+      const foundList = [];
+      const seen = new Set();
+      for (let i = addTargets.length - 1; i >= 0; i -= 1) {
+        const entry = addTargets[i];
+        const baseCandidates = [];
+        if (entry.gitCwd) baseCandidates.push(resolveNormalizedPath(mainNorm, entry.gitCwd, homeDir));
+        baseCandidates.push(mainNorm);
+        for (const cwd of normPaneCwds) baseCandidates.push(cwd);
+        for (const base of baseCandidates) {
+          const resolved = resolveNormalizedPath(base, entry.path, homeDir);
+          const found = findWtByRoot(resolved);
+          if (found) {
+            const cmpFound = normCmpStr(found.root, isWindows);
+            if (cmpFound && !seen.has(cmpFound)) {
+              seen.add(cmpFound);
+              foundList.push(found);
+            }
+            break;
+          }
+        }
+      }
+      return foundList;
+    };
+
+    // If workspace root already bound this main repo in Case 1, still surface any additional
+    // sibling worktrees under the same main repo that were explicitly edited/added in this session,
+    // and un-shadow main if direct edits hit the main repo checkout outside linked worktrees.
+    if (activeBindings.has(cmpMain)) {
+      if (cmpMain === wsMainCmpBound) {
+        for (const w of worktrees) {
+          if (normEditedPaths.some((p) => isSameOrChildPath(p, w.root, isWindows))) {
+            activeWorktreeRoots.add(normCmpStr(w.root, isWindows));
+          }
+        }
+        for (const w of resolveAddTargetWorktrees()) {
+          activeWorktreeRoots.add(normCmpStr(w.root, isWindows));
+        }
+        if (hasDirectMainEditForRepo(mainNorm, worktrees)) {
+          shadowedMainRoots.delete(cmpMain);
+        }
+      }
+      continue;
+    }
 
     const persisted = persistedByCmpMain.get(cmpMain) || null;
 
@@ -653,7 +1025,7 @@ export function resolveSessionWorktreeBindings({
       }
       const manualWt = findWtByRoot(persisted.root);
       if (manualWt) {
-        activeBindings.set(cmpMain, { mainRepoRoot: mainNorm, worktree: manualWt, source: "manual", mode: "manual" });
+        activeBindings.set(cmpMain, { mainRepoRoot: mainNorm, worktree: manualWt, worktrees: [manualWt], source: "manual", mode: "manual" });
         shadowedMainRoots.add(cmpMain);
         activeWorktreeRoots.add(normCmpStr(manualWt.root, isWindows));
         nextPersistedBindings[mainNorm] = { root: normPathStr(manualWt.root), mode: "manual" };
@@ -661,46 +1033,50 @@ export function resolveSessionWorktreeBindings({
       }
     }
 
-    let matchedWt = null;
+    const matchedWorktrees = [];
+    const seenMatched = new Set();
     let matchedSource = "";
+    const pushMatched = (wt, source) => {
+      const cmpWt = normCmpStr(wt?.root, isWindows);
+      if (!cmpWt || seenMatched.has(cmpWt)) return;
+      seenMatched.add(cmpWt);
+      matchedWorktrees.push(wt);
+      if (!matchedSource) matchedSource = source;
+    };
+
     for (const cwd of normPaneCwds) {
       const found = worktrees.find((w) => isSameOrChildPath(cwd, w.root, isWindows));
-      if (found) {
-        matchedWt = found;
-        matchedSource = "paneCwd";
+      if (found) pushMatched(found, "paneCwd");
+    }
+
+    if (normEditedPaths.length > 0) {
+      for (const w of worktrees) {
+        if (normEditedPaths.some((p) => isSameOrChildPath(p, w.root, isWindows))) {
+          pushMatched(w, "editedPath");
+        }
+      }
+    }
+
+    if (matchedWorktrees.length === 0 && addTargets.length > 0) {
+      for (const found of resolveAddTargetWorktrees()) {
+        pushMatched(found, "transcriptAdd");
         break;
       }
-    }
-
-    if (!matchedWt && addTargets.length > 0) {
-      for (let i = addTargets.length - 1; i >= 0; i -= 1) {
-        const entry = addTargets[i];
-        const baseCandidates = [];
-        if (entry.gitCwd) baseCandidates.push(resolveNormalizedPath(mainNorm, entry.gitCwd));
-        baseCandidates.push(mainNorm);
-        for (const cwd of normPaneCwds) baseCandidates.push(cwd);
-        for (const base of baseCandidates) {
-          const resolved = resolveNormalizedPath(base, entry.path);
-          const found = findWtByRoot(resolved);
-          if (found) {
-            matchedWt = found;
-            matchedSource = "transcriptAdd";
-            break;
-          }
-        }
-        if (matchedWt) break;
+    } else if (addTargets.length > 0) {
+      for (const found of resolveAddTargetWorktrees()) {
+        pushMatched(found, matchedSource || "transcriptAdd");
       }
     }
 
-    if (!matchedWt && persisted?.mode === "auto" && persisted.root && persisted.root !== WORKTREE_MAIN_OVERRIDE) {
-      const prevWt = findWtByRoot(persisted.root);
-      if (prevWt) {
-        matchedWt = prevWt;
-        matchedSource = "persisted";
+    if (matchedWorktrees.length === 0 && persisted?.mode === "auto") {
+      for (const prevRoot of persisted.roots || []) {
+        if (!prevRoot || prevRoot === WORKTREE_MAIN_OVERRIDE) continue;
+        const prevWt = findWtByRoot(prevRoot);
+        if (prevWt) pushMatched(prevWt, "persisted");
       }
     }
 
-    if (!matchedWt && transcript) {
+    if (matchedWorktrees.length === 0 && transcript) {
       const startedAtNum = Number(sessionStartedAt || 0);
       const refMatches = [];
       for (const w of worktrees) {
@@ -717,22 +1093,34 @@ export function resolveSessionWorktreeBindings({
         }
       }
       if (refMatches.length === 1) {
-        matchedWt = refMatches[0].wt;
-        matchedSource = "transcriptRef";
+        pushMatched(refMatches[0].wt, "transcriptRef");
       } else if (refMatches.length > 1) {
         const recent = refMatches.filter((r) => r.createdDuringSession);
         if (recent.length === 1) {
-          matchedWt = recent[0].wt;
-          matchedSource = "transcriptRef";
+          pushMatched(recent[0].wt, "transcriptRef");
         }
       }
     }
 
-    if (matchedWt) {
-      activeBindings.set(cmpMain, { mainRepoRoot: mainNorm, worktree: matchedWt, source: matchedSource, mode: "auto" });
-      shadowedMainRoots.add(cmpMain);
-      activeWorktreeRoots.add(normCmpStr(matchedWt.root, isWindows));
-      nextPersistedBindings[mainNorm] = { root: normPathStr(matchedWt.root), mode: "auto" };
+    if (matchedWorktrees.length > 0) {
+      const primaryWt = matchedWorktrees[0];
+      activeBindings.set(cmpMain, {
+        mainRepoRoot: mainNorm,
+        worktree: primaryWt,
+        worktrees: matchedWorktrees,
+        source: matchedSource,
+        mode: "auto",
+      });
+      for (const wt of matchedWorktrees) {
+        activeWorktreeRoots.add(normCmpStr(wt.root, isWindows));
+      }
+      if (!hasDirectMainEditForRepo(mainNorm, worktrees)) {
+        shadowedMainRoots.add(cmpMain);
+      }
+      const normRoots = matchedWorktrees.map((w) => normPathStr(w.root));
+      nextPersistedBindings[mainNorm] = normRoots.length > 1
+        ? { root: normRoots[0], roots: normRoots, mode: "auto" }
+        : { root: normRoots[0], mode: "auto" };
     }
   }
 
@@ -866,12 +1254,12 @@ export function selectSnapshotCandidateRepos(
     ? Math.trunc(Number(smallWorkspaceCap))
     : SMALL_WORKSPACE_REPO_CAP;
 
-  let hasWorkspaceRootRepo = false;
+  let hasWorkspaceRootRepo = Boolean(cmpWs && shadowedSet.has(cmpWs));
   let nonSiblingCount = 0;
   for (const s of list) {
     const cmpRoot = normCmpStr(s.root, isWindows);
     if (shadowedSet.has(cmpRoot)) continue;
-    if ((cmpWs && cmpRoot === cmpWs) || activeWtSet.has(cmpRoot)) hasWorkspaceRootRepo = true;
+    if (cmpWs && cmpRoot === cmpWs) hasWorkspaceRootRepo = true;
     if (!s.isSibling) nonSiblingCount += 1;
   }
   const includeSmallWorkspaceChildren = Boolean(!hasWorkspaceRootRepo && nonSiblingCount > 0 && nonSiblingCount <= cap);

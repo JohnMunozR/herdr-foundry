@@ -73,6 +73,8 @@ import {
   readLocalLinkedWorktrees,
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
+  extractSessionSignalsFromJsonl,
+  buildWorktreeServiceIdentity,
   resolveSessionWorktreeBindings,
   runWithConcurrency,
   serviceMentionedInTranscript,
@@ -2807,9 +2809,11 @@ describe("changes-review review-logic", () => {
     assert.equal(isAttrMatch[1].includes("inSessionRepos"), false, "inSessionRepos must not force unbaselined isAttributed");
     assert.equal(isAttrMatch[1].includes("matchedTranscript"), false, "loose matchedTranscript must not force unbaselined isAttributed");
 
-    const repoMatchFn = mainSrc.match(/function repoMatchesTranscript\([\s\S]*?\n\}/);
-    assert.ok(repoMatchFn, "repoMatchesTranscript must exist in mods/changes-review/main.js");
-    assert.equal(repoMatchFn[0].includes("f.path.length >= 5"), false, "repoMatchesTranscript must not match bare filenames");
+    const sharedRepoLogicSrc = readFileSync(join(repoRoot, "shared/session-repos-logic.js"), "utf8");
+    const sharedMentionFn = sharedRepoLogicSrc.match(/export function serviceMentionedInTranscript\([\s\S]*?\n\}/);
+    assert.ok(sharedMentionFn, "serviceMentionedInTranscript must exist in shared/session-repos-logic.js");
+    assert.equal(sharedMentionFn[0].includes("f.path.length >= 5"), false, "serviceMentionedInTranscript must not match bare filenames");
+    assert.equal(mainSrc.includes("serviceMentionedInTranscript("), true, "mods/changes-review/main.js must delegate repo matching to shared serviceMentionedInTranscript");
 
     const deferredLoop = mainSrc.match(/for \(const deferredSvc of budgetDeferredSecondary\) \{([\s\S]*?)\n\s*\}/);
     assert.ok(deferredLoop, "budgetDeferredSecondary loop must exist in mods/changes-review/main.js");
@@ -3093,5 +3097,249 @@ describe("changes-review review-logic", () => {
     const rawSharedCalls = codeOnly.match(/(?<!function\s)(?<!["'\`])\bshared\s*\(/g) || [];
     // Only the single helper `safeReadSharedObject` should invoke `shared(...)` directly.
     assert.equal(rawSharedCalls.length, 1, `Expected only safeReadSharedObject to call shared(), found ${rawSharedCalls.length}`);
+  });
+
+  test("origin base branch isolation, worktree full-diff partition, and baseline exemption", async () => {
+    const HEAD = "1111111111111111111111111111111111111111";
+    const DEV_MB = "2222222222222222222222222222222222222222";
+    const MAIN_MB = "3333333333333333333333333333333333333333";
+
+    // 1. Local `development` without `origin/development` must NEVER cross-diff against `origin/main`
+    const noOriginDevExec = async (_cmd, args) => {
+      if (args.includes("symbolic-ref")) return { code: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+      if (args.includes("for-each-ref")) return { code: 0, stdout: "origin/main\ndevelopment\nmain\n", stderr: "" };
+      if (args.includes("merge-base") && args.includes("development")) return { code: 0, stdout: `${HEAD}\n`, stderr: "" };
+      if (args.includes("merge-base") && args.includes("origin/main")) {
+        throw new Error("should not run merge-base against origin/main when checking out development");
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    };
+    const devRes = await resolveRepoBaseRefWithExec("/ws/svc", "development", HEAD, null, noOriginDevExec);
+    assert.equal(devRes.baseRef, "development");
+    assert.equal(devRes.baseHash, HEAD);
+
+    // 2. Fresh feature branch at origin/development tip reports `origin/development` (not origin/HEAD origin/main)
+    const freshDevCutExec = async (_cmd, args) => {
+      if (args.includes("symbolic-ref")) return { code: 0, stdout: "refs/remotes/origin/main\n", stderr: "" };
+      if (args.includes("for-each-ref")) return { code: 0, stdout: "origin/development\norigin/main\ndevelopment\nmain\n", stderr: "" };
+      if (args.includes("merge-base") && args.includes("origin/development")) return { code: 0, stdout: `${HEAD}\n`, stderr: "" };
+      if (args.includes("merge-base") && args.includes("origin/main")) return { code: 0, stdout: `${MAIN_MB}\n`, stderr: "" };
+      return { code: 1, stdout: "", stderr: "" };
+    };
+    const freshCutRes = await resolveRepoBaseRefWithExec("/ws/svc", "feat/new-wt", HEAD, null, freshDevCutExec);
+    assert.equal(freshCutRes.baseRef, "origin/development");
+    assert.equal(freshCutRes.baseHash, HEAD);
+
+    // 3. partitionSessionUnifiedEntries with skipPreExistingFilter:true preserves all worktree changes
+    const entries = [
+      { path: "src/ExistingDirtyInWt.ts", workingStatus: "M", sig: "10:100", mtimeMs: 100, inWorkingTree: true },
+      { path: "src/Committed.ts", status: "M", sig: "20:200", mtimeMs: 200, inWorkingTree: false },
+    ];
+    const baselineRepo = { dirtyFiles: { "src/ExistingDirtyInWt.ts": { status: "M", sig: "10:100" } } };
+    const wtPart = partitionSessionUnifiedEntries(entries, baselineRepo, new Set(["src/Committed.ts"]), 500, {
+      skipPreExistingFilter: true,
+    });
+    assert.equal(wtPart.visible.length, 2);
+    assert.equal(wtPart.hidden.length, 0);
+    const mainPart = partitionSessionUnifiedEntries(entries, baselineRepo, new Set(["src/Committed.ts"]), 500, {
+      skipPreExistingFilter: false,
+    });
+    assert.equal(mainPart.visible.length, 1);
+    assert.equal(mainPart.hidden.length, 1);
+
+    // 4. buildFreshSessionBaseline keeps dirtyFiles empty for linked worktrees & evaluateRepoSessionActivity honors flags
+    const freshBase = buildFreshSessionBaseline(
+      [
+        { service: { root: "/ws/wt-a", isWorktree: true }, headHash: HEAD, workingFiles: entries },
+        { service: { root: "/ws/main-a", isWorktree: false }, headHash: DEV_MB, workingFiles: entries },
+      ],
+      { workspaceRoot: "/ws/wt-a", startedAt: 500, anchored: false },
+    );
+    assert.deepEqual(freshBase.repos["/ws/wt-a"].dirtyFiles, {});
+    assert.ok(freshBase.repos["/ws/main-a"].dirtyFiles["src/ExistingDirtyInWt.ts"]);
+    assert.equal(evaluateRepoSessionActivity({ editedInTranscript: true }), true);
+    assert.equal(evaluateRepoSessionActivity({ isActiveWorktree: true }), true);
+  });
+
+  test("functional: real git multi-microservice multi-worktree agent edits surface against each service origin branch", async () => {
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const fsPromises = await import("node:fs/promises");
+    const execFileAsync = promisify(execFile);
+
+    const runGit = async (cwd, args) => {
+      const { stdout } = await execFileAsync("git", args, {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test User",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test User",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      return stdout.trim();
+    };
+    const realExec = async (cmd, args, opts = {}) => {
+      try {
+        const { stdout, stderr } = await execFileAsync(cmd, args, { cwd: opts.cwd });
+        return { code: 0, stdout, stderr };
+      } catch (err) {
+        return { code: typeof err.code === "number" ? err.code : 1, stdout: err.stdout || "", stderr: err.stderr || "" };
+      }
+    };
+
+    const tmp = await mkdtemp(join(tmpdir(), "herdr-multi-wt-git-"));
+    try {
+      const originWallet = join(tmp, "origin-ms-wallet.git");
+      const originBiz = join(tmp, "origin-ms-business-api.git");
+      const originUntouched = join(tmp, "origin-ms-untouched.git");
+
+      const mainWallet = join(tmp, "ms-wallet");
+      const mainBiz = join(tmp, "ms-business-api");
+      const mainUntouched = join(tmp, "ms-untouched");
+
+      const wtWallet = join(tmp, "ms-wallet-worktrees", "feat-p2p");
+      const wtBiz = join(tmp, "ms-business-api-worktrees", "feat-p2p");
+      await mkdir(join(tmp, "ms-wallet-worktrees"), { recursive: true });
+      await mkdir(join(tmp, "ms-business-api-worktrees"), { recursive: true });
+
+      const initWithOrigin = async (originDir, workDir, defaultBranch, initialFiles) => {
+        await mkdir(originDir, { recursive: true });
+        await runGit(originDir, ["init", "--bare", "-b", defaultBranch]);
+        await mkdir(workDir, { recursive: true });
+        await runGit(workDir, ["init", "-b", defaultBranch]);
+        for (const [rel, body] of Object.entries(initialFiles)) {
+          const full = join(workDir, rel);
+          await mkdir(join(full, ".."), { recursive: true });
+          await writeFile(full, body, "utf8");
+        }
+        await runGit(workDir, ["add", "."]);
+        await runGit(workDir, ["commit", "-m", "init"]);
+        await runGit(workDir, ["remote", "add", "origin", originDir]);
+        await runGit(workDir, ["push", "-u", "origin", defaultBranch]);
+      };
+
+      // ms-wallet uses `development` as origin base; ms-business-api uses `main`
+      await initWithOrigin(originWallet, mainWallet, "development", { "src/Wallet.java": "class Wallet { int v = 1; }\n" });
+      await initWithOrigin(originBiz, mainBiz, "main", { "src/Biz.java": "class Biz { int v = 1; }\n" });
+      await initWithOrigin(originUntouched, mainUntouched, "main", { "src/Idle.java": "class Idle {}\n" });
+
+      // Put unrelated dirty changes in both main checkouts & ms-untouched (must stay isolated!)
+      await writeFile(join(mainWallet, "MAIN_DIRTY.txt"), "other agent work\n", "utf8");
+      await writeFile(join(mainBiz, "MAIN_BIZ_DIRTY.txt"), "other agent work\n", "utf8");
+      await writeFile(join(mainUntouched, "UNTOUCHED_DIRTY.txt"), "unrelated\n", "utf8");
+
+      // Agent creates linked worktrees for both ms-wallet (off development) and ms-business-api (off main)
+      await runGit(mainWallet, ["worktree", "add", wtWallet, "-b", "feat/p2p", "origin/development"]);
+      await runGit(mainBiz, ["worktree", "add", wtBiz, "-b", "feat/p2p", "origin/main"]);
+
+      // Agent commits 1 file + leaves 1 unstaged edit + 1 untracked file across the two worktrees
+      await writeFile(join(wtWallet, "src/Wallet.java"), "class Wallet { int v = 2; }\n", "utf8");
+      await runGit(wtWallet, ["add", "."]);
+      await runGit(wtWallet, ["commit", "-m", "update wallet"]);
+      await writeFile(join(wtWallet, "src/WalletHelper.java"), "class WalletHelper {}\n", "utf8");
+
+      await writeFile(join(wtBiz, "src/Biz.java"), "class Biz { int v = 99; }\n", "utf8");
+      await writeFile(join(wtBiz, "src/BizNew.java"), "class BizNew {}\n", "utf8");
+
+      // Simulate Claude JSONL tool_use transcript operating from mainWallet/wtWallet and touching wtBiz
+      const claudeJsonl = [
+        JSON.stringify({
+          type: "assistant",
+          cwd: mainWallet,
+          message: {
+            content: [
+              { type: "tool_use", name: "Bash", input: { command: `git worktree add "${wtWallet}" -b feat/p2p origin/development` } },
+              { type: "tool_use", name: "Write", input: { file_path: join(wtWallet, "src/WalletHelper.java") } },
+              { type: "tool_use", name: "Bash", input: { command: `cd "${mainBiz}" && git worktree add "${wtBiz}" -b feat/p2p origin/main` } },
+              { type: "tool_use", name: "Edit", input: { file_path: join(wtBiz, "src/Biz.java") } },
+            ],
+          },
+        }),
+      ].join("\n");
+      const signals = extractSessionSignalsFromJsonl(claudeJsonl, {});
+
+      const [walletWts, bizWts, untouchedWts] = await Promise.all([
+        readLocalLinkedWorktrees(mainWallet, fsPromises),
+        readLocalLinkedWorktrees(mainBiz, fsPromises),
+        readLocalLinkedWorktrees(mainUntouched, fsPromises),
+      ]);
+      const linkedByMain = new Map([
+        [normPathStr(mainWallet), walletWts],
+        [normPathStr(mainBiz), bizWts],
+        [normPathStr(mainUntouched), untouchedWts],
+      ]);
+
+      const wtResolution = resolveSessionWorktreeBindings({
+        workspaceRoot: normPathStr(mainWallet),
+        paneCwds: [normPathStr(mainWallet)],
+        transcript: signals.commandText,
+        editedPaths: signals.editedPaths,
+        extraWorktreeAddTargets: signals.worktreeAddTargets,
+        linkedWorktreesByMain: linkedByMain,
+      });
+
+      assert.equal(wtResolution.activeWorktreeRoots.has(normCmpStr(wtWallet)), true);
+      assert.equal(wtResolution.activeWorktreeRoots.has(normCmpStr(wtBiz)), true);
+      assert.equal(wtResolution.shadowedMainRoots.has(normCmpStr(mainWallet)), true);
+      assert.equal(wtResolution.shadowedMainRoots.has(normCmpStr(mainBiz)), true);
+
+      const idWalletWt = buildWorktreeServiceIdentity({ root: normPathStr(wtWallet), name: "feat-p2p", mainRepoRoot: mainWallet }, mainWallet);
+      const idBizWt = buildWorktreeServiceIdentity({ root: normPathStr(wtBiz), name: "feat-p2p", mainRepoRoot: mainBiz }, mainWallet);
+      assert.notEqual(idWalletWt.id, idBizWt.id);
+
+      const candidates = [
+        { id: ".", name: "ms-wallet", root: normPathStr(mainWallet), isSibling: false },
+        { id: "../ms-business-api", name: "ms-business-api", root: normPathStr(mainBiz), isSibling: true },
+        { id: "../ms-untouched", name: "ms-untouched", root: normPathStr(mainUntouched), isSibling: true },
+        { ...idWalletWt, root: normPathStr(wtWallet), isWorktree: true, mainRepoRoot: normPathStr(mainWallet) },
+        { ...idBizWt, root: normPathStr(wtBiz), isWorktree: true, mainRepoRoot: normPathStr(mainBiz) },
+      ];
+
+      const selection = selectSnapshotCandidateRepos(candidates, {
+        workspaceRoot: normPathStr(mainWallet),
+        paneCwds: [normPathStr(mainWallet)],
+        activeWorktreeRoots: wtResolution.activeWorktreeRoots,
+        shadowedMainRoots: wtResolution.shadowedMainRoots,
+      });
+
+      assert.equal(selection.primary.some((s) => s.root === normPathStr(mainWallet)), false);
+      assert.equal(selection.primary.some((s) => s.root === normPathStr(mainBiz)), false);
+      assert.equal(selection.primary.some((s) => s.root === normPathStr(wtWallet)), true);
+      assert.equal(selection.primary.some((s) => s.root === normPathStr(wtBiz)), true);
+
+      const reviewed = [];
+      for (const svc of selection.primary) {
+        const res = await collectServiceSessionSnapshot({ ...svc }, null, {}, { exec: realExec, fsPromises });
+        const part = partitionSessionUnifiedEntries(res.files, null, res.committedPaths, 0, {
+          skipPreExistingFilter: Boolean(svc.isWorktree),
+        });
+        assert.equal(part.hidden.length, 0);
+        const active = evaluateRepoSessionActivity({
+          hasNewWorkingEdit: res.workingFiles.length > 0,
+          isActiveWorktree: wtResolution.activeWorktreeRoots.has(normCmpStr(svc.root)),
+          editedInTranscript: signals.editedPaths.some((p) => isSameOrChildPath(p, svc.root)),
+        });
+        if (active && part.visible.length > 0) {
+          reviewed.push({
+            id: svc.id,
+            name: svc.name,
+            baseRef: res.baseRef,
+            paths: part.visible.map((f) => f.path).sort(),
+          });
+        }
+      }
+
+      assert.equal(reviewed.length, 2);
+      const walletRev = reviewed.find((r) => r.id === idWalletWt.id);
+      const bizRev = reviewed.find((r) => r.id === idBizWt.id);
+      assert.equal(walletRev?.baseRef, "origin/development");
+      assert.deepEqual(walletRev?.paths, ["src/Wallet.java", "src/WalletHelper.java"]);
+      assert.equal(bizRev?.baseRef, "origin/main");
+      assert.deepEqual(bizRev?.paths, ["src/Biz.java", "src/BizNew.java"]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
   });
 });
