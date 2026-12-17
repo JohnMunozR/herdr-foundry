@@ -55,6 +55,7 @@ import {
   computeRowEnterMotion,
   computeTableColumnLayout,
   createChatDraftStore,
+  createOptimisticUserMessage,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
   describeWorkingActivity,
@@ -89,6 +90,7 @@ import {
   parsePiModelsOutput,
   parseTomlStringValue,
   planSeenLabelUpdate,
+  reconcileOptimisticMessages,
   removeAttachedPath,
   resolveActiveModelState,
   resolveMainStackTarget,
@@ -425,6 +427,8 @@ export default class AgentChat extends View {
     this.seenMarkerTracker = createSeenMarkerTracker();
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
+    this.pendingUserMessages = new Map();
+    this.optimisticMsgSeq = 0;
 
     this.pollTask = cx.timer.every(WORKING_POLL_MS, (cx) => this.onPollTick(cx));
     this.breathTask = cx.timer.every(80, (cx) => this.onBreathTick(cx));
@@ -448,6 +452,7 @@ export default class AgentChat extends View {
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
     this.seenMarkerTracker?.clear?.();
+    this.pendingUserMessages?.clear?.();
     this.draftStore?.clear?.();
     this.composerDraftKey = null;
     this.restoringComposer = false;
@@ -585,7 +590,8 @@ export default class AgentChat extends View {
       agent.status === "working" ||
       agent.status === "blocked" ||
       this.sending ||
-      Date.now() < this.awaitingReplyUntil;
+      Date.now() < this.awaitingReplyUntil ||
+      this.getActivePendingUserMessages().length > 0;
     if (isActive) {
       this.workingPulse = (this.workingPulse + 1) % 3;
     }
@@ -843,6 +849,9 @@ export default class AgentChat extends View {
       this.visibleLimit = DEFAULT_INITIAL_WINDOW;
       this.userScrolledUp = false;
       this.pendingScrollToBottom = true;
+      if (this.getActivePendingUserMessages().length > 0) {
+        this.rebuildVisibleRows();
+      }
       this.stopWatcher();
       cx.notify();
       if (this.activeAgent) {
@@ -910,18 +919,23 @@ export default class AgentChat extends View {
       if (this.sessionPath) {
         const changed = await this.readIncrementalTranscript(this.sessionPath, kind, epoch);
         if (!this.refreshGate.isCurrentEpoch(epoch)) return;
+        const reconciledChanged = this.reconcileActivePendingMessages(chatKey);
         const needsSync = this.refreshGate.needsVisibleSync();
-        if (changed || needsSync || this.groupedItems.length === 0) {
+        if (changed || needsSync || reconciledChanged || this.groupedItems.length === 0) {
           this.rebuildVisibleRows();
           this.refreshGate.markVisibleSynced();
-          if (changed || needsSync) needsRender = true;
+          if (changed || needsSync || reconciledChanged) needsRender = true;
         }
       } else if (kind === "claude" || kind === "agy") {
         // Brand-new Claude Code or Antigravity session with no transcript written yet:
-        // show the clean empty ready state rather than dumping terminal startup/banner noise.
-        if (this.groupedItems.length > 0) {
-          this.groupedItems = [];
-          this.refreshGate.markTranscriptMutated();
+        // show the clean empty ready state (plus any optimistic sent message) rather than terminal banner noise.
+        const reconciledChanged = this.reconcileActivePendingMessages(chatKey);
+        const hasPending = this.getActivePendingUserMessages(chatKey).length > 0;
+        if (this.groupedItems.length > 0 || reconciledChanged || (hasPending && this.visibleRows.length === 0)) {
+          if (this.groupedItems.length > 0) {
+            this.groupedItems = [];
+            this.refreshGate.markTranscriptMutated();
+          }
           this.rebuildVisibleRows();
           this.refreshGate.markVisibleSynced();
           needsRender = true;
@@ -931,11 +945,15 @@ export default class AgentChat extends View {
         const res = await hc(["read", "--lines", "160", agent.address]);
         if (!this.refreshGate.isCurrentEpoch(epoch)) return;
         const raw = typeof res === "string" ? res : res?.stdout || "";
-        if (raw !== this.lastFallbackRaw || this.groupedItems.length === 0) {
+        const rawChanged = raw !== this.lastFallbackRaw || this.groupedItems.length === 0;
+        if (rawChanged) {
           this.lastFallbackRaw = raw;
           const items = parseFallbackTerminalText(raw);
           this.groupedItems = items;
           this.refreshGate.markTranscriptMutated();
+        }
+        const reconciledChanged = this.reconcileActivePendingMessages(chatKey, raw);
+        if (rawChanged || reconciledChanged) {
           this.rebuildVisibleRows();
           this.refreshGate.markVisibleSynced();
           if (!this.userScrolledUp) this.pendingScrollToBottom = true;
@@ -1489,10 +1507,63 @@ export default class AgentChat extends View {
       );
   }
 
+  getActivePendingUserMessages(chatKey = null) {
+    const key = chatKey || this.activeAgentKey || this.composerDraftKey;
+    if (!key || !this.pendingUserMessages) return [];
+    const list = this.pendingUserMessages.get(key);
+    return Array.isArray(list) && list.length > 0 ? list : [];
+  }
+
+  addPendingUserMessage(chatKey, msg) {
+    if (!chatKey || !msg || !this.pendingUserMessages) return;
+    const prev = this.pendingUserMessages.get(chatKey) || [];
+    const next = [...prev.slice(-7), msg];
+    this.pendingUserMessages.delete(chatKey);
+    this.pendingUserMessages.set(chatKey, next);
+    while (this.pendingUserMessages.size > 32) {
+      const oldest = this.pendingUserMessages.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingUserMessages.delete(oldest);
+    }
+  }
+
+  removePendingUserMessage(chatKey, msgId) {
+    if (!chatKey || !msgId || !this.pendingUserMessages) return false;
+    const prev = this.pendingUserMessages.get(chatKey);
+    if (!Array.isArray(prev) || prev.length === 0) return false;
+    const next = prev.filter((m) => m && m.id !== msgId);
+    if (next.length === prev.length) return false;
+    if (next.length === 0) this.pendingUserMessages.delete(chatKey);
+    else this.pendingUserMessages.set(chatKey, next);
+    return true;
+  }
+
+  reconcileActivePendingMessages(chatKey = null, fallbackText = "") {
+    const key = chatKey || this.activeAgentKey || this.composerDraftKey;
+    if (!key || !this.pendingUserMessages) return false;
+    const prev = this.pendingUserMessages.get(key);
+    if (!Array.isArray(prev) || prev.length === 0) return false;
+    const { remaining, reconciledRealIds } = reconcileOptimisticMessages(this.groupedItems, prev, {
+      now: Date.now(),
+      fallbackText,
+    });
+    for (const realId of reconciledRealIds) {
+      if (realId) this.seenRowIds.add(realId);
+    }
+    if (remaining.length === prev.length) return false;
+    if (remaining.length === 0) this.pendingUserMessages.delete(key);
+    else this.pendingUserMessages.set(key, remaining);
+    return true;
+  }
+
   rebuildVisibleRows() {
     const allBase = this.groupedItems || [];
+    const pending = this.getActivePendingUserMessages();
     const extras = this.slashOutputs || [];
-    const all = extras.length > 0 ? [...allBase, ...extras] : allBase;
+    const all =
+      pending.length > 0 || extras.length > 0
+        ? [...allBase, ...pending, ...extras]
+        : allBase;
     const sliceStart = Math.max(0, all.length - this.visibleLimit);
     this.visibleRows = sliceStart > 0 ? all.slice(sliceStart) : all;
 
@@ -1783,7 +1854,11 @@ export default class AgentChat extends View {
     this.userScrolledUp = false;
     this.pendingScrollToBottom = true;
 
+    let optimisticMsg = null;
     if (isSlash) {
+      if (sendDraftKey && /^\/(?:clear|new)(?:\s|$)/i.test(text)) {
+        this.pendingUserMessages?.delete?.(sendDraftKey);
+      }
       slashEntryId = `slash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const entry = {
         id: slashEntryId,
@@ -1798,6 +1873,25 @@ export default class AgentChat extends View {
       };
       this.slashOutputs = [...(this.slashOutputs || []).slice(-11), entry];
       this.rebuildVisibleRows();
+    } else if (sendDraftKey) {
+      let baseUserCount = 0;
+      for (const it of this.groupedItems || []) {
+        if (it?.kind === "user") baseUserCount += 1;
+      }
+      this.optimisticMsgSeq = (this.optimisticMsgSeq || 0) + 1;
+      optimisticMsg = createOptimisticUserMessage({
+        text,
+        chatKey: sendDraftKey,
+        baseItemCount: (this.groupedItems || []).length,
+        baseUserCount,
+        now: Date.now(),
+        seq: this.optimisticMsgSeq,
+      });
+      if (optimisticMsg) {
+        this.addPendingUserMessage(sendDraftKey, optimisticMsg);
+        this.rebuildVisibleRows();
+        this.scrollToBottom(cx);
+      }
     }
     cx.notify();
 
@@ -1806,6 +1900,10 @@ export default class AgentChat extends View {
     } catch (err) {
       this.logger?.error?.("send-message", err);
       this.awaitingReplyUntil = 0;
+      if (optimisticMsg && sendDraftKey) {
+        this.removePendingUserMessage(sendDraftKey, optimisticMsg.id);
+        this.rebuildVisibleRows();
+      }
       if (sendDraftKey) {
         const curText = this.composer?.value?.() ?? "";
         const canRestoreComposer = !this.closed && (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) && !curText;
@@ -1843,8 +1941,11 @@ export default class AgentChat extends View {
       this.sending = false;
       const forceLocateSession =
         !this.sessionPath || /^\/(?:clear|new|resume)(?:\s|$)/i.test(text);
-      cx.timer.after(200, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
-      cx.timer.after(900, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
+      cx.timer.after(150, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
+      cx.timer.after(600, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
+      if (forceLocateSession) {
+        cx.timer.after(1400, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: true })));
+      }
       if (isSlash && slashEntryId) {
         this.cancelSlashCaptureTasks();
         for (const delay of [260, 650, 1300, 2200]) {

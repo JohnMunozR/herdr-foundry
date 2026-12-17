@@ -1582,4 +1582,118 @@ describe("AgentChat end-to-end functional flows", () => {
 
     view.close();
   });
+
+  it("displays sent user messages immediately before hc send resolves, isolates per chat, reconciles without duplicates, and rolls back on send error", async () => {
+    const fakeHome = await fs.mkdtemp(path.join(os.tmpdir(), "agent-chat-optimistic-"));
+    try {
+      const pid = 61616;
+      const sessionId = "sess-optimistic-1";
+      const sessionsDir = path.join(fakeHome, ".claude", "sessions");
+      const projectsDir = path.join(fakeHome, ".claude", "projects", "-repo");
+      await fs.mkdir(sessionsDir, { recursive: true });
+      await fs.mkdir(projectsDir, { recursive: true });
+      await fs.writeFile(
+        path.join(sessionsDir, `${pid}.json`),
+        JSON.stringify({ pid, sessionId, cwd: "/repo" }),
+        "utf8",
+      );
+      const jsonlPath = path.join(projectsDir, `${sessionId}.jsonl`);
+      await fs.writeFile(
+        jsonlPath,
+        JSON.stringify({
+          type: "user",
+          uuid: "u-init",
+          message: { role: "user", content: "Mensaje inicial" },
+        }) + "\n",
+        "utf8",
+      );
+
+      let resolveSend = null;
+      let rejectNextSend = false;
+      mockState.home = fakeHome;
+      mockState.hcImpl = (args) => {
+        if (args[0] === "get" && args[1] === "t1") {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ address: "t1", cwd: "/repo", foreground: { pid } }),
+            stderr: "",
+          });
+        }
+        if (args[0] === "send") {
+          if (rejectNextSend) {
+            return Promise.reject(new Error("hc send timed out"));
+          }
+          return new Promise((resolve) => {
+            resolveSend = () => resolve({ code: 0, stdout: "", stderr: "" });
+          });
+        }
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.visibleRows.length, 1);
+
+      // 1. Send a message while hc send is STILL pending (has NOT resolved yet)
+      view.composer._userType("Mensaje instantaneo", cx);
+      view.composer._userSubmit(cx);
+      await cx.flush({ awaitSpawned: false });
+
+      // Must appear IMMEDIATELY in visibleRows even before hc send resolves or JSONL updates
+      assert.equal(view.composer.value(), "");
+      assert.equal(view.visibleRows.length, 2);
+      assert.equal(view.visibleRows[1].kind, "user");
+      assert.equal(view.visibleRows[1].text, "Mensaje instantaneo");
+      assert.equal(view.visibleRows[1].optimistic, true);
+
+      // 2. Switching to Chat B must NOT show Chat A's optimistic message; returning preserves it
+      setWorld({ activeTabId: "tb-b" });
+      view.render(cx);
+      await cx.flush({ awaitSpawned: false });
+      assert.equal(view.visibleRows.some((r) => r.text === "Mensaje instantaneo"), false);
+
+      setWorld({ activeTabId: "tb-a" });
+      view.render(cx);
+      await cx.flush({ awaitSpawned: false });
+      assert.equal(view.visibleRows.some((r) => r.text === "Mensaje instantaneo"), true);
+
+      // 3. Finish hc send and flush the real user line into JSONL -> reconciles with ZERO duplicates
+      resolveSend();
+      await cx.flush();
+      const handle = await fs.open(jsonlPath, "a");
+      try {
+        await handle.write(
+          JSON.stringify({
+            type: "user",
+            uuid: "u-real-2",
+            message: { role: "user", content: "Mensaje instantaneo" },
+          }) + "\n",
+        );
+      } finally {
+        await handle.close();
+      }
+      await view.refreshTranscript(cx, { forceLocate: false });
+
+      const matches = view.visibleRows.filter((r) => r.kind === "user" && r.text === "Mensaje instantaneo");
+      assert.equal(matches.length, 1, "expected exact 1-to-1 reconciliation without duplicate user row");
+      assert.equal(matches[0].optimistic, undefined);
+      assert.equal(view.getActivePendingUserMessages("tb-a::t1").length, 0);
+      assert.equal(view.rowEnterTimes.has(matches[0].id), false, "reconciled real row must not replay enter animation");
+
+      // 4. Failed hc send removes the optimistic message and restores composer draft
+      rejectNextSend = true;
+      view.composer._userType("Mensaje que falla", cx);
+      view.composer._userSubmit(cx);
+      await cx.flush();
+      assert.equal(view.visibleRows.some((r) => r.text === "Mensaje que falla"), false);
+      assert.equal(view.composer.value(), "Mensaje que falla");
+
+      view.close();
+    } finally {
+      await fs.rm(fakeHome, { recursive: true, force: true });
+    }
+  });
 });

@@ -2365,6 +2365,169 @@ export function computePasteCaretTarget({
   return null;
 }
 
+export const OPTIMISTIC_USER_TTL_MS = 45_000;
+
+function normalizeOptimisticMatchText(text) {
+  return unwrapPastedContentTags(String(text || ""))
+    .replace(/\r\n/g, "\n")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Create an immediate optimistic user message item rendered in the chat feed
+ * as soon as the user submits, before `hc send` finishes or JSONL flushes.
+ */
+export function createOptimisticUserMessage({
+  text = "",
+  chatKey = "",
+  baseItemCount = 0,
+  baseUserCount = 0,
+  now = Date.now(),
+  seq = 1,
+} = {}) {
+  const displayText = unwrapPastedContentTags(String(text || ""))
+    .replace(/\r\n/g, "\n")
+    .trim();
+  if (!displayText) return null;
+  const ts = Number.isFinite(Number(now)) ? Math.trunc(Number(now)) : Date.now();
+  const safeSeq = Number.isFinite(Number(seq)) ? Math.max(1, Math.trunc(Number(seq))) : 1;
+  const safeBaseItems = Number.isFinite(Number(baseItemCount)) ? Math.max(0, Math.trunc(Number(baseItemCount))) : 0;
+  const safeBaseUsers = Number.isFinite(Number(baseUserCount)) ? Math.max(0, Math.trunc(Number(baseUserCount))) : 0;
+  return {
+    id: `opt-user-${ts}-${safeSeq}`,
+    kind: "user",
+    text: displayText,
+    sentAt: ts,
+    chatKey: typeof chatKey === "string" ? chatKey : "",
+    baseItemCount: safeBaseItems,
+    baseUserCount: safeBaseUsers,
+    optimistic: true,
+  };
+}
+
+/**
+ * Reconcile pending optimistic user messages against the real parsed transcript items
+ * (or fallback terminal text for non-JSONL agents). Consumes matching user items 1-to-1
+ * so back-to-back or duplicate messages never flicker or double-render.
+ */
+export function reconcileOptimisticMessages(
+  groupedItems,
+  pendingMessages,
+  { now = Date.now(), ttlMs = OPTIMISTIC_USER_TTL_MS, fallbackText = "" } = {},
+) {
+  const pending = Array.isArray(pendingMessages) ? pendingMessages.filter(Boolean) : [];
+  if (pending.length === 0) {
+    return { remaining: [], reconciledRealIds: [] };
+  }
+  const items = Array.isArray(groupedItems) ? groupedItems : [];
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const maxAge = Number.isFinite(Number(ttlMs)) && Number(ttlMs) > 0 ? Number(ttlMs) : OPTIMISTIC_USER_TTL_MS;
+
+  const active = [];
+  for (const pm of pending) {
+    const sentAt = Number(pm.sentAt || 0);
+    if (sentAt > 0 && nowMs - sentAt > maxAge) continue;
+    active.push(pm);
+  }
+  if (active.length === 0) {
+    return { remaining: [], reconciledRealIds: [] };
+  }
+
+  const userEntries = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const it = items[i];
+    if (it?.kind === "user") {
+      userEntries.push({
+        index: i,
+        id: it.id || null,
+        norm: normalizeOptimisticMatchText(it.text),
+      });
+    }
+  }
+  const totalUsers = userEntries.length;
+  const consumedUserIdx = new Set();
+  const reconciledSet = new Set();
+  const reconciledRealIds = [];
+
+  // Pass 1: Match by normalized text (exact or substring >= 12 chars) against newly arrived user items
+  for (let p = 0; p < active.length; p += 1) {
+    const pm = active[p];
+    const pmNorm = normalizeOptimisticMatchText(pm.text);
+    if (!pmNorm) {
+      reconciledSet.add(p);
+      continue;
+    }
+    const baseItemCount = Number.isFinite(Number(pm.baseItemCount)) ? Math.max(0, Math.trunc(Number(pm.baseItemCount))) : 0;
+    // Allow matching within the last 6 user entries if transcript pruning shifted array indices
+    const minItemIndex = items.length < baseItemCount ? 0 : baseItemCount;
+    let matched = null;
+    for (let u = 0; u < userEntries.length; u += 1) {
+      if (consumedUserIdx.has(u)) continue;
+      const entry = userEntries[u];
+      if (entry.index < minItemIndex && u < Math.max(0, userEntries.length - 6)) continue;
+      if (entry.index < minItemIndex && totalUsers <= (Number(pm.baseUserCount) || 0)) continue;
+      const exact = entry.norm === pmNorm;
+      const contains =
+        !exact &&
+        pmNorm.length >= 12 &&
+        entry.norm.length >= 12 &&
+        (entry.norm.includes(pmNorm) || pmNorm.includes(entry.norm));
+      if (exact || contains) {
+        matched = u;
+        break;
+      }
+    }
+    if (matched !== null) {
+      consumedUserIdx.add(matched);
+      reconciledSet.add(p);
+      if (userEntries[matched].id) reconciledRealIds.push(userEntries[matched].id);
+    }
+  }
+
+  // Pass 2: Fallback positional match if a brand-new user item arrived after baseItemCount
+  // (e.g. an agent significantly reformatted or wrapped the submitted prompt text).
+  for (let p = 0; p < active.length; p += 1) {
+    if (reconciledSet.has(p)) continue;
+    const pm = active[p];
+    const baseItemCount = Number.isFinite(Number(pm.baseItemCount)) ? Math.max(0, Math.trunc(Number(pm.baseItemCount))) : 0;
+    const baseUserCount = Number.isFinite(Number(pm.baseUserCount)) ? Math.max(0, Math.trunc(Number(pm.baseUserCount))) : 0;
+    if (totalUsers <= baseUserCount) continue;
+    for (let u = 0; u < userEntries.length; u += 1) {
+      if (consumedUserIdx.has(u)) continue;
+      if (userEntries[u].index >= baseItemCount) {
+        consumedUserIdx.add(u);
+        reconciledSet.add(p);
+        if (userEntries[u].id) reconciledRealIds.push(userEntries[u].id);
+        break;
+      }
+    }
+  }
+
+  // Pass 3: Fallback terminal snapshot matching for non-JSONL agents
+  const normFallback = fallbackText ? normalizeOptimisticMatchText(fallbackText) : "";
+  if (normFallback) {
+    for (let p = 0; p < active.length; p += 1) {
+      if (reconciledSet.has(p)) continue;
+      const pm = active[p];
+      const pmNorm = normalizeOptimisticMatchText(pm.text);
+      const firstLine = normalizeOptimisticMatchText(String(pm.text || "").split("\n").find((l) => l.trim()) || "");
+      if (
+        (pmNorm.length >= 4 && normFallback.includes(pmNorm)) ||
+        (firstLine.length >= 4 && normFallback.includes(firstLine))
+      ) {
+        reconciledSet.add(p);
+      }
+    }
+  }
+
+  const remaining = [];
+  for (let p = 0; p < active.length; p += 1) {
+    if (!reconciledSet.has(p)) remaining.push(active[p]);
+  }
+  return { remaining, reconciledRealIds };
+}
+
 /**
  * Bounded LRU store isolating composer text, attachments, and selection per chat.
  */

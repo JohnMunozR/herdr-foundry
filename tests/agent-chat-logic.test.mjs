@@ -20,6 +20,7 @@ import {
   computeRowEnterMotion,
   computeTableColumnLayout,
   createChatDraftStore,
+  createOptimisticUserMessage,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
   decodeBase64Utf8,
@@ -58,6 +59,7 @@ import {
   parsePiModelsOutput,
   parseTomlStringValue,
   planSeenLabelUpdate,
+  reconcileOptimisticMessages,
   removeAttachedPath,
   resolveActiveModelState,
   segmentChatMarkdown,
@@ -2202,4 +2204,70 @@ test("computePasteCaretTarget advances stuck caret to end of pasted text without
     }),
     null,
   );
+});
+
+test("createOptimisticUserMessage and reconcileOptimisticMessages display sent prompts immediately and reconcile 1-to-1", () => {
+  assert.equal(createOptimisticUserMessage({ text: "   " }), null);
+
+  const m1 = createOptimisticUserMessage({
+    text: '<pasted_content id="7">\nRevisa este SQL\n</pasted_content id="7">',
+    chatKey: "tb-a::t1",
+    baseItemCount: 2,
+    baseUserCount: 1,
+    now: 10_000,
+    seq: 1,
+  });
+  assert.equal(m1.kind, "user");
+  assert.equal(m1.text, "Revisa este SQL");
+  assert.equal(m1.optimistic, true);
+
+  // Unrelated assistant reply from previous turn does not prematurely drop pending user message
+  const baseWithAssistant = [
+    { id: "u-0", kind: "user", text: "Anterior" },
+    { id: "a-0", kind: "assistant", markdown: "Resp anterior" },
+    { id: "a-1", kind: "assistant", markdown: "Streaming previo" },
+  ];
+  const rKeep = reconcileOptimisticMessages(baseWithAssistant, [m1], { now: 11_000 });
+  assert.equal(rKeep.remaining.length, 1);
+  assert.deepEqual(rKeep.reconciledRealIds, []);
+
+  // Once matching real user message arrives in JSONL, reconcile cleanly and return its id
+  const withReal = [
+    ...baseWithAssistant,
+    { id: "u-1", kind: "user", text: "Revisa este SQL" },
+  ];
+  const rDone = reconcileOptimisticMessages(withReal, [m1], { now: 11_200 });
+  assert.deepEqual(rDone.remaining, []);
+  assert.deepEqual(rDone.reconciledRealIds, ["u-1"]);
+
+  // Duplicate identical sends ("ok" twice) reconcile 1-to-1 without dropping the second pending send
+  const ok1 = createOptimisticUserMessage({ text: "ok", chatKey: "tb-a::t1", baseItemCount: 0, baseUserCount: 0, now: 20_000, seq: 2 });
+  const ok2 = createOptimisticUserMessage({ text: "ok", chatKey: "tb-a::t1", baseItemCount: 0, baseUserCount: 0, now: 20_100, seq: 3 });
+  const rOne = reconcileOptimisticMessages([{ id: "u-ok-1", kind: "user", text: "ok" }], [ok1, ok2], { now: 20_500 });
+  assert.equal(rOne.remaining.length, 1);
+  assert.equal(rOne.remaining[0].id, ok2.id);
+  assert.deepEqual(rOne.reconciledRealIds, ["u-ok-1"]);
+
+  const rTwo = reconcileOptimisticMessages(
+    [
+      { id: "u-ok-1", kind: "user", text: "ok" },
+      { id: "u-ok-2", kind: "user", text: "ok" },
+    ],
+    [ok1, ok2],
+    { now: 20_900 },
+  );
+  assert.deepEqual(rTwo.remaining, []);
+  assert.deepEqual(rTwo.reconciledRealIds, ["u-ok-1", "u-ok-2"]);
+
+  // Non-JSONL fallback terminal text reconciles when prompt appears in terminal scrollback
+  const termMsg = createOptimisticUserMessage({ text: "Explicame este modulo", chatKey: "tb-a::t9", baseItemCount: 0, baseUserCount: 0, now: 30_000, seq: 4 });
+  const rTerm = reconcileOptimisticMessages([], [termMsg], {
+    now: 30_500,
+    fallbackText: "> Explicame este modulo\nAnalizando...",
+  });
+  assert.deepEqual(rTerm.remaining, []);
+
+  // Expired pending messages beyond TTL are dropped cleanly
+  const rExpired = reconcileOptimisticMessages([], [termMsg], { now: 90_000, ttlMs: 45_000 });
+  assert.deepEqual(rExpired.remaining, []);
 });
