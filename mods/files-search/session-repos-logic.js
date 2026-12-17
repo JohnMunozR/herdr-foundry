@@ -316,6 +316,7 @@ export async function readLocalLinkedWorktrees(mainRepoRoot, fsDeps, diag = null
   }
   if (diag && typeof diag === "object") {
     diag.readdirCount = Array.isArray(entries) ? entries.length : 0;
+    diag.readdirFailed = !Array.isArray(entries);
     diag.entryShape = describeReaddirEntryShape(entries);
     diag.candidateCount = 0;
     diag.gitdirReadCount = 0;
@@ -1315,8 +1316,9 @@ export async function readBoundedJsonlBatch(
 
   if (pendingIndices.length === 0) return results;
 
-  // Fast Windows QuickJS path: single ~15ms `cmd /c` size check for all uncached files,
-  // then direct native `fsApi.readFile` for every verified <= maxBytes file (0 PowerShell spawns!).
+  // Fast Windows QuickJS path: probe exact file sizes via quote-free `cmd /c dir /-c /a-d <dir>`
+  // grouped per parent directory (typically 1-2 calls, ~20ms total, locale-independent), then
+  // read every verified <= maxBytes file natively via `fsApi.readFile` (0 PowerShell spawns!).
   const remaining = [];
   if (isWindows && !hasNativeStat && typeof fsApi?.readFile === "function" && typeof execFn === "function") {
     const safeCmdItems = pendingIndices.filter((p) => !UNSAFE_CMD_PATH_RE.test(p.path));
@@ -1325,30 +1327,63 @@ export async function readBoundedJsonlBatch(
 
     const sizeByCmpPath = new Map();
     if (safeCmdItems.length > 0) {
-      try {
-        const quotedArgs = safeCmdItems
-          .map((p) => `"${p.path.replace(/\//g, "\\")}"`)
-          .join(" ");
-        const cmdRes = await execFn(
-          "cmd",
-          ["/c", `for %I in (${quotedArgs}) do @echo %~zI^|%~fI`],
-          { timeout: WINDOWS_CMD_SIZE_PROBE_TIMEOUT_MS },
-        );
-        if (cmdRes?.code === 0 && cmdRes.stdout) {
+      const byDir = new Map();
+      for (const entry of safeCmdItems) {
+        const normP = normPathStr(entry.path);
+        const slashIdx = normP.lastIndexOf("/");
+        if (slashIdx <= 0) continue;
+        const dirNorm = normP.slice(0, slashIdx);
+        const base = normP.slice(slashIdx + 1);
+        if (!dirNorm || !base) continue;
+        const dirKey = normCmpStr(dirNorm, true);
+        let group = byDir.get(dirKey);
+        if (!group) {
+          group = { dirWin: dirNorm.replace(/\//g, "\\"), targets: [] };
+          byDir.set(dirKey, group);
+        }
+        group.targets.push({ cmpPath: normCmpStr(entry.path, true), lowerBase: base.toLowerCase() });
+      }
+      const dirGroups = Array.from(byDir.values());
+      await runWithConcurrency(dirGroups, 4, async (group) => {
+        try {
+          const cmdRes = await execFn(
+            "cmd",
+            ["/c", "dir", "/-c", "/a-d", group.dirWin],
+            { timeout: WINDOWS_CMD_SIZE_PROBE_TIMEOUT_MS },
+          );
+          if (cmdRes?.code !== 0 || !cmdRes.stdout) return;
           for (const rawLine of String(cmdRes.stdout).split(/\r?\n/)) {
-            const sep = rawLine.indexOf("|");
-            if (sep <= 0) continue;
-            const sz = Number.parseInt(rawLine.slice(0, sep).trim(), 10);
-            const fullPath = rawLine.slice(sep + 1).trim();
-            const cmp = normCmpStr(fullPath, true);
-            if (cmp && Number.isFinite(sz) && sz >= 0) {
-              sizeByCmpPath.set(cmp, sz);
+            const trimmed = rawLine.trimEnd();
+            if (!trimmed) continue;
+            // Also accept legacy `<size>|<fullPath>` lines if emitted by mocks/wrappers.
+            const sep = trimmed.indexOf("|");
+            if (sep > 0) {
+              const sz = Number.parseInt(trimmed.slice(0, sep).trim(), 10);
+              const fullPath = trimmed.slice(sep + 1).trim();
+              const cmp = normCmpStr(fullPath, true);
+              if (cmp && Number.isFinite(sz) && sz >= 0) {
+                sizeByCmpPath.set(cmp, sz);
+                continue;
+              }
+            }
+            const lowerLine = trimmed.toLowerCase();
+            for (const target of group.targets) {
+              if (!lowerLine.endsWith(target.lowerBase)) continue;
+              const prefix = trimmed.slice(0, trimmed.length - target.lowerBase.length);
+              const szMatch = prefix.match(/(?:^|\s)(\d+)\s+$/);
+              if (szMatch) {
+                const sz = Number.parseInt(szMatch[1], 10);
+                if (Number.isFinite(sz) && sz >= 0) {
+                  sizeByCmpPath.set(target.cmpPath, sz);
+                }
+                break;
+              }
             }
           }
+        } catch {
+          // Fall through to batched PowerShell bounded reader for unmatched items
         }
-      } catch {
-        // Fall through to PowerShell bounded reader for all items
-      }
+      });
     }
 
     const fastReadable = [];
@@ -1379,8 +1414,88 @@ export async function readBoundedJsonlBatch(
     remaining.push(...pendingIndices);
   }
 
-  if (remaining.length > 0) {
-    await runWithConcurrency(remaining, Math.max(1, isWindows ? 2 : concurrency), async (entry) => {
+  // When multiple Windows files remain (e.g. >maxFullReadBytes or EBUSY), read ALL of them in
+  // ONE single PowerShell startup instead of spawning N separate 1.3s PowerShell processes.
+  let unresolved = remaining;
+  if (isWindows && remaining.length > 1 && typeof execFn === "function") {
+    try {
+      const specs = remaining.map((entry, k) => {
+        const esc = String(entry.path).replace(/'/g, "''");
+        return `@('${esc}',${entry.headLimit},${entry.limit},${k})`;
+      });
+      const psBatchScript = [
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
+        `$items = @(${specs.join(",")});`,
+        "foreach ($it in $items) {",
+        "  $p = $it[0]; $head = [int64]$it[1]; $tail = [int64]$it[2]; $k = $it[3];",
+        "  [Console]::Out.Write(\"`n__HERDR_BATCH_START_$k`__`n\");",
+        "  try {",
+        "    $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite);",
+        "    try {",
+        "      if ($head -gt 0 -and $fs.Length -gt ($head + $tail)) {",
+        "        $hn = [int]$head; $hb = New-Object byte[] $hn; $hr = 0;",
+        "        while ($hr -lt $hn) { $c = $fs.Read($hb, $hr, $hn - $hr); if ($c -le 0) { break }; $hr += $c };",
+        "        if ($hr -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($hb, 0, $hr)) };",
+        "        [Console]::Out.Write(\"`n__HERDR_JSONL_BOUNDARY__`n\");",
+        "        $s = [Math]::Max([int64]0, $fs.Length - $tail); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin);",
+        "        $tn = [int]($fs.Length - $s);",
+        "        if ($tn -gt 0) { $tb = New-Object byte[] $tn; $tr = 0; while ($tr -lt $tn) { $c = $fs.Read($tb, $tr, $tn - $tr); if ($c -le 0) { break }; $tr += $c }; if ($tr -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($tb, 0, $tr)) } }",
+        "      } else {",
+        "        $s = if ($head -gt 0) { [int64]0 } else { [Math]::Max([int64]0, $fs.Length - $tail) };",
+        "        if ($s -gt 0) { $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin) };",
+        "        $n = [int]($fs.Length - $s);",
+        "        if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $c = $fs.Read($b, $r, $n - $r); if ($c -le 0) { break }; $r += $c }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } }",
+        "      }",
+        "    } finally { $fs.Dispose() }",
+        "  } catch {}",
+        "  [Console]::Out.Write(\"`n__HERDR_BATCH_END_$k`__`n\");",
+        "}",
+      ].join(" ");
+      const psRes = await execFn("powershell", ["-NoProfile", "-Command", psBatchScript], {
+        timeout: Math.max(WINDOWS_POWERSHELL_TAIL_TIMEOUT_MS, 9_000),
+      });
+      const out = psRes?.code === 0 ? String(psRes.stdout || "") : "";
+      if (out && out.includes("__HERDR_BATCH_START_")) {
+        const nextUnresolved = [];
+        for (let k = 0; k < remaining.length; k += 1) {
+          const entry = remaining[k];
+          const startRe = new RegExp(`(?:^|\\r?\\n)__HERDR_BATCH_START_${k}__\\r?\\n`);
+          const endRe = new RegExp(`\\r?\\n__HERDR_BATCH_END_${k}__(?:\\r?\\n|$)`);
+          const sm = startRe.exec(out);
+          if (!sm) {
+            nextUnresolved.push(entry);
+            continue;
+          }
+          const bodyStart = sm.index + sm[0].length;
+          const em = endRe.exec(out.slice(bodyStart));
+          if (!em) {
+            nextUnresolved.push(entry);
+            continue;
+          }
+          let combined = out.slice(bodyStart, bodyStart + em.index);
+          let rawSlice = combined;
+          if (combined && entry.headLimit > 0) {
+            const parts = splitHeadTailBoundary(combined);
+            if (parts) {
+              const headClean = trimPartialHeadChunk(parts.headPart);
+              const tailClean = trimPartialTailChunk(parts.tailPart);
+              rawSlice = headClean && tailClean ? `${headClean}\n${tailClean}` : (headClean || tailClean);
+            }
+          } else if (rawSlice && rawSlice.length >= entry.limit) {
+            const nlIdx = rawSlice.indexOf("\n");
+            if (nlIdx >= 0) rawSlice = rawSlice.slice(nlIdx + 1);
+          }
+          results[entry.idx] = { path: entry.path, sigKey: entry.noStatKey, rawSlice, fromCache: false, cached: null };
+        }
+        unresolved = nextUnresolved;
+      }
+    } catch {
+      unresolved = remaining;
+    }
+  }
+
+  if (unresolved.length > 0) {
+    await runWithConcurrency(unresolved, Math.max(1, isWindows ? 2 : concurrency), async (entry) => {
       const res = await readBoundedJsonlTail(entry.path, {
         fsApi,
         execFn,
@@ -1509,13 +1624,69 @@ export function serviceMentionedInTranscript(service, transcript, isWindows = fa
   return false;
 }
 
+/**
+ * Extract bounded directory path hints from agent command transcripts (`cd <dir>`, `git -C <dir>`,
+ * `--cwd[= ]<dir>`, and explicit `.../worktrees/<name>` or `.../.worktrees/<name>` paths) so
+ * worktrees created or launched by the agent (e.g. via `hc` tabs or shell commands) are seeded
+ * directly into git-root discovery without leaking unrelated workspace siblings.
+ */
+export function extractTranscriptDirectoryHints(
+  transcript,
+  { baseDir = "", homeDir = "", isWindows = false, maxHints = 48 } = {},
+) {
+  if (typeof transcript !== "string" || !transcript.trim()) return [];
+  const cap = Math.max(1, Math.min(128, Number(maxHints) || 48));
+  const raw = stripAnsiEscapes(transcript);
+  const out = [];
+  const seen = new Set();
+
+  const pushHint = (candidate) => {
+    if (out.length >= cap) return;
+    let clean = String(candidate || "").trim().replace(/^["'`]+|["'`.,;:)]+$/g, "");
+    if (!clean || clean.length < 2 || clean.includes("$") || clean.includes("*")) return;
+    const resolved = resolveNormalizedPath(baseDir, clean, homeDir, isWindows);
+    if (!resolved) return;
+    const cmp = normCmpStr(resolved, isWindows);
+    if (!cmp || seen.has(cmp)) return;
+    seen.add(cmp);
+    out.push(resolved);
+  };
+
+  // 1. Explicit `cd <dir>`, `git -C <dir>`, and `--cwd[= ]<dir>` command flags
+  const flagRe = /(?:^|[\s;&|()])(?:cd(?:\s+\/d)?|git\s+-C|--cwd(?:=|\s+))\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'`;&|()]+))/gi;
+  let m;
+  while ((m = flagRe.exec(raw)) !== null) {
+    pushHint(m[1] || m[2] || m[3] || "");
+    if (out.length >= cap) return out;
+  }
+
+  // 2. Explicit absolute or relative `worktrees/<name>` / `.worktrees/<name>` paths
+  const wtPathRe = /(?:[A-Za-z]:[\\/]|\/|~\/|\.\.?[\\/])?[^\s"'`<>|;()]*?[\\/]\.?worktrees[\\/][A-Za-z0-9._-]+/gi;
+  while ((m = wtPathRe.exec(raw)) !== null) {
+    pushHint(m[0]);
+    if (out.length >= cap) return out;
+  }
+
+  return out;
+}
+
 function worktreeMentionedWithPathCue(wt, mainRepoRoot, transcript, isWindows = false) {
   if (!wt?.root || !transcript) return false;
   const rawTr = String(transcript).replace(/\\/g, "/");
   const tr = isWindows ? rawTr.toLowerCase() : rawTr;
   const normRoot = normPathStr(wt.root);
   const cmpRoot = isWindows ? normRoot.toLowerCase() : normRoot;
-  if (cmpRoot && tr.includes(`${cmpRoot}/`)) return true;
+  if (cmpRoot && includesBoundedToken(tr, cmpRoot, { allowSlashAfter: true })) return true;
+
+  const rootParts = cmpRoot.split("/").filter(Boolean);
+  if (rootParts.length >= 2) {
+    const parentSeg = rootParts[rootParts.length - 2];
+    const leafSeg = rootParts[rootParts.length - 1];
+    if (parentSeg && leafSeg && !/^[a-z]:$/i.test(parentSeg)) {
+      const parentAndLeaf = `${parentSeg}/${leafSeg}`;
+      if (includesBoundedToken(tr, parentAndLeaf, { allowSlashAfter: true })) return true;
+    }
+  }
 
   const normMain = normPathStr(mainRepoRoot);
   const cmpMain = isWindows ? normMain.toLowerCase() : normMain;
@@ -1903,6 +2074,7 @@ export function selectSnapshotCandidateRepos(
     workspaceRoot = "",
     paneCwds = [],
     sessionRepos = [],
+    editedPaths = [],
     activeWorktreeRoots = null,
     shadowedMainRoots = null,
     isWindows = false,
@@ -1914,6 +2086,7 @@ export function selectSnapshotCandidateRepos(
 
   const cmpWs = workspaceRoot ? normCmpStr(workspaceRoot, isWindows) : "";
   const normCwds = (Array.isArray(paneCwds) ? paneCwds : []).map((c) => normPathStr(c)).filter(Boolean);
+  const normEdited = (Array.isArray(editedPaths) ? editedPaths : []).map((p) => normPathStr(p)).filter(Boolean);
   const sessionRepoSet = new Set(
     (Array.isArray(sessionRepos) ? sessionRepos : []).map((r) => normCmpStr(r, isWindows)).filter(Boolean),
   );
@@ -1951,13 +2124,14 @@ export function selectSnapshotCandidateRepos(
 
     const inActiveWorktree = activeWtSet.has(cmpRoot);
     const inWorkspaceRoot = Boolean(cmpWs && cmpRoot === cmpWs);
+    const hasEditedPath = normEdited.length > 0 && normEdited.some((p) => isSameOrChildPath(p, normRoot, isWindows));
     const inPaneCwd = normCwds.some((c) => isSameOrChildPath(c, normRoot, isWindows));
     const inSessionRepos = sessionRepoSet.has(cmpRoot);
     const inSmallContainer = Boolean(includeSmallWorkspaceChildren && !s.isSibling);
 
-    if (inActiveWorktree || inWorkspaceRoot || inPaneCwd || inSessionRepos || inSmallContainer) {
+    if (inActiveWorktree || inWorkspaceRoot || hasEditedPath || inPaneCwd || inSessionRepos || inSmallContainer) {
       const hasKnownChanges = Boolean((Number(s.workingCount) || 0) > 0 || (Number(s.aheadCount) || 0) > 0);
-      const rank = (inActiveWorktree || inWorkspaceRoot)
+      const rank = (inActiveWorktree || inWorkspaceRoot || hasEditedPath)
         ? 0
         : inPaneCwd
           ? 1

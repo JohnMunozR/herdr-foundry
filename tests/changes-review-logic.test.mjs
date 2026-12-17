@@ -3558,8 +3558,11 @@ describe("changes-review review-logic", () => {
     assert.ok(unbaselinedIdx > 0);
     const unbaselinedWindow = mainSrc.slice(Math.max(0, unbaselinedIdx - 420), unbaselinedIdx);
     assert.equal(unbaselinedWindow.includes("changedFileMatchedTranscript\n"), false);
-    // Deep Java/Spring Boot paths require findLocalGitRoot depth >= 16 and git worktree fallback on anomaly
-    assert.match(mainSrc, /findLocalGitRoot\(dir,\s*16\)/);
+    // Deep Java/Spring Boot paths require findLocalGitRoot depth >= 16, readTextFile workspace fallback, and git worktree fallback
+    assert.match(mainSrc, /findLocalGitRoot\(dir,\s*16\b/);
+    assert.match(mainSrc, /WORKSPACE_FS/);
+    assert.match(mainSrc, /extractTranscriptDirectoryHints\(/);
+    assert.match(mainSrc, /fsPromisesWorksInWorkspace/);
     assert.match(mainSrc, /review\.worktreeLocalFallback/);
     assert.match(mainSrc, /"worktree",\s*"list",\s*"--porcelain"/);
     assert.match(mainSrc, /readBoundedJsonlBatch\(batchItems,\s*\{[\s\S]*?execFn:\s*boundedExec/);

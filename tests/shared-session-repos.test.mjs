@@ -9,9 +9,12 @@ import {
   selectRelevantDeferredRepos,
   resolveSessionWorktreeBindings,
   readLocalLinkedWorktrees,
+  inspectLocalGitWorktreeMeta,
+  readLocalGitHeadBranch,
   normalizeTranscriptForMatching,
   resolveNormalizedPath,
   extractWorktreeAddTargetsFromTranscript,
+  extractTranscriptDirectoryHints,
   extractSessionSignalsFromJsonl,
   DEFAULT_JSONL_HEAD_BYTES,
   sliceBoundedHeadAndTailText,
@@ -657,12 +660,34 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     const fakeExec = async (cmd, args, opts) => {
       execCalls.push({ cmd, args, opts });
       if (cmd === "cmd") {
+        // Must use quote-free `cmd /c dir /-c /a-d <dir>` (never nested quotes in `for %I in ("...")`)
+        assert.equal(args[0], "/c");
+        assert.equal(args[1], "dir");
+        assert.equal(args[2], "/-c");
+        assert.equal(args[3], "/a-d");
+        const dirArg = String(args[4] || "").toLowerCase();
+        if (dirArg.endsWith("\\subagents")) {
+          // Localized Spanish Windows `dir /-c /a-d` output (`p. m.`)
+          return {
+            code: 0,
+            stdout: [
+              " El volumen de la unidad C es Windows",
+              ` Directorio de ${args[4]}`,
+              "",
+              `17/12/2026  06:15 p. m.            ${Buffer.byteLength(sub1Content)} agent-1.jsonl`,
+              `17/12/2026  06:16 p. m.          20000000 agent-huge.jsonl`,
+              "               2 archivos     20000200 bytes",
+            ].join("\r\n"),
+          };
+        }
+        // English Windows `dir /-c /a-d` output
         return {
           code: 0,
           stdout: [
-            `${Buffer.byteLength(parentContent)}|C:\\Users\\dev\\.claude\\projects\\g66\\sess-parent.jsonl`,
-            `${Buffer.byteLength(sub1Content)}|C:\\Users\\dev\\.claude\\projects\\g66\\sess-parent\\subagents\\agent-1.jsonl`,
-            `${20_000_000}|C:\\Users\\dev\\.claude\\projects\\g66\\sess-parent\\subagents\\agent-huge.jsonl`,
+            ` Directory of ${args[4]}`,
+            "",
+            `12/17/2026  06:15 PM            ${Buffer.byteLength(parentContent)} sess-parent.jsonl`,
+            "               1 File(s)     250000 bytes",
           ].join("\r\n"),
         };
       }
@@ -695,8 +720,8 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     );
 
     assert.equal(batch.length, 3);
-    // Exactly 1 fast `cmd` call + 1 `powershell` call (ONLY for the >8MB file, 0 PowerShell for <=8MB files!)
-    assert.equal(execCalls.filter((c) => c.cmd === "cmd").length, 1);
+    // 1 fast `cmd /c dir` per unique parent directory (2 dirs) + 1 `powershell` call (ONLY for >8MB file!)
+    assert.equal(execCalls.filter((c) => c.cmd === "cmd").length, 2);
     assert.equal(execCalls.filter((c) => c.cmd === "powershell").length, 1);
     assert.deepEqual(readFileCalls.sort(), [parentPath, sub1Path].sort());
 
@@ -721,7 +746,7 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
       { fsApi: quickJsFs, execFn: fakeExec, isWindows: true, nowMs: 20_500, noStatTtlMs: 4000, cache },
     );
     assert.equal(cachedBatch.every((r) => r.fromCache), true);
-    assert.equal(execCalls.length, 2);
+    assert.equal(execCalls.length, 3);
 
     // Pure helper sanity: sliceBoundedHeadAndTailText preserves both ends
     const sliced = sliceBoundedHeadAndTailText("line1\n" + "a".repeat(500) + "\nlineEnd\n", 32, 32);
@@ -772,5 +797,129 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
       { path: "../worktrees/ms-transaction-dev-4685", gitCwd: "C:/Dev/Global66/ms-transaction" },
       { path: "../worktrees/ms-wallet-dev-4685", gitCwd: "C:/Dev/Global66/ms-wallet" },
     ]);
+  });
+
+  test("regression: main chat on root container (C:/Dev/Global66) detects external worktrees via readTextFile fallback, hc/cd directory hints, batched PowerShell, and editedPaths promotion", async () => {
+    const wsRoot = "C:/Dev/Global66";
+    const mainTx = "C:/Dev/Global66/ms-transaction";
+    const mainWallet = "C:/Dev/Global66/ms-wallet";
+    const wtTx = "C:/Dev/Global66/worktrees/ms-transaction-dev-4685";
+    const wtWallet = "C:/Dev/Global66/worktrees/ms-wallet-dev-4685";
+
+    // 1. Simulate workspace outside `~` where `fs/promises` is denied, but `readTextFile`-backed adapter works
+    const readTextFileFiles = new Map([
+      [`${wtTx}/.git`, `gitdir: ${mainTx}/.git/worktrees/ms-transaction-dev-4685\n`],
+      [`${mainTx}/.git/worktrees/ms-transaction-dev-4685/HEAD`, "ref: refs/heads/nmunoz/dev/BMB-4685\n"],
+      [`${wtWallet}/.git`, `gitdir: ${mainWallet}/.git/worktrees/ms-wallet-dev-4685\n`],
+      [`${mainWallet}/.git/worktrees/ms-wallet-dev-4685/HEAD`, "ref: refs/heads/nmunoz/dev/BMB-4685\n"],
+    ]);
+    const workspaceFs = {
+      readdir: async () => { throw new Error("EACCES: outside home directory"); },
+      readFile: async (p) => {
+        const key = String(p).replace(/\\/g, "/");
+        if (readTextFileFiles.has(key)) return readTextFileFiles.get(key);
+        throw new Error("ENOENT");
+      },
+    };
+    const diagDenied = {};
+    const localWts = await readLocalLinkedWorktrees(mainTx, workspaceFs, diagDenied);
+    assert.equal(localWts.length, 0);
+    assert.equal(diagDenied.readdirFailed, true, "must flag readdirFailed when fs/promises is denied outside ~");
+
+    const metaTx = await inspectLocalGitWorktreeMeta(wtTx, workspaceFs);
+    assert.equal(metaTx.isWorktree, true);
+    assert.equal(metaTx.mainRepoRoot, mainTx);
+    assert.equal(await readLocalGitHeadBranch(wtTx, workspaceFs), "nmunoz/dev/BMB-4685");
+
+    // 2. Transcript directory hints & trailing-slash-free path cues (`hc --cwd` and `cd`)
+    const transcript = [
+      'hc tab new --cwd "C:\\Dev\\Global66\\worktrees\\ms-transaction-dev-4685" -- mvn spring-boot:run',
+      "cd C:\\Dev\\Global66\\worktrees\\ms-wallet-dev-4685 && git status",
+      "cd $DYNAMIC_DIR && echo ok",
+    ].join("\n");
+    const hints = extractTranscriptDirectoryHints(transcript, { baseDir: wsRoot, isWindows: true });
+    assert.deepEqual(hints.sort(), [wtTx, wtWallet].sort());
+
+    // 3. Binding from root container chat resolves BOTH worktrees and shadows BOTH main checkouts
+    const linkedByMain = new Map([
+      [normCmpStr(mainTx, true), [{ root: wtTx, name: "ms-transaction-dev-4685", mainRepoRoot: mainTx, branch: "nmunoz/dev/BMB-4685" }]],
+      [normCmpStr(mainWallet, true), [{ root: wtWallet, name: "ms-wallet-dev-4685", mainRepoRoot: mainWallet, branch: "nmunoz/dev/BMB-4685" }]],
+    ]);
+    const bound = resolveSessionWorktreeBindings({
+      workspaceRoot: wsRoot,
+      paneCwds: [wsRoot],
+      transcript,
+      editedPaths: [],
+      linkedWorktreesByMain: linkedByMain,
+      workspaceWorktreeMeta: { isWorktree: false, mainRepoRoot: wsRoot },
+      isWindows: true,
+    });
+    assert.equal(bound.activeWorktreeRoots.has(normCmpStr(wtTx, true)), true);
+    assert.equal(bound.activeWorktreeRoots.has(normCmpStr(wtWallet, true)), true);
+    assert.equal(bound.shadowedMainRoots.has(normCmpStr(mainTx, true)), true);
+    assert.equal(bound.shadowedMainRoots.has(normCmpStr(mainWallet, true)), true);
+
+    // 4. Container workspace with 89 repos (> smallWorkspaceCap): editedPaths + activeWorktrees go straight to corePrimary
+    const manyCandidates = [
+      { id: "ms-transaction", name: "ms-transaction", root: mainTx, isSibling: false },
+      { id: "ms-wallet", name: "ms-wallet", root: mainWallet, isSibling: false },
+      { id: "worktrees/ms-transaction-dev-4685", name: "ms-transaction-dev-4685", root: wtTx, isSibling: false, isWorktree: true, mainRepoRoot: mainTx },
+      { id: "worktrees/ms-wallet-dev-4685", name: "ms-wallet-dev-4685", root: wtWallet, isSibling: false, isWorktree: true, mainRepoRoot: mainWallet },
+      { id: "ms-direct-edit", name: "ms-direct-edit", root: "C:/Dev/Global66/ms-direct-edit", isSibling: false },
+    ];
+    for (let i = 0; i < 84; i += 1) {
+      manyCandidates.push({ id: `svc-${i}`, name: `svc-${i}`, root: `C:/Dev/Global66/svc-${i}`, isSibling: false });
+    }
+    const sel = selectSnapshotCandidateRepos(manyCandidates, {
+      workspaceRoot: wsRoot,
+      paneCwds: [wsRoot],
+      sessionRepos: [],
+      editedPaths: ["C:/Dev/Global66/ms-direct-edit/src/App.java"],
+      activeWorktreeRoots: bound.activeWorktreeRoots,
+      shadowedMainRoots: bound.shadowedMainRoots,
+      isWindows: true,
+    });
+    assert.deepEqual(
+      sel.corePrimary.map((s) => s.root).sort(),
+      ["C:/Dev/Global66/ms-direct-edit", wtTx, wtWallet].sort(),
+      "edited repo and both active worktrees must be promoted to corePrimary even in an 89-repo container",
+    );
+    assert.equal(sel.primary.some((s) => s.root === mainTx || s.root === mainWallet), false, "shadowed main repos must stay excluded");
+
+    // 5. Multiple Windows fallback files batch into ONE single PowerShell call (never N separate spawns)
+    let psSpawns = 0;
+    const multiHugeExec = async (cmd) => {
+      if (cmd === "cmd") return { code: 1, stdout: "" };
+      if (cmd === "powershell") {
+        psSpawns += 1;
+        return {
+          code: 0,
+          stdout: [
+            "__HERDR_BATCH_START_0__",
+            JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Edit", input: { file_path: `${wtTx}/A.java` } }] } }),
+            "__HERDR_BATCH_END_0__",
+            "__HERDR_BATCH_START_1__",
+            JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Edit", input: { file_path: `${wtWallet}/B.java` } }] } }),
+            "__HERDR_BATCH_END_1__",
+          ].join("\r\n"),
+        };
+      }
+      return { code: 1, stdout: "" };
+    };
+    const multiBatch = await readBoundedJsonlBatch(
+      [
+        { path: "C:/Users/dev/.claude/projects/g66/a.jsonl", tailBytes: 4096, headBytes: 4096 },
+        { path: "C:/Users/dev/.claude/projects/g66/b.jsonl", tailBytes: 4096, headBytes: 0 },
+      ],
+      {
+        fsApi: { readFile: async () => { throw new Error("EBUSY"); } },
+        execFn: multiHugeExec,
+        isWindows: true,
+        nowMs: 50_000,
+      },
+    );
+    assert.equal(psSpawns, 1, "multiple Windows fallback JSONLs must execute in ONE batched PowerShell call");
+    assert.deepEqual(extractSessionSignalsFromJsonl(multiBatch[0].rawSlice, { isWindows: true }).editedPaths, [`${wtTx}/A.java`]);
+    assert.deepEqual(extractSessionSignalsFromJsonl(multiBatch[1].rawSlice, { isWindows: true }).editedPaths, [`${wtWallet}/B.java`]);
   });
 });
