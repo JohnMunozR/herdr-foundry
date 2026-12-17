@@ -98,6 +98,7 @@ import {
   resolveActiveModelState,
   resolveMainStackTarget,
   segmentChatMarkdown,
+  shouldAutoFocusComposer,
   shouldMarkAgentSeen,
   stripSubmitNewline,
   summarizeSessionUsage,
@@ -423,6 +424,7 @@ export default class AgentChat extends View {
     this.watchedDir = null;
     this.watchDebounceTask = null;
     this.pendingSwitchTask = null;
+    this.composerFocusTask = null;
     this.resizeTask = null;
     this.scrollFollowUpTask = null;
     this.refreshFollowUpTask = null;
@@ -447,6 +449,7 @@ export default class AgentChat extends View {
     try { this.breathTask?.cancel(); } catch {}
     try { this.watchDebounceTask?.cancel(); } catch {}
     try { this.pendingSwitchTask?.cancel(); } catch {}
+    try { this.composerFocusTask?.cancel(); } catch {}
     try { this.pendingSeenTask?.cancel(); } catch {}
     try { this.resizeTask?.cancel(); } catch {}
     try { this.scrollCheckTask?.cancel(); } catch {}
@@ -455,6 +458,7 @@ export default class AgentChat extends View {
     try { this.copiedResetTask?.cancel(); } catch {}
     try { this.pasteCaretTask?.cancel(); } catch {}
     this.hoveredCheckpointId = null;
+    this.composerFocusTask = null;
     this.pasteCaretTask = null;
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
@@ -818,6 +822,47 @@ export default class AgentChat extends View {
     this.syncSlashState();
   }
 
+  cancelPendingComposerFocus() {
+    try { this.composerFocusTask?.cancel?.(); } catch {}
+    this.composerFocusTask = null;
+  }
+
+  tryFocusComposer(expectedKey = null) {
+    if (expectedKey !== null && expectedKey !== this.activeAgentKey) return false;
+    const ok = shouldAutoFocusComposer({
+      closed: this.closed,
+      isChatVisible: isMainChatVisible(),
+      hasAgent: Boolean(this.activeAgent),
+      windowState: safeWindowState(),
+      isChecking: safeIsChecking(),
+      hasQuickMenu: Boolean(this.activeQuickMenu),
+    });
+    if (!ok) return false;
+    try {
+      this.composer?.focus?.();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  focusComposerOnSwitch(expectedKey, cx) {
+    this.cancelPendingComposerFocus();
+    if (!this.tryFocusComposer(expectedKey)) return;
+    if (!cx?.timer?.after) return;
+    // Follow-up beat so a freshly mounted Textarea or async native pane.focus
+    // from keyboard tab/agent shortcuts cannot leave focus stranded on the
+    // hidden terminal behind #main-chat.
+    this.composerFocusTask = cx.timer.after(48, (retryCx) => {
+      this.composerFocusTask = null;
+      if (expectedKey !== null && expectedKey !== this.activeAgentKey) return;
+      if (this.composer?.is_focused?.()) return;
+      if (this.tryFocusComposer(expectedKey)) {
+        retryCx.notify();
+      }
+    });
+  }
+
   scheduleAgentSwitch(agent, tabId, spaceFolder, cx, spaceMachine = null) {
     const nextKey = buildChatDraftKey(tabId, agent?.address);
     if (nextKey === this.activeAgentKey) return;
@@ -830,6 +875,7 @@ export default class AgentChat extends View {
     this.activeSpaceFolder = spaceFolder || "";
     this.activeSpaceMachine = spaceMachine || null;
     this.refreshGate.bumpEpoch();
+    this.cancelPendingComposerFocus();
     try { this.pendingSwitchTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
@@ -866,6 +912,7 @@ export default class AgentChat extends View {
         this.rebuildVisibleRows();
       }
       this.stopWatcher();
+      this.focusComposerOnSwitch(this.activeAgentKey, cx);
       cx.notify();
       if (this.activeAgent) {
         cx.spawn((sCx) =>
@@ -1669,6 +1716,7 @@ export default class AgentChat extends View {
   switchToTerminal(cx) {
     const { activeTab } = this.resolveCurrentContext();
     if (!activeTab?.id) return;
+    this.cancelPendingComposerFocus();
     const next = toggleTabChatMode(safeSharedObj(CHAT_VIEW_KEY), activeTab.id, "main-chat");
     setShared(CHAT_VIEW_KEY, next);
     run("layout.select", { stack: "main-stack", child: "main-terminal" });
@@ -5086,6 +5134,7 @@ export default class AgentChat extends View {
     if (!isMainChatVisible()) {
       this.wasVisible = false;
       this.cancelPendingSeenTask();
+      this.cancelPendingComposerFocus();
       return div().size_full();
     }
 
@@ -5110,8 +5159,12 @@ export default class AgentChat extends View {
       this.scheduleAgentSwitch(agent, activeTab?.id || null, space?.folder || "", cx, space?.machine || null);
       this.scheduleMarkAgentSeen(agent, terminal, cx);
       if (becameVisible && agent && prevKey === this.activeAgentKey && !this.pendingSwitchTask) {
+        const targetKey = this.activeAgentKey;
         this.pendingSwitchTask = cx.timer.after(0, (cx) => {
           this.pendingSwitchTask = null;
+          this.activeAgent = agent;
+          this.focusComposerOnSwitch(targetKey, cx);
+          cx.notify();
           cx.spawn((sCx) =>
             this.loadModelCatalog(agent, space?.folder || "", sCx, {
               machine: space?.machine || null,

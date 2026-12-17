@@ -2330,6 +2330,29 @@ export function shouldMarkAgentSeen({
 }
 
 /**
+ * Decide whether the agent-chat composer should automatically receive keyboard
+ * focus after a chat switch or when `#main-chat` transitions to visible.
+ */
+export function shouldAutoFocusComposer({
+  closed = false,
+  isChatVisible = false,
+  hasAgent = false,
+  windowState = null,
+  isChecking = false,
+  hasQuickMenu = false,
+} = {}) {
+  if (closed || !isChatVisible || !hasAgent || isChecking || hasQuickMenu) {
+    return false;
+  }
+  if (windowState && typeof windowState === "object") {
+    if (windowState.active === false || windowState.visible === false) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Plan the `herdr.seen=<turn>` label update from terminal metadata.
  * Never fabricates `turn + 1` and fetches via `hc get` when `turn` is absent
  * or when pre-fetch terminal metadata appears stale (`seenTurn >= turn`).

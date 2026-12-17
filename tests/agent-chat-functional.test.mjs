@@ -1841,4 +1841,81 @@ describe("AgentChat end-to-end functional flows", () => {
 
     view.close();
   });
+
+  it("auto-focuses composer when switching between chats or returning from terminal, including after native pane.focus steals focus", async () => {
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+
+    let focusCalls = 0;
+    const origFocus = view.composer.focus.bind(view.composer);
+    view.composer.focus = () => {
+      focusCalls += 1;
+      origFocus();
+    };
+
+    // 1. Initial render of Chat A focuses composer immediately
+    assert.equal(view.composer.is_focused(), false);
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.is_focused(), true, "composer should focus on initial chat mount");
+    const callsAfterInit = focusCalls;
+
+    // Type a draft in Chat A with caret in the middle
+    view.composer._userType("Draft for chat A", cx, { start: 5, end: 5 });
+
+    // 2. Switch to Chat B (simulating keyboard shortcut where focus was lost to hidden terminal pane)
+    view.composer.blur();
+    assert.equal(view.composer.is_focused(), false);
+    setWorld({ activeTabId: "tb-b", mainStackActive: "main-chat" });
+    view.render(cx);
+    // Run only the 0ms pendingSwitchTask first
+    await cx.flush({ maxAfterMs: 0 });
+    assert.equal(view.composer.is_focused(), true, "switching to Chat B must focus composer immediately");
+    assert.equal(view.composer.value(), "", "Chat B starts with its own isolated empty draft");
+
+    // 3. Simulate Herdr native pane.focus stealing focus back before the 48ms follow-up beat
+    view.composer.blur();
+    assert.equal(view.composer.is_focused(), false);
+    await cx.flush({ maxAfterMs: 60 });
+    assert.equal(view.composer.is_focused(), true, "48ms follow-up beat must reclaim composer focus if stolen by native pane.focus");
+
+    // 4. Switch back to Chat A: focuses composer AND preserves Chat A's draft & caret
+    view.composer.blur();
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.is_focused(), true);
+    assert.equal(view.composer.value(), "Draft for chat A");
+    assert.deepEqual(view.composer.selected_range(), { start: 5, end: 5 });
+    assert.ok(focusCalls > callsAfterInit);
+
+    // 5. Returning to the SAME chat from Terminal mode (becameVisible: false -> true) focuses composer
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-terminal" });
+    view.render(cx);
+    view.composer.blur();
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.is_focused(), true, "returning from terminal to chat must focus composer");
+
+    // 6. When window is inactive, switching chats must NOT steal focus
+    mockState.windowInfo = { platform: "linux", active: false, visible: true };
+    view.composer.blur();
+    setWorld({ activeTabId: "tb-b", mainStackActive: "main-chat" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.is_focused(), false, "inactive window must not auto-focus composer");
+
+    // 7. When a quick menu is open, do not steal focus from the menu
+    mockState.windowInfo = { platform: "linux", active: true, visible: true };
+    view.composer.blur();
+    view.activeQuickMenu = "model";
+    assert.equal(view.tryFocusComposer(view.activeAgentKey), false);
+    assert.equal(view.composer.is_focused(), false);
+
+    view.close();
+  });
 });

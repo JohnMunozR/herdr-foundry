@@ -70,6 +70,7 @@ import {
   removeAttachedPath,
   resolveActiveModelState,
   segmentChatMarkdown,
+  shouldAutoFocusComposer,
   shouldMarkAgentSeen,
   splitCodePillLines,
   stripSubmitNewline,
@@ -2402,4 +2403,50 @@ test("always-visible chat scrollbar metrics, prompt checkpoints, and hover popov
   assert.equal(computeCheckpointPopoverTop(10, 400, 108), 8);
   assert.equal(computeCheckpointPopoverTop(395, 400, 108), 284);
   assert.equal(computeCheckpointPopoverTop(200, 400, 108), 146);
+});
+
+test("shouldAutoFocusComposer only permits focus when chat is visible, active, has an agent, and no quick menu is open", () => {
+  assert.equal(
+    shouldAutoFocusComposer({
+      closed: false,
+      isChatVisible: true,
+      hasAgent: true,
+      windowState: { active: true, visible: true },
+      isChecking: false,
+      hasQuickMenu: false,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ isChatVisible: true, hasAgent: true, windowState: null }),
+    true,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ closed: true, isChatVisible: true, hasAgent: true }),
+    false,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ isChatVisible: false, hasAgent: true }),
+    false,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ isChatVisible: true, hasAgent: false }),
+    false,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ isChatVisible: true, hasAgent: true, isChecking: true }),
+    false,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ isChatVisible: true, hasAgent: true, hasQuickMenu: true }),
+    false,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ isChatVisible: true, hasAgent: true, windowState: { active: false, visible: true } }),
+    false,
+  );
+  assert.equal(
+    shouldAutoFocusComposer({ isChatVisible: true, hasAgent: true, windowState: { active: true, visible: false } }),
+    false,
+  );
 });
