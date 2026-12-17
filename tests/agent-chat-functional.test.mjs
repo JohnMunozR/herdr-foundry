@@ -187,6 +187,7 @@ moduleApi.registerHooks({
               _id: null,
               _children: [],
               _handlers: {},
+              _styles: {},
             };
             const proxy = new Proxy(el, {
               get(target, prop) {
@@ -198,7 +199,10 @@ moduleApi.registerHooks({
                 if (prop === "when_some") return (val, fn) => { if (val != null && typeof fn === "function") fn(proxy, val); return proxy; };
                 if (prop === "hover") return (fn) => { if (typeof fn === "function") fn(makeEl("style")); return proxy; };
                 if (prop === "bg" || prop === "border_color" || prop === "text_color") {
-                  return (c) => { assertGpuiColor(prop, c); return proxy; };
+                  return (c) => { assertGpuiColor(prop, c); target._styles[prop] = c; return proxy; };
+                }
+                if (prop === "pl" || prop === "pr" || prop === "px" || prop === "max_w") {
+                  return (v) => { target._styles[prop] = v; return proxy; };
                 }
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
                 if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
@@ -2317,10 +2321,17 @@ describe("AgentChat end-to-end functional flows", () => {
     await view.sendComposerMessage(cx);
     assert.equal(sentPayloads.length, 0);
 
-    // 3. Rendered queue card displays English labels: Send now, Edit, Delete
+    // 3. Rendered queue card displays English labels: Send now, Edit, Delete, and matches composer width exactly
+    view.contentWidth = 1280;
     const queueTree = view.render(cx);
+    const wrap = findById(queueTree, "agent-chat-queue-wrap");
     const card = findById(queueTree, "agent-chat-queue-card");
+    assert.ok(wrap, "queued messages wrapper must render");
     assert.ok(card, "queued messages card must render above composer");
+    const expectedPad = view.columnPad();
+    assert.equal(wrap._styles.pl, expectedPad, "queue wrapper pl must match composer columnPad()");
+    assert.equal(wrap._styles.pr, expectedPad, "queue wrapper pr must match composer columnPad()");
+    assert.equal(card._styles.max_w, undefined, "queue card must not override composer column width with fixed max_w");
     const cardText = collectText(card).join(" ");
     assert.match(cardText, /2 queued messages/);
     assert.match(cardText, /Follow-up step one/);

@@ -5276,23 +5276,24 @@ export default class AgentChat extends View {
 
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
+    const pad = this.columnPad();
     const headerLabel = items.length === 1 ? "Queued message" : `${items.length} queued messages`;
     const sendNowBg = withHexAlpha(p.signalRed, "24");
     const sendNowBorder = withHexAlpha(p.signalRed, "6b");
     const deleteHoverBg = withHexAlpha(p.signalRed, "1f");
 
     return div()
+      .id("agent-chat-queue-wrap")
       .w_full()
-      .flex_none()
-      .px(20)
+      .pl(pad)
+      .pr(pad)
       .pt(6)
-      .pb(2)
+      .pb(6)
+      .flex_none()
       .child(
         v_flex()
           .id("agent-chat-queue-card")
           .w_full()
-          .max_w(860)
-          .mx_auto()
           .rounded(RADIUS_MD)
           .bg(p.surface)
           .border_1()
