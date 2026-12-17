@@ -943,6 +943,35 @@ export const DEFAULT_JSONL_HEAD_BYTES = 131_072;
 export const DEFAULT_JSONL_MAX_FULL_READ_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_JSONL_NOSTAT_TTL_MS = 4000;
 const JSONL_HEAD_TAIL_BOUNDARY = "\n__HERDR_JSONL_BOUNDARY__\n";
+const JSONL_HEAD_TAIL_BOUNDARY_RE = /\r?\n__HERDR_JSONL_BOUNDARY__\r?\n/;
+const WINDOWS_POWERSHELL_TAIL_TIMEOUT_MS = 12_000;
+const WINDOWS_CMD_SIZE_PROBE_TIMEOUT_MS = 2_500;
+const UNSAFE_CMD_PATH_RE = /["&|<>^%\r\n]/;
+
+function splitHeadTailBoundary(combined) {
+  if (!combined) return null;
+  const m = JSONL_HEAD_TAIL_BOUNDARY_RE.exec(combined);
+  if (!m) return null;
+  return {
+    headPart: combined.slice(0, m.index),
+    tailPart: combined.slice(m.index + m[0].length),
+  };
+}
+
+export function sliceBoundedHeadAndTailText(fullText, limit, headLimit = 0) {
+  const full = String(fullText || "");
+  if (!full) return "";
+  if (headLimit > 0 && full.length > limit + headLimit) {
+    const headClean = trimPartialHeadChunk(full.slice(0, headLimit));
+    const tailClean = trimPartialTailChunk(full.slice(-limit));
+    return headClean && tailClean ? `${headClean}\n${tailClean}` : (headClean || tailClean);
+  }
+  if (headLimit > 0) return full;
+  if (full.length > limit) {
+    return trimPartialTailChunk(full.slice(-limit));
+  }
+  return full;
+}
 
 function trimPartialHeadChunk(raw) {
   if (!raw) return "";
@@ -1091,10 +1120,9 @@ export async function readBoundedJsonlTail(
             );
             const combined = htRes?.code === 0 ? String(htRes.stdout || "") : "";
             if (combined) {
-              const bIdx = combined.indexOf(JSONL_HEAD_TAIL_BOUNDARY);
-              if (bIdx >= 0) {
-                const headPart = combined.slice(0, bIdx);
-                const tailPart = combined.slice(bIdx + JSONL_HEAD_TAIL_BOUNDARY.length);
+              const parts = splitHeadTailBoundary(combined);
+              if (parts) {
+                const { headPart, tailPart } = parts;
                 if (headPart.length < headLimit) {
                   rawSlice = headPart;
                 } else {
@@ -1120,13 +1148,13 @@ export async function readBoundedJsonlTail(
           const psScript = headLimit > 0
             ? `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $head = [int64]${headLimit}; $tail = [int64]${limit}; if ($fs.Length -le ($head + $tail)) { $n = [int]$fs.Length; if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } else { $hn = [int]$head; $hb = New-Object byte[] $hn; $hr = 0; while ($hr -lt $hn) { $k = $fs.Read($hb, $hr, $hn - $hr); if ($k -le 0) { break }; $hr += $k }; if ($hr -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($hb, 0, $hr)) }; [Console]::Out.Write("\`n__HERDR_JSONL_BOUNDARY__\`n"); $s = [Math]::Max([int64]0, $fs.Length - $tail); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $tn = [int]($fs.Length - $s); if ($tn -gt 0) { $tb = New-Object byte[] $tn; $tr = 0; while ($tr -lt $tn) { $k = $fs.Read($tb, $tr, $tn - $tr); if ($k -le 0) { break }; $tr += $k }; if ($tr -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($tb, 0, $tr)) } } } } finally { $fs.Dispose() }`
             : `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $s = [Math]::Max([int64]0, $fs.Length - [int64]${limit}); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $n = [int]($fs.Length - $s); if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } finally { $fs.Dispose() }`;
-          const tailRes = await execFn("powershell", ["-NoProfile", "-Command", psScript], { timeout: 3500 });
+          const tailRes = await execFn("powershell", ["-NoProfile", "-Command", psScript], { timeout: WINDOWS_POWERSHELL_TAIL_TIMEOUT_MS });
           const combined = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
           if (combined && headLimit > 0) {
-            const bIdx = combined.indexOf(JSONL_HEAD_TAIL_BOUNDARY);
-            if (bIdx >= 0) {
-              const headClean = trimPartialHeadChunk(combined.slice(0, bIdx));
-              const tailClean = trimPartialTailChunk(combined.slice(bIdx + JSONL_HEAD_TAIL_BOUNDARY.length));
+            const parts = splitHeadTailBoundary(combined);
+            if (parts) {
+              const headClean = trimPartialHeadChunk(parts.headPart);
+              const tailClean = trimPartialTailChunk(parts.tailPart);
               rawSlice = headClean && tailClean ? `${headClean}\n${tailClean}` : (headClean || tailClean);
             } else {
               rawSlice = combined;
@@ -1145,17 +1173,8 @@ export async function readBoundedJsonlTail(
   if (!rawSlice && hasStat && stSize > 0 && stSize <= maxFullReadBytes && typeof fsApi?.readFile === "function") {
     try {
       const full = String(await fsApi.readFile(jsonlPath, "utf8") || "");
-      if (headLimit > 0 && full.length > limit + headLimit) {
-        const headClean = trimPartialHeadChunk(full.slice(0, headLimit));
-        const tailClean = trimPartialTailChunk(full.slice(-limit));
-        rawSlice = headClean && tailClean ? `${headClean}\n${tailClean}` : (headClean || tailClean);
-        alreadyTrimmed = true;
-      } else if (headLimit > 0) {
-        rawSlice = full;
-        alreadyTrimmed = true;
-      } else {
-        rawSlice = full.length > limit ? full.slice(-limit) : full;
-      }
+      rawSlice = sliceBoundedHeadAndTailText(full, limit, headLimit);
+      alreadyTrimmed = true;
     } catch {
       rawSlice = "";
     }
@@ -1167,6 +1186,139 @@ export async function readBoundedJsonlTail(
   }
 
   return { sigKey, rawSlice, fromCache: false, cached: null };
+}
+
+/**
+ * Batch-read bounded slices of one or more agent JSONL transcripts (e.g. parent session +
+ * delegated Claude Code subagents). On Windows QuickJS where `fs.stat`/`fs.open` are absent
+ * and PowerShell cold-starts take 3.5-5s, probes exact file sizes for all uncached paths in a
+ * single ~15ms `cmd /c` call and reads verified <= `maxFullReadBytes` files natively via
+ * `fsApi.readFile` (avoiding PowerShell timeouts while staying strictly OOM-safe).
+ */
+export async function readBoundedJsonlBatch(
+  items,
+  {
+    fsApi = null,
+    execFn = null,
+    isWindows = false,
+    maxFullReadBytes = DEFAULT_JSONL_MAX_FULL_READ_BYTES,
+    nowMs = Date.now(),
+    noStatTtlMs = DEFAULT_JSONL_NOSTAT_TTL_MS,
+    cache = null,
+    concurrency = 4,
+  } = {},
+) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const ttl = Math.max(500, Number(noStatTtlMs) || DEFAULT_JSONL_NOSTAT_TTL_MS);
+  const bucket = Math.floor((Number(nowMs) || Date.now()) / ttl);
+  const maxBytes = Math.max(65_536, Number(maxFullReadBytes) || DEFAULT_JSONL_MAX_FULL_READ_BYTES);
+  const hasNativeStat = typeof fsApi?.stat === "function";
+
+  const results = new Array(items.length).fill(null);
+  const pendingIndices = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const jsonlPath = typeof item === "string" ? item : String(item?.path || "");
+    const limit = Math.max(1024, Number(item?.tailBytes) || DEFAULT_JSONL_TAIL_BYTES);
+    const headLimit = Math.max(0, Number(item?.headBytes) || 0);
+    if (!jsonlPath) {
+      results[i] = { path: "", sigKey: "", rawSlice: "", fromCache: false, cached: null };
+      continue;
+    }
+    const headTag = headLimit > 0 ? `|h:${headLimit}` : "";
+    const noStatKey = `${jsonlPath}|nostat:${bucket}${headTag}`;
+    if (!hasNativeStat && cache instanceof Map && cache.has(noStatKey)) {
+      results[i] = { path: jsonlPath, sigKey: noStatKey, rawSlice: "", fromCache: true, cached: cache.get(noStatKey) };
+      continue;
+    }
+    pendingIndices.push({ idx: i, path: jsonlPath, limit, headLimit, noStatKey });
+  }
+
+  if (pendingIndices.length === 0) return results;
+
+  // Fast Windows QuickJS path: single ~15ms `cmd /c` size check for all uncached files,
+  // then direct native `fsApi.readFile` for every verified <= maxBytes file (0 PowerShell spawns!).
+  const remaining = [];
+  if (isWindows && !hasNativeStat && typeof fsApi?.readFile === "function" && typeof execFn === "function") {
+    const safeCmdItems = pendingIndices.filter((p) => !UNSAFE_CMD_PATH_RE.test(p.path));
+    const unsafeCmdItems = pendingIndices.filter((p) => UNSAFE_CMD_PATH_RE.test(p.path));
+    for (const u of unsafeCmdItems) remaining.push(u);
+
+    const sizeByCmpPath = new Map();
+    if (safeCmdItems.length > 0) {
+      try {
+        const quotedArgs = safeCmdItems
+          .map((p) => `"${p.path.replace(/\//g, "\\")}"`)
+          .join(" ");
+        const cmdRes = await execFn(
+          "cmd",
+          ["/c", `for %I in (${quotedArgs}) do @echo %~zI^|%~fI`],
+          { timeout: WINDOWS_CMD_SIZE_PROBE_TIMEOUT_MS },
+        );
+        if (cmdRes?.code === 0 && cmdRes.stdout) {
+          for (const rawLine of String(cmdRes.stdout).split(/\r?\n/)) {
+            const sep = rawLine.indexOf("|");
+            if (sep <= 0) continue;
+            const sz = Number.parseInt(rawLine.slice(0, sep).trim(), 10);
+            const fullPath = rawLine.slice(sep + 1).trim();
+            const cmp = normCmpStr(fullPath, true);
+            if (cmp && Number.isFinite(sz) && sz >= 0) {
+              sizeByCmpPath.set(cmp, sz);
+            }
+          }
+        }
+      } catch {
+        // Fall through to PowerShell bounded reader for all items
+      }
+    }
+
+    const fastReadable = [];
+    for (const entry of safeCmdItems) {
+      const probedSize = sizeByCmpPath.get(normCmpStr(entry.path, true));
+      if (probedSize === 0) {
+        results[entry.idx] = { path: entry.path, sigKey: entry.noStatKey, rawSlice: "", fromCache: false, cached: null };
+      } else if (Number.isFinite(probedSize) && probedSize > 0 && probedSize <= maxBytes) {
+        fastReadable.push(entry);
+      } else {
+        remaining.push(entry);
+      }
+    }
+
+    if (fastReadable.length > 0) {
+      await runWithConcurrency(fastReadable, Math.max(1, concurrency), async (entry) => {
+        try {
+          const full = String(await fsApi.readFile(entry.path, "utf8") || "");
+          const rawSlice = sliceBoundedHeadAndTailText(full, entry.limit, entry.headLimit);
+          results[entry.idx] = { path: entry.path, sigKey: entry.noStatKey, rawSlice, fromCache: false, cached: null };
+        } catch {
+          // e.g. EBUSY file lock -> fall back to PowerShell FileShare.ReadWrite
+          remaining.push(entry);
+        }
+      });
+    }
+  } else {
+    remaining.push(...pendingIndices);
+  }
+
+  if (remaining.length > 0) {
+    await runWithConcurrency(remaining, Math.max(1, isWindows ? 2 : concurrency), async (entry) => {
+      const res = await readBoundedJsonlTail(entry.path, {
+        fsApi,
+        execFn,
+        isWindows,
+        tailBytes: entry.limit,
+        headBytes: entry.headLimit,
+        maxFullReadBytes: maxBytes,
+        nowMs,
+        noStatTtlMs: ttl,
+        cache,
+      });
+      results[entry.idx] = { path: entry.path, ...res };
+    });
+  }
+
+  return results;
 }
 
 /**

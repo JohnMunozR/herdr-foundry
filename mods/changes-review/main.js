@@ -28,7 +28,9 @@ import {
   extractScanDirNames,
   safeReaddirEntries,
   DEFAULT_JSONL_HEAD_BYTES,
+  sliceBoundedHeadAndTailText,
   readBoundedJsonlTail,
+  readBoundedJsonlBatch,
   listSubagentJsonlPaths,
   shouldRunBackgroundPoll,
   hasRelevantWatchChange,
@@ -2202,6 +2204,8 @@ export default class ChangesReview extends View {
         let sessionTranscriptText = "";
         let sessionEditedPaths = [];
         let sessionWorktreeAddTargets = [];
+        let sessionJsonlCount = 0;
+        let sessionSubagentJsonlCount = 0;
 
         const resolveAgentJsonlPathForAddr = async (addr, pids, hintCwd, fgName) => {
           if (on || !userHomeDir) return "";
@@ -2278,98 +2282,131 @@ export default class ChangesReview extends View {
 
         const loadJsonlSignalsForTab = async () => {
           if (on || !userHomeDir || tabTermAddrs.length === 0) {
-            return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
+            return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
           }
           const addrs = tabTermAddrs.slice(0, 3);
-          const agentsList = agents() || [];
-          const getResults = await Promise.all(
-            addrs.map((addr) => hcReadBounded(["get", addr, "--json"], cx)),
-          );
-          if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
+          const sharedAgentSessions = readPlainObject(safeShared("foundry.agentSessions"));
+          const parentPaths = [];
+          const seenJsonl = new Set();
+          const unresolvedAddrs = [];
+
+          // 1. Prefer live session JSONL paths already resolved by agent-chat on the shared bus.
+          for (const addr of addrs) {
+            const busPath = typeof sharedAgentSessions[addr]?.path === "string" ? sharedAgentSessions[addr].path.trim() : "";
+            if (busPath && !seenJsonl.has(busPath) && await safeExists(busPath)) {
+              seenJsonl.add(busPath);
+              parentPaths.push(busPath);
+              continue;
+            }
+            unresolvedAddrs.push(addr);
+          }
+          if (isStale()) {
+            return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
+          }
+
+          // 2. Fallback: resolve via hc get (including foreground.pids) + ~/.claude/sessions/<pid>.json.
+          if (unresolvedAddrs.length > 0) {
+            const agentsList = agents() || [];
+            const getResults = await Promise.all(
+              unresolvedAddrs.map((addr) => hcReadBounded(["get", addr, "--json"], cx)),
+            );
+            if (isStale()) {
+              return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
+            }
+            for (let i = 0; i < unresolvedAddrs.length; i += 1) {
+              const addr = unresolvedAddrs[i];
+              const rawGet = extractHcReadText(getResults[i]);
+              const info = parseHcJsonOutput(rawGet) || (typeof getResults[i] === "object" && !("stdout" in (getResults[i] || {})) ? getResults[i] : null);
+              const pids = [];
+              for (const v of [
+                info?.foreground?.pid,
+                info?.pid,
+                ...(Array.isArray(info?.pids) ? info.pids : []),
+                ...(Array.isArray(info?.foreground?.pids) ? info.foreground.pids : []),
+              ]) {
+                const n = Number(v);
+                if (Number.isInteger(n) && n > 1 && !pids.includes(n)) pids.push(n);
+              }
+              if (pids.length === 0) continue;
+              const matchedAgent = agentsList.find((a) => a.address === addr);
+              const fgName = info?.foreground?.name || (Array.isArray(info?.foreground?.argv) ? info.foreground.argv[0] : "") || matchedAgent?.app || "";
+              const hintCwd = info?.foreground?.cwd || info?.cwd || tabPaneCwds[0] || workspaceRoot || "";
+              const jsonlPath = await resolveAgentJsonlPathForAddr(addr, pids, hintCwd, fgName);
+              if (isStale()) {
+                return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
+              }
+              if (!jsonlPath || seenJsonl.has(jsonlPath)) continue;
+              seenJsonl.add(jsonlPath);
+              parentPaths.push(jsonlPath);
+            }
+          }
+
+          if (parentPaths.length === 0) {
+            return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
+          }
+
+          // 3. Discover bounded Claude Code subagent JSONLs (`<sessionId>/subagents/*.jsonl`)
+          //    and read ALL parent + subagent JSONLs in a single fast batch.
+          const batchItems = parentPaths.map((p) => ({
+            path: p,
+            tailBytes: AGENT_JSONL_TAIL_BYTES,
+            headBytes: AGENT_JSONL_HEAD_BYTES,
+          }));
+          let subagentCount = 0;
+          for (const parentPath of parentPaths) {
+            if (!/\.jsonl$/i.test(parentPath)) continue;
+            const subagentsDir = `${parentPath.slice(0, -6)}/subagents`;
+            const subEntries = await safeReaddir(subagentsDir);
+            if (isStale()) {
+              return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
+            }
+            const subPaths = listSubagentJsonlPaths(parentPath, subEntries, MAX_SUBAGENT_JSONLS)
+              .filter((p) => !seenJsonl.has(p));
+            for (const sp of subPaths) {
+              seenJsonl.add(sp);
+              subagentCount += 1;
+              batchItems.push({ path: sp, tailBytes: SUBAGENT_JSONL_TAIL_BYTES, headBytes: 0 });
+            }
+          }
+
+          const batchResults = await readBoundedJsonlBatch(batchItems, {
+            fsApi: fsPromises,
+            execFn: exec,
+            isWindows,
+            noStatTtlMs: TRANSCRIPT_THROTTLE_MS,
+            cache: this.agentJsonlSignalsCache,
+            concurrency: 4,
+          });
+          if (isStale()) {
+            return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
+          }
 
           const pathSet = new Set();
           const wtAdds = [];
           const cmdChunks = [];
-          const seenJsonl = new Set();
-
-          for (let i = 0; i < addrs.length; i += 1) {
-            const addr = addrs[i];
-            const rawGet = extractHcReadText(getResults[i]);
-            const info = parseHcJsonOutput(rawGet) || (typeof getResults[i] === "object" && !("stdout" in (getResults[i] || {})) ? getResults[i] : null);
-            const pids = [];
-            for (const v of [info?.foreground?.pid, info?.pid, ...(Array.isArray(info?.pids) ? info.pids : [])]) {
-              const n = Number(v);
-              if (Number.isInteger(n) && n > 1 && !pids.includes(n)) pids.push(n);
-            }
-            if (pids.length === 0) continue;
-            const matchedAgent = agentsList.find((a) => a.address === addr);
-            const fgName = info?.foreground?.name || (Array.isArray(info?.foreground?.argv) ? info.foreground.argv[0] : "") || matchedAgent?.app || "";
-            const hintCwd = info?.foreground?.cwd || info?.cwd || tabPaneCwds[0] || workspaceRoot || "";
-            const jsonlPath = await resolveAgentJsonlPathForAddr(addr, pids, hintCwd, fgName);
-            if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
-            if (!jsonlPath || seenJsonl.has(jsonlPath)) continue;
-            seenJsonl.add(jsonlPath);
-
-            const readSignalsForJsonl = async (jsonlPath, tailBytes, headBytes) => {
-              try {
-                const tailResult = await readBoundedJsonlTail(jsonlPath, {
-                  fsApi: fsPromises,
-                  execFn: exec,
-                  isWindows,
-                  tailBytes,
-                  headBytes,
-                  noStatTtlMs: TRANSCRIPT_THROTTLE_MS,
-                  cache: this.agentJsonlSignalsCache,
-                });
-                if (tailResult.fromCache && tailResult.cached) {
-                  return tailResult.cached;
-                }
-                const extracted = extractSessionSignalsFromJsonl(tailResult.rawSlice, { isWindows, homeDir: userHomeDir });
-                if (tailResult.sigKey) {
-                  setBoundedCacheEntry(this.agentJsonlSignalsCache, tailResult.sigKey, extracted, 48);
-                }
-                return extracted;
-              } catch {
-                return null;
-              }
-            };
-
-            const appendSignals = (sig) => {
-              if (!sig) return;
-              for (const p of sig.editedPaths || []) pathSet.add(p);
-              for (const wt of sig.worktreeAddTargets || []) wtAdds.push(wt);
-              if (sig.commandText) cmdChunks.push(sig.commandText);
-            };
-
-            const signals = await readSignalsForJsonl(jsonlPath, AGENT_JSONL_TAIL_BYTES, AGENT_JSONL_HEAD_BYTES);
-            appendSignals(signals);
-
-            // Claude Code stores delegated subagent transcripts under `<sessionId>/subagents/*.jsonl`.
-            // Scan bounded subagent JSONLs so worktree edits written by delegated subagents are
-            // attributed directly to this session and keep the main checkout shadowed.
-            if (/\.jsonl$/i.test(jsonlPath) && !isStale()) {
-              const subagentsDir = `${jsonlPath.slice(0, -6)}/subagents`;
-              const subEntries = await safeReaddir(subagentsDir);
-              if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
-              const subPaths = listSubagentJsonlPaths(jsonlPath, subEntries, MAX_SUBAGENT_JSONLS)
-                .filter((p) => !seenJsonl.has(p));
-              if (subPaths.length > 0) {
-                for (const p of subPaths) seenJsonl.add(p);
-                const subSignals = await runWithConcurrency(
-                  subPaths,
-                  4,
-                  (subPath) => readSignalsForJsonl(subPath, SUBAGENT_JSONL_TAIL_BYTES, 0),
-                );
-                if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
-                for (const s of subSignals) appendSignals(s);
+          for (const res of batchResults) {
+            if (!res) continue;
+            let sig = null;
+            if (res.fromCache && res.cached) {
+              sig = res.cached;
+            } else if (res.rawSlice) {
+              sig = extractSessionSignalsFromJsonl(res.rawSlice, { isWindows, homeDir: userHomeDir });
+              if (res.sigKey) {
+                setBoundedCacheEntry(this.agentJsonlSignalsCache, res.sigKey, sig, 48);
               }
             }
+            if (!sig) continue;
+            for (const p of sig.editedPaths || []) pathSet.add(p);
+            for (const wt of sig.worktreeAddTargets || []) wtAdds.push(wt);
+            if (sig.commandText) cmdChunks.push(sig.commandText);
           }
 
           return {
             editedPaths: Array.from(pathSet),
             worktreeAddTargets: wtAdds,
             commandText: cmdChunks.join("\n"),
+            jsonlCount: parentPaths.length,
+            subagentJsonlCount: subagentCount,
           };
         };
 
@@ -2383,6 +2420,8 @@ export default class ChangesReview extends View {
             sessionTranscriptText = this.lastTranscriptScan.text;
             sessionEditedPaths = Array.isArray(this.lastTranscriptScan.editedPaths) ? this.lastTranscriptScan.editedPaths : [];
             sessionWorktreeAddTargets = Array.isArray(this.lastTranscriptScan.worktreeAddTargets) ? this.lastTranscriptScan.worktreeAddTargets : [];
+            sessionJsonlCount = Number(this.lastTranscriptScan.jsonlCount) || 0;
+            sessionSubagentJsonlCount = Number(this.lastTranscriptScan.subagentJsonlCount) || 0;
             return sessionTranscriptText;
           }
           this.refreshPhase = phaseName;
@@ -2393,7 +2432,10 @@ export default class ChangesReview extends View {
           const scrollTranscript = reads.map(extractHcReadText).filter(Boolean).join("\n");
           sessionEditedPaths = jsonlSignals.editedPaths || [];
           sessionWorktreeAddTargets = jsonlSignals.worktreeAddTargets || [];
-          const combinedRaw = [scrollTranscript, jsonlSignals.commandText, sessionEditedPaths.join("\n")].filter(Boolean).join("\n");
+          sessionJsonlCount = Number(jsonlSignals.jsonlCount) || 0;
+          sessionSubagentJsonlCount = Number(jsonlSignals.subagentJsonlCount) || 0;
+          const boundedCmdText = sliceBoundedHeadAndTailText(jsonlSignals.commandText || "", 24_576, 24_576);
+          const combinedRaw = [boundedCmdText, sessionEditedPaths.join("\n"), scrollTranscript].filter(Boolean).join("\n");
           sessionTranscriptText = normalizeTranscriptForMatching(combinedRaw, false);
           this.lastTranscriptScan = {
             sig: trSig,
@@ -2401,6 +2443,8 @@ export default class ChangesReview extends View {
             text: sessionTranscriptText,
             editedPaths: sessionEditedPaths,
             worktreeAddTargets: sessionWorktreeAddTargets,
+            jsonlCount: sessionJsonlCount,
+            subagentJsonlCount: sessionSubagentJsonlCount,
           };
           return sessionTranscriptText;
         };
@@ -2662,10 +2706,13 @@ export default class ChangesReview extends View {
               queueMainScan(svc.isWorktree && svc.mainRepoRoot ? svc.mainRepoRoot : svc.root);
             }
           }
+          for (const r of prevSessionReposList) {
+            queueMainScan(r);
+          }
           for (const [k, v] of Object.entries(persistedWorktreeBindings)) {
             if (v?.root !== WORKTREE_MAIN_OVERRIDE) queueMainScan(k);
           }
-          // Prioritized sibling microservice `.git/worktrees` discovery (transcript-mentioned first, cap 64)
+          // Prioritized sibling microservice `.git/worktrees` discovery (transcript-mentioned first, cap 128)
           const siblingScanPool = candidateServices
             .filter((s) => s?.root && s.isSibling && !s.isWorktree)
             .sort((a, b) => {
@@ -2674,7 +2721,7 @@ export default class ChangesReview extends View {
               return aHit - bHit;
             });
           for (const sib of siblingScanPool) {
-            if (mainRootsToScan.size >= 64) break;
+            if (mainRootsToScan.size >= 128) break;
             queueMainScan(sib.root);
           }
 
@@ -3137,13 +3184,15 @@ export default class ChangesReview extends View {
               const workingPart = partitionSessionUnifiedEntries(rawWorkingFiles, baselineRepo, null, startedAt);
               visibleWorkingFiles = workingPart.visible;
             } else {
+              // Do NOT treat prose-only filename mentions (`changedFileMatchedTranscript`, e.g.
+              // mentioning `application-dev.yml` or `CLAUDE.md` in chat) as mutating attribution
+              // for an unbaselined sibling repo when mtimeMs is unavailable (QuickJS lacks stat).
               const isAttributed = Boolean(
                 inActiveWorktree ||
                 inPaneCwd ||
                 inWorkspaceRoot ||
                 sameFeatureBranch ||
-                editedInTranscript ||
-                changedFileMatchedTranscript
+                editedInTranscript
               );
               const unbaselinedRes = filterUnbaselinedRepoEntries(rawWorkingFiles, startedAt, { isAttributed, editedInTranscript });
               visibleWorkingFiles = unbaselinedRes.sessionFiles;
@@ -3409,6 +3458,13 @@ export default class ChangesReview extends View {
             erroredCount: erroredServiceIds.size,
             hasSessionTab: Boolean(sessionTabId),
             paneCwdCount: tabPaneCwds.length,
+            jsonlCount: sessionJsonlCount,
+            subagentJsonlCount: sessionSubagentJsonlCount,
+            editedPathsCount: sessionEditedPaths.length,
+            worktreeAddsCount: sessionWorktreeAddTargets.length,
+            linkedWorktreesCount: Array.from(linkedWorktreesByMain.values()).reduce((sum, list) => sum + list.length, 0),
+            activeWorktreesCount: activeWorktreeRoots.size,
+            shadowedMainCount: shadowedMainRoots.size,
             primaryBranch: primarySnap?.branch || "",
             primaryBaseRef: primarySnap?.baseRef || "",
             primaryBaseSource: primarySnap?.baseSource || "",

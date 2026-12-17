@@ -211,6 +211,34 @@ function safeIsChecking() {
   }
 }
 
+const MAX_SHARED_AGENT_SESSIONS = 24;
+
+function publishAgentSessionPath(address, sessionPath, sessionId = "", cwd = "") {
+  if (!address || !sessionPath) return;
+  try {
+    const prev = safeSharedObj("foundry.agentSessions");
+    const existing = prev[address];
+    if (existing && existing.path === sessionPath && (!cwd || existing.cwd === cwd)) return;
+    const next = { ...prev };
+    next[address] = {
+      path: String(sessionPath),
+      ...(sessionId ? { sessionId: String(sessionId) } : {}),
+      ...(cwd ? { cwd: String(cwd) } : {}),
+      ts: Date.now(),
+    };
+    const keys = Object.keys(next);
+    if (keys.length > MAX_SHARED_AGENT_SESSIONS) {
+      keys
+        .sort((a, b) => (Number(next[a]?.ts) || 0) - (Number(next[b]?.ts) || 0))
+        .slice(0, keys.length - MAX_SHARED_AGENT_SESSIONS)
+        .forEach((k) => { delete next[k]; });
+    }
+    setShared("foundry.agentSessions", next);
+  } catch {
+    // ignore shared bus errors
+  }
+}
+
 function dirnameOf(p) {
   const s = String(p || "").replace(/\\/g, "/");
   const idx = s.lastIndexOf("/");
@@ -1092,6 +1120,9 @@ export default class AgentChat extends View {
         this.lastLocateAt = now;
         const located = await this.locateSession(agent.address, kind, cwd);
         if (!this.refreshGate.isCurrentEpoch(epoch)) return;
+        if (located?.path) {
+          publishAgentSessionPath(agent.address, located.path, located.sessionId || "", cwd);
+        }
         if (located?.path && located.path !== this.sessionPath) {
           this.sessionPath = located.path;
           this.sessionSource = located.source;
@@ -1105,6 +1136,7 @@ export default class AgentChat extends View {
 
       // 3. Incrementally read transcript file if located
       if (this.sessionPath) {
+        publishAgentSessionPath(agent.address, this.sessionPath, "", cwd);
         const changed = await this.readIncrementalTranscript(this.sessionPath, kind, epoch);
         if (!this.refreshGate.isCurrentEpoch(epoch)) return;
         const reconciledChanged = this.reconcileActivePendingMessages(chatKey);

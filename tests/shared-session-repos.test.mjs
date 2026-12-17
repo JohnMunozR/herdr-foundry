@@ -14,7 +14,9 @@ import {
   extractWorktreeAddTargetsFromTranscript,
   extractSessionSignalsFromJsonl,
   DEFAULT_JSONL_HEAD_BYTES,
+  sliceBoundedHeadAndTailText,
   readBoundedJsonlTail,
+  readBoundedJsonlBatch,
   listSubagentJsonlPaths,
   buildWorktreeServiceIdentity,
   normCmpStr,
@@ -602,5 +604,128 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     assert.equal(bound.activeWorktreeRoots.has(wtWal.toLowerCase()), true, "wallet worktree must bind from head + subagent signals");
     assert.equal(bound.shadowedMainRoots.has(mainTx.toLowerCase()), true, "ms-transaction main checkout must be shadowed");
     assert.equal(bound.shadowedMainRoots.has(mainWal.toLowerCase()), true, "ms-wallet main checkout must be shadowed");
+  });
+
+  test("regression: readBoundedJsonlBatch uses single cmd /c size probe + native readFile on Windows QuickJS (0 PowerShell timeouts) and handles >maxFullReadBytes + CRLF boundary", async () => {
+    const parentPath = "C:/Users/dev/.claude/projects/g66/sess-parent.jsonl";
+    const sub1Path = "C:/Users/dev/.claude/projects/g66/sess-parent/subagents/agent-1.jsonl";
+    const hugePath = "C:/Users/dev/.claude/projects/g66/sess-parent/subagents/agent-huge.jsonl";
+
+    const parentLine1 = JSON.stringify({
+      type: "assistant",
+      cwd: "C:/Dev/Global66/ms-transaction",
+      message: {
+        content: [
+          {
+            type: "tool_use",
+            name: "Bash",
+            input: { command: "git worktree add ../worktrees/ms-transaction-dev-4685 -b nmunoz/dev/BMB-4685 origin/development" },
+          },
+        ],
+      },
+    });
+    const parentPad = `${JSON.stringify({ type: "user", text: "y".repeat(2000) })}\n`.repeat(120);
+    const parentTail = JSON.stringify({
+      type: "assistant",
+      cwd: "C:/Dev/Global66/ms-product-gateway",
+      message: {
+        content: [{ type: "tool_use", name: "Edit", input: { file_path: "odd/tasks/bmb-4685.md" } }],
+      },
+    });
+    const parentContent = `${parentLine1}\n${parentPad}${parentTail}\n`;
+    const sub1Content = `${JSON.stringify({
+      type: "assistant",
+      cwd: "C:/Dev/Global66/worktrees/ms-wallet-dev-4685",
+      message: {
+        content: [{ type: "tool_use", name: "Edit", input: { file_path: "C:/Dev/Global66/worktrees/ms-wallet-dev-4685/Wallet.java" } }],
+      },
+    })}\n`;
+
+    const execCalls = [];
+    const readFileCalls = [];
+    const cache = new Map();
+
+    // QuickJS Windows mock: NO stat, NO open; readFile works for <= maxFullReadBytes
+    const quickJsFs = {
+      readFile: async (p) => {
+        readFileCalls.push(p);
+        if (p === parentPath) return parentContent;
+        if (p === sub1Path) return sub1Content;
+        throw new Error("should not call readFile on >maxFullReadBytes file");
+      },
+    };
+    const fakeExec = async (cmd, args, opts) => {
+      execCalls.push({ cmd, args, opts });
+      if (cmd === "cmd") {
+        return {
+          code: 0,
+          stdout: [
+            `${Buffer.byteLength(parentContent)}|C:\\Users\\dev\\.claude\\projects\\g66\\sess-parent.jsonl`,
+            `${Buffer.byteLength(sub1Content)}|C:\\Users\\dev\\.claude\\projects\\g66\\sess-parent\\subagents\\agent-1.jsonl`,
+            `${20_000_000}|C:\\Users\\dev\\.claude\\projects\\g66\\sess-parent\\subagents\\agent-huge.jsonl`,
+          ].join("\r\n"),
+        };
+      }
+      if (cmd === "powershell") {
+        // Must use generous >=10s timeout (Windows cold start ~4.7s) and handle CRLF boundary
+        assert.ok(opts.timeout >= 10_000, `Windows PowerShell timeout must be >=10000ms, got ${opts.timeout}`);
+        return {
+          code: 0,
+          stdout: `${parentLine1}\r\n__HERDR_JSONL_BOUNDARY__\r\npartial_tail\r\n${sub1Content}`,
+        };
+      }
+      return { code: 1, stdout: "" };
+    };
+
+    const batch = await readBoundedJsonlBatch(
+      [
+        { path: parentPath, tailBytes: 4096, headBytes: 4096 },
+        { path: sub1Path, tailBytes: 4096, headBytes: 0 },
+        { path: hugePath, tailBytes: 4096, headBytes: 4096 },
+      ],
+      {
+        fsApi: quickJsFs,
+        execFn: fakeExec,
+        isWindows: true,
+        maxFullReadBytes: 8 * 1024 * 1024,
+        nowMs: 20_000,
+        noStatTtlMs: 4000,
+        cache,
+      },
+    );
+
+    assert.equal(batch.length, 3);
+    // Exactly 1 fast `cmd` call + 1 `powershell` call (ONLY for the >8MB file, 0 PowerShell for <=8MB files!)
+    assert.equal(execCalls.filter((c) => c.cmd === "cmd").length, 1);
+    assert.equal(execCalls.filter((c) => c.cmd === "powershell").length, 1);
+    assert.deepEqual(readFileCalls.sort(), [parentPath, sub1Path].sort());
+
+    const pSig = extractSessionSignalsFromJsonl(batch[0].rawSlice, { isWindows: true });
+    assert.equal(pSig.worktreeAddTargets.length, 1, "head slice must preserve early git worktree add");
+    assert.equal(pSig.editedPaths.some((p) => p.includes("bmb-4685.md")), true, "tail slice must preserve late edit");
+
+    const s1Sig = extractSessionSignalsFromJsonl(batch[1].rawSlice, { isWindows: true });
+    assert.deepEqual(s1Sig.editedPaths, ["C:/Dev/Global66/worktrees/ms-wallet-dev-4685/Wallet.java"]);
+
+    const hugeSig = extractSessionSignalsFromJsonl(batch[2].rawSlice, { isWindows: true });
+    assert.equal(hugeSig.worktreeAddTargets.length, 1, "CRLF PowerShell boundary must preserve head");
+    assert.equal(hugeSig.editedPaths.some((p) => p.includes("Wallet.java")), true, "CRLF PowerShell boundary must preserve tail");
+
+    // Cache hit within same TTL bucket: 0 additional exec or readFile calls
+    for (const r of batch) cache.set(r.sigKey, { cached: true });
+    const cachedBatch = await readBoundedJsonlBatch(
+      [
+        { path: parentPath, tailBytes: 4096, headBytes: 4096 },
+        { path: sub1Path, tailBytes: 4096, headBytes: 0 },
+      ],
+      { fsApi: quickJsFs, execFn: fakeExec, isWindows: true, nowMs: 20_500, noStatTtlMs: 4000, cache },
+    );
+    assert.equal(cachedBatch.every((r) => r.fromCache), true);
+    assert.equal(execCalls.length, 2);
+
+    // Pure helper sanity: sliceBoundedHeadAndTailText preserves both ends
+    const sliced = sliceBoundedHeadAndTailText("line1\n" + "a".repeat(500) + "\nlineEnd\n", 32, 32);
+    assert.equal(sliced.includes("line1"), true);
+    assert.equal(sliced.includes("lineEnd"), true);
   });
 });

@@ -3548,7 +3548,16 @@ describe("changes-review review-logic", () => {
     assert.match(mainSrc, /extractScanDirNames\(level1, DISCOVER_SKIP_DIRS\)/);
     assert.match(mainSrc, /shouldRunBackgroundPoll\(\{/);
     assert.match(mainSrc, /safeReaddirEntries\(readdir, p, opts\)/);
-    assert.match(mainSrc, /readBoundedJsonlTail\(jsonlPath,/);
+    assert.match(mainSrc, /readBoundedJsonlBatch\(batchItems,/);
+    assert.match(mainSrc, /safeShared\("foundry\.agentSessions"\)/);
+    assert.match(mainSrc, /info\?\.foreground\?\.pids/);
+    const agentChatSrc = readFileSync(join(fileURLToPath(import.meta.url), "../../mods/agent-chat/main.js"), "utf8");
+    assert.match(agentChatSrc, /setShared\("foundry\.agentSessions"/);
+    // Prose-only changedFileMatchedTranscript must NOT bypass unbaselined sibling dirty filtering
+    const unbaselinedIdx = mainSrc.indexOf("filterUnbaselinedRepoEntries(rawWorkingFiles");
+    assert.ok(unbaselinedIdx > 0);
+    const unbaselinedWindow = mainSrc.slice(Math.max(0, unbaselinedIdx - 420), unbaselinedIdx);
+    assert.equal(unbaselinedWindow.includes("changedFileMatchedTranscript\n"), false);
 
     // Guard invariant: every fsPromises.stat( call in changes-review/main.js must be preceded by typeof guard
     for (const m of mainSrc.matchAll(/fsPromises\.stat\(/g)) {
