@@ -88,13 +88,21 @@ export function parseGitHeadBranch(headContent) {
  * Resolve `rawTarget` against `baseDir` with pure cross-platform `/` normalization,
  * collapsing `.` and `..` segments cleanly for POSIX, Windows drive (`C:/...`), and UNC (`//...`) paths.
  */
-export function resolveNormalizedPath(baseDir, rawTarget, homeDir = "") {
+export function resolveNormalizedPath(baseDir, rawTarget, homeDir = "", isWindowsHint = false) {
   let cleanTarget = String(rawTarget || "").trim().replace(/\\/g, "/");
   if (!cleanTarget) return normPathStr(baseDir);
   const cleanHome = normPathStr(homeDir);
   if (cleanHome) {
     if (cleanTarget === "~") cleanTarget = cleanHome;
     else if (cleanTarget.startsWith("~/")) cleanTarget = `${cleanHome}/${cleanTarget.slice(2)}`;
+  }
+
+  const winContext = Boolean(isWindowsHint || isWindowsDrivePath(normPathStr(baseDir)) || isWindowsDrivePath(cleanHome));
+  if (winContext) {
+    const msysDrive = /^\/([a-zA-Z])(?:\/(.*))?$/.exec(cleanTarget);
+    if (msysDrive) {
+      cleanTarget = `${msysDrive[1].toUpperCase()}:/${msysDrive[2] || ""}`;
+    }
   }
 
   let combined;
@@ -257,7 +265,14 @@ export async function readLocalLinkedWorktrees(mainRepoRoot, fsDeps) {
   try {
     entries = await dirReader(worktreesBase, { withFileTypes: true });
   } catch {
-    return [];
+    entries = null;
+  }
+  if (!Array.isArray(entries)) {
+    try {
+      entries = await dirReader(worktreesBase);
+    } catch {
+      return [];
+    }
   }
   if (!Array.isArray(entries) || entries.length === 0) return [];
 
@@ -593,7 +608,7 @@ function looksLikePathToken(rawTok) {
  * Extract mutating file paths, shell commands, and `git worktree add` targets from
  * Claude Code or Antigravity (`agy`) JSONL transcripts while ignoring read-only lookups.
  */
-export function extractSessionSignalsFromJsonl(jsonlText, { isWindows: _isWindows = false, homeDir = "" } = {}) {
+export function extractSessionSignalsFromJsonl(jsonlText, { isWindows = false, homeDir = "" } = {}) {
   const empty = { editedPaths: [], commands: [], commandText: "", worktreeAddTargets: [] };
   if (typeof jsonlText !== "string" || !jsonlText.trim()) return empty;
 
@@ -604,7 +619,7 @@ export function extractSessionSignalsFromJsonl(jsonlText, { isWindows: _isWindow
   const pushEditedPath = (rawPath, baseCwd = "") => {
     if (editedSet.size >= MAX_JSONL_EDITED_PATHS) return;
     if (typeof rawPath !== "string" || !rawPath.trim()) return;
-    const norm = resolveNormalizedPath(baseCwd, rawPath, homeDir);
+    const norm = resolveNormalizedPath(baseCwd, rawPath, homeDir, isWindows);
     if (norm) editedSet.add(norm);
   };
 
@@ -630,9 +645,9 @@ export function extractSessionSignalsFromJsonl(jsonlText, { isWindows: _isWindow
     for (const wt of wtAdds) {
       worktreeAddTargets.push(wt);
       const wtBase = wt.gitCwd
-        ? resolveNormalizedPath(baseCwd, wt.gitCwd, homeDir)
+        ? resolveNormalizedPath(baseCwd, wt.gitCwd, homeDir, isWindows)
         : normPathStr(baseCwd);
-      const wtResolved = resolveNormalizedPath(wtBase, wt.path, homeDir);
+      const wtResolved = resolveNormalizedPath(wtBase, wt.path, homeDir, isWindows);
       if (wtResolved) editedSet.add(wtResolved);
     }
 
@@ -1003,7 +1018,7 @@ export function resolveSessionWorktreeBindings({
   const normEditedPaths = Array.from(
     new Set(
       (Array.isArray(editedPaths) ? editedPaths : [])
-        .map((p) => resolveNormalizedPath("", p, homeDir))
+        .map((p) => resolveNormalizedPath("", p, homeDir, isWindows))
         .filter(Boolean),
     ),
   );
@@ -1091,11 +1106,11 @@ export function resolveSessionWorktreeBindings({
       for (let i = addTargets.length - 1; i >= 0; i -= 1) {
         const entry = addTargets[i];
         const baseCandidates = [];
-        if (entry.gitCwd) baseCandidates.push(resolveNormalizedPath(mainNorm, entry.gitCwd, homeDir));
+        if (entry.gitCwd) baseCandidates.push(resolveNormalizedPath(mainNorm, entry.gitCwd, homeDir, isWindows));
         baseCandidates.push(mainNorm);
         for (const cwd of normPaneCwds) baseCandidates.push(cwd);
         for (const base of baseCandidates) {
-          const resolved = resolveNormalizedPath(base, entry.path, homeDir);
+          const resolved = resolveNormalizedPath(base, entry.path, homeDir, isWindows);
           const found = findWtByRoot(resolved);
           if (found) {
             const cmpFound = normCmpStr(found.root, isWindows);
@@ -1171,12 +1186,7 @@ export function resolveSessionWorktreeBindings({
       }
     }
 
-    if (matchedWorktrees.length === 0 && addTargets.length > 0) {
-      for (const found of resolveAddTargetWorktrees()) {
-        pushMatched(found, "transcriptAdd");
-        break;
-      }
-    } else if (addTargets.length > 0) {
+    if (addTargets.length > 0) {
       for (const found of resolveAddTargetWorktrees()) {
         pushMatched(found, matchedSource || "transcriptAdd");
       }
@@ -1210,8 +1220,11 @@ export function resolveSessionWorktreeBindings({
         pushMatched(refMatches[0].wt, "transcriptRef");
       } else if (refMatches.length > 1) {
         const recent = refMatches.filter((r) => r.createdDuringSession);
-        if (recent.length === 1) {
-          pushMatched(recent[0].wt, "transcriptRef");
+        if (recent.length > 0) {
+          for (const r of recent) pushMatched(r.wt, "transcriptRef");
+        } else {
+          const pathCueMatches = refMatches.filter((r) => r.hasPathCue);
+          for (const r of pathCueMatches) pushMatched(r.wt, "transcriptRef");
         }
       }
     }

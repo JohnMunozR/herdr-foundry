@@ -2591,6 +2591,15 @@ export default class ChangesReview extends View {
             const meta = inspectedMetas[i];
             if (meta?.isWorktree && meta.mainRepoRoot) {
               ensureCandidateForGitRoot(svc.root, meta);
+              addLinkedWorktreesForMain(meta.mainRepoRoot, [{
+                root: normPathStr(svc.root),
+                name: normPathStr(svc.root).split("/").filter(Boolean).pop() || meta.worktreeName || svc.name,
+                worktreeName: meta.worktreeName || "",
+                mainRepoRoot: normPathStr(meta.mainRepoRoot),
+                worktreeGitDir: normPathStr(meta.worktreeGitDir || ""),
+                branch: svc.branch || "",
+                createdAtMs: 0,
+              }]);
             }
           }
 

@@ -8,6 +8,7 @@ import {
   selectSnapshotCandidateRepos,
   selectRelevantDeferredRepos,
   resolveSessionWorktreeBindings,
+  readLocalLinkedWorktrees,
   normalizeTranscriptForMatching,
   resolveNormalizedPath,
   extractWorktreeAddTargetsFromTranscript,
@@ -298,5 +299,67 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     assert.equal(part.corePrimary.some((s) => s.root === svcAWt.root), true);
     assert.equal(part.secondaryPrimary.some((s) => s.root === svcB.root), true);
     assert.equal(part.primary.some((s) => s.root === svcA.root), false);
+  });
+
+  test("regression: readLocalLinkedWorktrees falls back to 1-arg readdir on QuickJS, resolves 2 worktrees per session, and normalizes Windows MSYS2 /c/ paths", async () => {
+    const mainWin = "C:/Dev/Global66/ms-product-gateway";
+    const wt1 = "C:/Dev/Global66/ms-product-gateway-feat-a";
+    const wt2 = "C:/Dev/Global66/ms-product-gateway-feat-b";
+
+    // 1. QuickJS readdir throws when passed { withFileTypes: true }, no .stat, only 1-arg readdir + readFile + exists
+    const quickJsFs = {
+      readdir: async (_dir, opts) => {
+        if (opts !== undefined) throw new TypeError("options unsupported in QuickJS");
+        return ["feat-a", "feat-b"];
+      },
+      readFile: async (p) => {
+        if (p.endsWith("/feat-a/gitdir")) return "/c/Dev/Global66/ms-product-gateway-feat-a/.git\n";
+        if (p.endsWith("/feat-b/gitdir")) return "C:\\Dev\\Global66\\ms-product-gateway-feat-b\\.git\n";
+        if (p.endsWith("/feat-a/HEAD")) return "ref: refs/heads/feat/a\n";
+        if (p.endsWith("/feat-b/HEAD")) return "ref: refs/heads/feat/b\n";
+        throw new Error("ENOENT");
+      },
+      exists: async (p) => p === wt1 || p === wt2,
+    };
+
+    const linked = await readLocalLinkedWorktrees(mainWin, quickJsFs);
+    assert.equal(linked.length, 2, "must discover both linked worktrees via 1-arg readdir fallback");
+    assert.deepEqual(linked.map((w) => w.root).sort(), [wt1, wt2].sort());
+    assert.equal(linked.find((w) => w.root === wt1)?.branch, "feat/a");
+    assert.equal(linked.find((w) => w.root === wt2)?.branch, "feat/b");
+
+    // 2. Both worktrees created via `git worktree add` (with MSYS2 /c/ paths) stay active simultaneously
+    const resAddBoth = resolveSessionWorktreeBindings({
+      workspaceRoot: mainWin,
+      paneCwds: [mainWin],
+      transcript: [
+        "cd /c/Dev/Global66/ms-product-gateway && git worktree add ../ms-product-gateway-feat-a -b feat/a origin/development",
+        "git -C /c/Dev/Global66/ms-product-gateway worktree add /c/Dev/Global66/ms-product-gateway-feat-b -b feat/b origin/development",
+      ].join("\n"),
+      linkedWorktreesByMain: new Map([[mainWin.toLowerCase(), linked]]),
+      isWindows: true,
+    });
+    assert.equal(resAddBoth.activeWorktreeRoots.has(wt1.toLowerCase()), true);
+    assert.equal(resAddBoth.activeWorktreeRoots.has(wt2.toLowerCase()), true);
+    assert.equal(resAddBoth.shadowedMainRoots.has(mainWin.toLowerCase()), true);
+    assert.equal(resAddBoth.nextPersistedBindings[mainWin]?.roots?.length, 2);
+
+    // 3. Both worktrees referenced by explicit path cues in transcript (even with createdAtMs=0 on QuickJS) stay active
+    const resRefBoth = resolveSessionWorktreeBindings({
+      workspaceRoot: mainWin,
+      paneCwds: [mainWin],
+      transcript: [
+        `Edited ${wt1}/src/ServiceA.java`,
+        `Edited ${wt2}/src/ServiceB.java`,
+      ].join("\n"),
+      linkedWorktreesByMain: new Map([[mainWin.toLowerCase(), linked]]),
+      isWindows: true,
+    });
+    assert.equal(resRefBoth.activeWorktreeRoots.has(wt1.toLowerCase()), true);
+    assert.equal(resRefBoth.activeWorktreeRoots.has(wt2.toLowerCase()), true);
+
+    // 4. MSYS2 path conversion applies only in Windows context, never breaking POSIX paths
+    assert.equal(resolveNormalizedPath("C:/Dev/Global66", "/c/Dev/Global66/ms-wallet"), "C:/Dev/Global66/ms-wallet");
+    assert.equal(resolveNormalizedPath("/home/dev/ws", "/c/some/posix/path"), "/c/some/posix/path");
   });
 });
