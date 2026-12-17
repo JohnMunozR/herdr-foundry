@@ -42,6 +42,7 @@ import {
   isMatchingFeatureBranch,
   changedFilesMatchTranscript,
   evaluateRepoSessionActivity,
+  shouldLoadTranscriptForRepoAttribution,
   findBaselineRepoEntry,
   normalizeGitStatusMark,
   statFileEntry,
@@ -3568,5 +3569,77 @@ describe("changes-review review-logic", () => {
     assert.match(sessionReposSrc, /fsApi\.open\(jsonlPath, "r"\)/);
     assert.match(sessionReposSrc, /FileShare\]::ReadWrite/);
     assert.match(sessionReposSrc, /hasStat && stSize > 0 && stSize <= maxFullReadBytes/);
+  });
+
+  test("regression: shouldLoadTranscriptForRepoAttribution never drops attributed sibling repos into a 26->1->26 flip-flop loop once saved in sessionRepos", () => {
+    const wsRoot = "C:/Dev/Global66/ms-product-gateway";
+    const siblingRoot = "C:/Dev/Global66/ms-transaction";
+    const serviceResults = [
+      {
+        service: { id: ".", name: "ms-product-gateway", root: wsRoot, isSibling: false },
+        branch: "master",
+        headHash: "aaa111",
+        files: [{ path: "pom.xml", status: "M" }],
+        workingFiles: [{ path: "pom.xml", status: "M" }],
+      },
+      {
+        service: { id: "../ms-transaction", name: "ms-transaction", root: siblingRoot, isSibling: true },
+        branch: "nmunoz/dev/BMB-4685",
+        headHash: "bbb222",
+        files: [{ path: "src/main/java/PurposeTransactionServiceImpl.java", status: "M" }],
+        workingFiles: [],
+      },
+    ];
+    const baselineRepos = {
+      [wsRoot]: { startHead: "aaa111", dirtyFiles: {} },
+      [siblingRoot]: { startHead: "bbb222", dirtyFiles: {} },
+    };
+    const transcript = "Edited ../ms-transaction/src/main/java/PurposeTransactionServiceImpl.java";
+
+    // Simulate 3 consecutive refreshes: sibling gets added to sessionRepos on refresh 1,
+    // and refreshes 2 & 3 MUST still load transcript attribution so files never oscillate N -> 1 -> N.
+    let sessionRepos = [];
+    for (let round = 1; round <= 3; round += 1) {
+      const needsTranscript = shouldLoadTranscriptForRepoAttribution(serviceResults, {
+        workspaceRoot: wsRoot,
+        paneCwds: [wsRoot],
+        baselineRepos,
+        isFreshBaseline: false,
+        isWindows: true,
+      });
+      assert.equal(needsTranscript, true, `round ${round}: sibling repo with diffs must still check transcript even after being persisted in sessionRepos`);
+
+      const touched = [];
+      for (const res of serviceResults) {
+        const inWs = res.service.root === wsRoot;
+        const inSession = sessionRepos.includes(res.service.root);
+        const changedMatch = !inWs && needsTranscript
+          ? changedFilesMatchTranscript(res.service, res.files, transcript, true, false)
+          : false;
+        const active = evaluateRepoSessionActivity({
+          hasNewWorkingEdit: res.workingFiles.length > 0,
+          inPaneCwd: inWs,
+          inWorkspaceRoot: inWs,
+          inSessionRepos: inSession,
+          startHead: baselineRepos[res.service.root].startHead,
+          headHash: res.headHash,
+          changedFileMatchesTranscript: changedMatch,
+        });
+        if (active && res.files.length > 0) touched.push(res.service.root);
+      }
+      assert.deepEqual(touched, [wsRoot, siblingRoot], `round ${round}: both workspace and attributed sibling must stay visible`);
+      sessionRepos = touched;
+    }
+
+    // Main-only clean workspace with no sibling diffs does not need transcript loading
+    assert.equal(
+      shouldLoadTranscriptForRepoAttribution([serviceResults[0]], {
+        workspaceRoot: wsRoot,
+        paneCwds: [wsRoot],
+        baselineRepos,
+        isWindows: true,
+      }),
+      false,
+    );
   });
 });

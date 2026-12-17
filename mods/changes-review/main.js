@@ -45,6 +45,7 @@ import {
   changedFilesMatchTranscript,
   normalizeTranscriptForMatching,
   evaluateRepoSessionActivity,
+  shouldLoadTranscriptForRepoAttribution,
   findBaselineRepoEntry,
   normalizeSessionBaseline,
   getDiskSessionBaselinePath,
@@ -550,7 +551,11 @@ async function fsScanRepos(targetRoot, depth2 = true) {
     return [targetRoot];
   }
   const level1 = await safeReaddir(targetRoot, { withFileTypes: true });
-  const level1Names = extractScanDirNames(level1, DISCOVER_SKIP_DIRS);
+  let level1Names = extractScanDirNames(level1, DISCOVER_SKIP_DIRS);
+  if (!level1Names) {
+    const level1Plain = await safeReaddir(targetRoot);
+    level1Names = extractScanDirNames(level1Plain, DISCOVER_SKIP_DIRS);
+  }
   if (!level1Names) return null;
   const found = [];
   await runWithConcurrency(level1Names, DISCOVER_FS_CONCURRENCY, async (name1) => {
@@ -561,7 +566,11 @@ async function fsScanRepos(targetRoot, depth2 = true) {
     }
     if (!depth2) return;
     const level2 = await safeReaddir(p1, { withFileTypes: true });
-    const level2Names = extractScanDirNames(level2, DISCOVER_SKIP_DIRS);
+    let level2Names = extractScanDirNames(level2, DISCOVER_SKIP_DIRS);
+    if (!level2Names) {
+      const level2Plain = await safeReaddir(p1);
+      level2Names = extractScanDirNames(level2Plain, DISCOVER_SKIP_DIRS);
+    }
     if (!level2Names) return;
     await runWithConcurrency(level2Names, DISCOVER_FS_CONCURRENCY, async (name2) => {
       const p2 = join(p1, name2);
@@ -3009,26 +3018,19 @@ export default class ChangesReview extends View {
           );
           const normPaneCwds = tabPaneCwds.map((c) => normPathStr(c)).filter(Boolean);
 
-          const needTranscriptRepos = [];
-          for (const res of serviceResults) {
-            const normRoot = normPathStr(res.service?.root);
-            const cmpRoot = normCmpStr(normRoot, isWindows);
-            if (!normRoot || res.error || shadowedMainRoots.has(cmpRoot)) continue;
-            const inPaneCwd = normPaneCwds.some((c) => isSameOrChildPath(c, normRoot, isWindows));
-            const inWorkspaceRoot = Boolean((cmpWs && cmpRoot === cmpWs) || activeWorktreeRoots.has(cmpRoot));
-            const sameFeatureBranch = isMatchingFeatureBranch(res.branch || res.service?.branch, activeFeatureBranches);
-            if (prevSessionRepos.has(cmpRoot) || inPaneCwd || inWorkspaceRoot || sameFeatureBranch) continue;
-            const bRepo = findBaselineRepoEntry(sessionBaseline.repos, normRoot, isWindows);
-            const headMoved = Boolean(!baselineInit.isFresh && bRepo?.startHead && res.headHash && bRepo.startHead !== res.headHash);
-            const unbaselinedNoMtime = Boolean(!baselineInit.isFresh && !bRepo && (res.workingFiles || []).some((f) => !Number(f?.mtimeMs || 0)));
-            const hasDiffFiles = Array.isArray(res.files) && res.files.length > 0;
-            if (headMoved || unbaselinedNoMtime || hasDiffFiles) {
-              needTranscriptRepos.push(res);
-            }
-          }
+          const needsSessionTranscript = shouldLoadTranscriptForRepoAttribution(serviceResults, {
+            workspaceRoot,
+            paneCwds: tabPaneCwds,
+            activeWorktreeRoots,
+            shadowedMainRoots,
+            activeFeatureBranches,
+            baselineRepos: sessionBaseline.repos,
+            isFreshBaseline: Boolean(baselineInit.isFresh),
+            isWindows,
+          });
 
-          let sessionTranscript = "";
-          if (needTranscriptRepos.length > 0 && tabTermAddrs.length > 0) {
+          let sessionTranscript = sessionTranscriptLoaded ? sessionTranscriptText : "";
+          if (needsSessionTranscript && tabTermAddrs.length > 0) {
             sessionTranscript = await ensureSessionTranscript("transcript");
             if (isStale()) return;
           }

@@ -1045,6 +1045,55 @@ export function evaluateRepoSessionActivity({
   return Boolean(headMoved && (repoMatchesTranscript || inSessionRepos));
 }
 
+/**
+ * Determine whether any snapshotted repository needs transcript/changed-file
+ * attribution during session filtering.
+ *
+ * IMPORTANT: Do NOT skip repositories merely because they are already in
+ * `prevSessionRepos` — `evaluateRepoSessionActivity` does not treat
+ * `inSessionRepos` alone as self-sufficient when `headHash === startHead`,
+ * so skipping transcript checks for `prevSessionRepos` causes an alternating
+ * drop/re-add oscillation (`filesCount: N -> 1 -> N -> 1`) across refreshes.
+ */
+export function shouldLoadTranscriptForRepoAttribution(
+  serviceResults,
+  {
+    workspaceRoot = "",
+    paneCwds = [],
+    activeWorktreeRoots = null,
+    shadowedMainRoots = null,
+    activeFeatureBranches = null,
+    baselineRepos = null,
+    isFreshBaseline = false,
+    isWindows = false,
+  } = {},
+) {
+  const list = Array.isArray(serviceResults) ? serviceResults : [];
+  if (list.length === 0) return false;
+  const cmpWs = workspaceRoot ? normCmpStr(workspaceRoot, isWindows) : "";
+  const normPaneCwds = (Array.isArray(paneCwds) ? paneCwds : []).map((c) => normPathStr(c)).filter(Boolean);
+  const wtSet = activeWorktreeRoots instanceof Set ? activeWorktreeRoots : new Set();
+  const shadowSet = shadowedMainRoots instanceof Set ? shadowedMainRoots : new Set();
+
+  for (const res of list) {
+    const normRoot = normPathStr(res?.service?.root);
+    const cmpRoot = normCmpStr(normRoot, isWindows);
+    if (!normRoot || res?.error || (cmpRoot && shadowSet.has(cmpRoot))) continue;
+    const inPaneCwd = normPaneCwds.some((c) => isSameOrChildPath(c, normRoot, isWindows));
+    const inWorkspaceRoot = Boolean((cmpWs && cmpRoot === cmpWs) || (cmpRoot && wtSet.has(cmpRoot)));
+    const sameFeatureBranch = isMatchingFeatureBranch(res?.branch || res?.service?.branch, activeFeatureBranches);
+    if (inPaneCwd || inWorkspaceRoot || sameFeatureBranch) continue;
+    const bRepo = baselineRepos ? findBaselineRepoEntry(baselineRepos, normRoot, isWindows) : null;
+    const headMoved = Boolean(!isFreshBaseline && bRepo?.startHead && res?.headHash && bRepo.startHead !== res.headHash);
+    const unbaselinedNoMtime = Boolean(!isFreshBaseline && !bRepo && (res?.workingFiles || []).some((f) => !Number(f?.mtimeMs || 0)));
+    const hasDiffFiles = Array.isArray(res?.files) && res.files.length > 0;
+    if (headMoved || unbaselinedNoMtime || hasDiffFiles) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function normBaselineRoot(p) {
   return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
 }
