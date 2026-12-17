@@ -362,4 +362,91 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     assert.equal(resolveNormalizedPath("C:/Dev/Global66", "/c/Dev/Global66/ms-wallet"), "C:/Dev/Global66/ms-wallet");
     assert.equal(resolveNormalizedPath("/home/dev/ws", "/c/some/posix/path"), "/c/some/posix/path");
   });
+
+  test("regression: cp from main repo to worktree, read-only chained segments, and git worktree add do not un-shadow main checkout", () => {
+    const mainTx = "C:/Dev/Global66/ms-transaction";
+    const wtNew = "C:/Dev/Global66/worktrees/ms-transaction-dev-4685";
+    const wtOld = "C:/Dev/Global66/worktrees/ms-transaction-prod-4483";
+
+    const jsonl = [
+      JSON.stringify({
+        type: "assistant",
+        cwd: mainTx,
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              name: "Bash",
+              input: {
+                command: "git fetch origin && git worktree add ../worktrees/ms-transaction-dev-4685 -b nmunoz/dev/BMB-4685 origin/development",
+              },
+            },
+            {
+              type: "tool_use",
+              name: "Bash",
+              input: {
+                command: "cp ./src/main/resources/application-dev.yml ../worktrees/ms-transaction-dev-4685/src/main/resources/application-dev.yml",
+              },
+            },
+            {
+              type: "tool_use",
+              name: "Bash",
+              input: {
+                command: "cat C:/Dev/Global66/ms-transaction/src/main/resources/application-dev.yml > C:/Dev/Global66/worktrees/ms-transaction-dev-4685/src/main/resources/application-dev.yml",
+              },
+            },
+            {
+              type: "tool_use",
+              name: "Edit",
+              input: {
+                file_path: "C:\\Dev\\Global66\\worktrees\\ms-transaction-dev-4685\\src\\main\\java\\Service.java",
+              },
+            },
+            {
+              type: "tool_use",
+              name: "Bash",
+              input: {
+                command: "git -C /c/Dev/Global66/ms-transaction status && git -C /c/Dev/Global66/worktrees/ms-transaction-dev-4685 commit -m 'feat(BMB-4685)'",
+              },
+            },
+          ],
+        },
+      }),
+    ].join("\n");
+
+    const signals = extractSessionSignalsFromJsonl(jsonl, { isWindows: true, homeDir: "C:/Users/dev" });
+    // Source file in main repo copied to worktree or read via cat must NOT appear as an edited path in main checkout
+    assert.equal(
+      signals.editedPaths.some((p) => p.toLowerCase().includes("ms-transaction/src/")),
+      false,
+      `cp/cat source paths in main checkout must not be marked edited: ${JSON.stringify(signals.editedPaths)}`,
+    );
+    assert.equal(
+      signals.editedPaths.some((p) => p.toLowerCase().startsWith(wtNew.toLowerCase())),
+      true,
+    );
+
+    const wtRes = resolveSessionWorktreeBindings({
+      workspaceRoot: mainTx,
+      paneCwds: [mainTx],
+      transcript: signals.commandText,
+      editedPaths: signals.editedPaths,
+      extraWorktreeAddTargets: signals.worktreeAddTargets,
+      homeDir: "C:/Users/dev",
+      linkedWorktreesByMain: new Map([
+        [
+          mainTx.toLowerCase(),
+          [
+            { root: wtNew, name: "ms-transaction-dev-4685", mainRepoRoot: mainTx, branch: "nmunoz/dev/BMB-4685" },
+            { root: wtOld, name: "ms-transaction-prod-4483", mainRepoRoot: mainTx, branch: "nmunoz/prod/BMB-4483" },
+          ],
+        ],
+      ]),
+      isWindows: true,
+    });
+
+    assert.equal(wtRes.activeWorktreeRoots.has(wtNew.toLowerCase()), true, "new session worktree must be active");
+    assert.equal(wtRes.activeWorktreeRoots.has(wtOld.toLowerCase()), false, "old untouched worktree must not leak");
+    assert.equal(wtRes.shadowedMainRoots.has(mainTx.toLowerCase()), true, "main checkout with old BMB-4483 branch must be shadowed");
+  });
 });

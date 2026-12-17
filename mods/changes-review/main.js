@@ -2521,7 +2521,7 @@ export default class ChangesReview extends View {
           // and external worktrees anywhere on disk without relying solely on shallow folder scans).
           const seedDirs = new Set();
           const addSeedPath = (rawPath, isDir = false) => {
-            const norm = resolveNormalizedPath("", rawPath, userHomeDir);
+            const norm = resolveNormalizedPath("", rawPath, userHomeDir, isWindows);
             if (!norm) return;
             if (norm.includes("/.git/") || norm.endsWith("/.git")) return;
             const target = isDir ? norm : (getParentDir(norm) || norm);
@@ -2539,10 +2539,10 @@ export default class ChangesReview extends View {
           for (const p of sessionEditedPaths) addSeedPath(p, false);
           for (const addEntry of sessionWorktreeAddTargets) {
             const baseCands = [];
-            if (addEntry.gitCwd) baseCands.push(resolveNormalizedPath(normWs, addEntry.gitCwd, userHomeDir));
+            if (addEntry.gitCwd) baseCands.push(resolveNormalizedPath(normWs, addEntry.gitCwd, userHomeDir, isWindows));
             baseCands.push(normWs, ...tabPaneCwds);
             for (const base of baseCands) {
-              const resolved = resolveNormalizedPath(base, addEntry.path, userHomeDir);
+              const resolved = resolveNormalizedPath(base, addEntry.path, userHomeDir, isWindows);
               if (resolved) addSeedPath(resolved, true);
             }
           }
@@ -3037,7 +3037,7 @@ export default class ChangesReview extends View {
             : "";
 
           const normSessionEditedPaths = sessionEditedPaths
-            .map((p) => resolveNormalizedPath("", p, userHomeDir))
+            .map((p) => resolveNormalizedPath("", p, userHomeDir, isWindows))
             .filter(Boolean);
 
           for (const res of serviceResults) {

@@ -588,6 +588,189 @@ const AGY_SHELL_TOOL_NAMES = new Set(["run_command", "bash", "shell"]);
 const MUTATING_SHELL_CMD_RE =
   /\b(?:git\s+(?:-\S+(?:\s+\S+)?\s+)*(?:worktree\s+add|commit|add|mv|rm|checkout|switch)|sed\s+-i|tee|touch|mkdir|cp)\b|(?:^|[^-])>{1,2}\s*\S/i;
 
+const REDIRECT_TARGET_RE = /(?:^|[^-])>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/g;
+const GIT_WORKTREE_ADD_SEG_RE = /\bgit\s+(?:-\S+(?:\s+\S+)?\s+)*worktree\s+add\b/i;
+const GIT_MUTATING_SUBCMDS = new Set(["add", "commit", "mv", "rm", "checkout", "switch"]);
+const GIT_FILE_MUTATING_SUBCMDS = new Set(["add", "mv", "rm"]);
+const GIT_VALUE_FLAGS = new Set([
+  "-C", "-c", "-m", "--message", "-b", "-B", "-F", "--file", "-t", "--template", "--author", "--date",
+]);
+const CP_VALUE_FLAGS = new Set(["-t", "--target-directory", "-S", "--suffix", "--backup"]);
+const TOUCH_MKDIR_VALUE_FLAGS = new Set(["-m", "--mode", "-t", "-d", "--date", "-r", "--reference"]);
+
+function stripLeadingEnvAssignments(tokens) {
+  let idx = 0;
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+    idx += 1;
+  }
+  return tokens.slice(idx);
+}
+
+function stripInlineRedirectTokens(tokens) {
+  const out = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (/^(?:\d+)?>>?$/.test(tok)) {
+      i += 1; // skip redirect target
+      continue;
+    }
+    if (/^(?:\d+)?>>?.+/.test(tok)) continue;
+    out.push(tok);
+  }
+  return out;
+}
+
+function extractMutatedPathsFromShellSegment(seg, curCwd, { homeDir = "", isWindows = false } = {}) {
+  const rawSeg = String(seg || "").trim();
+  if (!rawSeg || !MUTATING_SHELL_CMD_RE.test(rawSeg)) return [];
+  // `git worktree add` targets are already captured by `extractWorktreeAddTargetsFromTranscript`
+  // and never mutate files inside the main checkout.
+  if (GIT_WORKTREE_ADD_SEG_RE.test(rawSeg)) return [];
+
+  const mutated = [];
+  const pushTarget = (rawTok, base) => {
+    const clean = String(rawTok || "").trim().replace(/^[("'`]+|[)"'`,;]+$/g, "");
+    if (!clean || clean.startsWith("/dev/")) return;
+    const norm = resolveNormalizedPath(base, clean, homeDir, isWindows);
+    if (norm) mutated.push(norm);
+  };
+
+  // Capture explicit output redirection targets (`> target`, `>> target`) without harvesting read-only inputs.
+  REDIRECT_TARGET_RE.lastIndex = 0;
+  let redirMatch;
+  while ((redirMatch = REDIRECT_TARGET_RE.exec(rawSeg)) !== null) {
+    const target = redirMatch[1] || redirMatch[2] || redirMatch[3] || "";
+    if (target) pushTarget(target, curCwd);
+  }
+
+  const rawTokens = stripLeadingEnvAssignments(tokenizeSimpleShellArgs(rawSeg));
+  const tokens = stripInlineRedirectTokens(rawTokens);
+  if (tokens.length === 0) return mutated;
+
+  const cmd = String(tokens[0] || "").replace(/^.*\//, "").toLowerCase();
+
+  if (cmd === "cp") {
+    let targetDir = "";
+    const positionals = [];
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok === "--") {
+        for (let j = i + 1; j < tokens.length; j += 1) positionals.push(tokens[j]);
+        break;
+      }
+      if (tok.startsWith("--target-directory=")) {
+        targetDir = tok.slice("--target-directory=".length);
+        continue;
+      }
+      if (CP_VALUE_FLAGS.has(tok) && i + 1 < tokens.length) {
+        if (tok === "-t" || tok === "--target-directory") targetDir = tokens[i + 1];
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      positionals.push(tok);
+    }
+    // `cp SRC... DEST` only writes to `DEST` (or `-t DIR`), NEVER to `SRC`.
+    if (targetDir) {
+      pushTarget(targetDir, curCwd);
+    } else if (positionals.length >= 2) {
+      pushTarget(positionals[positionals.length - 1], curCwd);
+    }
+    return mutated;
+  }
+
+  if (cmd === "tee") {
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok === "--") continue;
+      if (tok.startsWith("-")) continue;
+      pushTarget(tok, curCwd);
+    }
+    return mutated;
+  }
+
+  if (cmd === "touch" || cmd === "mkdir") {
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok === "--") continue;
+      if (TOUCH_MKDIR_VALUE_FLAGS.has(tok) && i + 1 < tokens.length) {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      pushTarget(tok, curCwd);
+    }
+    return mutated;
+  }
+
+  if (cmd === "sed") {
+    let hasInPlace = false;
+    let hasExplicitScript = false;
+    const positionals = [];
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok === "-i" || tok.startsWith("-i") || tok === "--in-place" || tok.startsWith("--in-place=")) {
+        hasInPlace = true;
+        continue;
+      }
+      if ((tok === "-e" || tok === "-f" || tok === "--expression" || tok === "--file") && i + 1 < tokens.length) {
+        hasExplicitScript = true;
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      positionals.push(tok);
+    }
+    if (hasInPlace) {
+      const fileArgs = hasExplicitScript ? positionals : positionals.slice(1);
+      for (const f of fileArgs) pushTarget(f, curCwd);
+    }
+    return mutated;
+  }
+
+  if (cmd === "git") {
+    let segCwd = curCwd;
+    let subcmd = "";
+    let subcmdIdx = -1;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok === "-C" && i + 1 < tokens.length) {
+        const resolvedDir = resolveNormalizedPath(segCwd, tokens[i + 1], homeDir, isWindows);
+        if (resolvedDir) segCwd = resolvedDir;
+        i += 1;
+        continue;
+      }
+      if (GIT_VALUE_FLAGS.has(tok) && i + 1 < tokens.length) {
+        i += 1;
+        continue;
+      }
+      if (tok.startsWith("-")) continue;
+      subcmd = tok.toLowerCase();
+      subcmdIdx = i;
+      break;
+    }
+    if (!GIT_MUTATING_SUBCMDS.has(subcmd)) return mutated;
+    // Attribute the mutated git repo root (e.g. `git -C <worktree> commit`) so worktrees
+    // receive session attribution even when no individual file path arguments were passed.
+    if (segCwd) mutated.push(segCwd);
+    if (GIT_FILE_MUTATING_SUBCMDS.has(subcmd)) {
+      for (let i = subcmdIdx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i];
+        if (tok === "--") continue;
+        if (GIT_VALUE_FLAGS.has(tok) && i + 1 < tokens.length) {
+          i += 1;
+          continue;
+        }
+        if (tok.startsWith("-")) continue;
+        if (looksLikePathToken(tok)) pushTarget(tok, segCwd);
+      }
+    }
+    return mutated;
+  }
+
+  return mutated;
+}
+
 function looksLikePathToken(rawTok) {
   const s = String(rawTok || "").trim().replace(/^[("'`]+|[)"'`,;]+$/g, "");
   if (!s || s.length < 2) return false;
@@ -653,29 +836,19 @@ export function extractSessionSignalsFromJsonl(jsonlText, { isWindows = false, h
 
     if (!MUTATING_SHELL_CMD_RE.test(flattened)) return;
 
-    let curCwd = normPathStr(baseCwd);
+    let curCwd = resolveNormalizedPath("", baseCwd, homeDir, isWindows);
     for (const seg of splitShellChainSegments(flattened)) {
       const cdDir = parseCdSegmentDir(seg);
       if (cdDir) {
-        const nextDir = resolveNormalizedPath(curCwd, cdDir, homeDir);
+        const nextDir = resolveNormalizedPath(curCwd, cdDir, homeDir, isWindows);
         if (nextDir) {
           curCwd = nextDir;
         }
         continue;
       }
-      const tokens = tokenizeSimpleShellArgs(seg);
-      let segCwd = curCwd;
-      for (let i = 0; i < tokens.length; i += 1) {
-        const tok = tokens[i];
-        if (tok === "-C" && i + 1 < tokens.length) {
-          const resolvedDir = resolveNormalizedPath(curCwd, tokens[i + 1], homeDir);
-          if (resolvedDir) segCwd = resolvedDir;
-          i += 1;
-          continue;
-        }
-        if (looksLikePathToken(tok)) {
-          pushEditedPath(tok, segCwd);
-        }
+      const segMutated = extractMutatedPathsFromShellSegment(seg, curCwd, { homeDir, isWindows });
+      for (const p of segMutated) {
+        pushEditedPath(p, "");
       }
     }
   };
