@@ -1696,4 +1696,67 @@ describe("AgentChat end-to-end functional flows", () => {
       await fs.rm(fakeHome, { recursive: true, force: true });
     }
   });
+
+  it("renders frameless Antigravity-style shimmering action text and elapsed timer without a modal box", async () => {
+    const findNode = (root, id) => {
+      if (!root || typeof root !== "object") return null;
+      if (root._id === id) return root;
+      for (const ch of root._children || []) {
+        const hit = findNode(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectStr = (node, out = []) => {
+      if (typeof node === "string") out.push(node);
+      else if (node && typeof node === "object") {
+        for (const ch of node._children || []) collectStr(ch, out);
+      }
+      return out;
+    };
+
+    const now = Date.now();
+    setWorld({
+      agentsList: [
+        { address: "t1", pane: "p1", tab: "tb-a", status: "working", since: now - 52_000, app: "claude-code", focused: true },
+      ],
+    });
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.render(cx);
+    await cx.flush();
+
+    // 1. Thinking state -> "Thinking" + "52s"
+    view.groupedItems = [
+      { id: "u-1", kind: "user", text: "Analiza esto" },
+      { id: "th-1", kind: "thinking", text: "Revisando..." },
+    ];
+    view.shimmerNow = 400;
+    const treeThink = view.render(cx);
+    const shimmerEl = findNode(treeThink, "agent-chat-working-shimmer");
+    const elapsedEl = findNode(treeThink, "agent-chat-working-elapsed");
+    assert.ok(shimmerEl, "expected frameless shimmer container");
+    assert.equal(collectStr(shimmerEl).join(""), "Thinking");
+    assert.equal(shimmerEl._children.length, "Thinking".length);
+    assert.ok(elapsedEl, "expected elapsed duration node");
+    assert.match(collectStr(elapsedEl).join(""), /^5\ds$/);
+    assert.equal(collectStr(treeThink).join("").includes("is thinking"), false);
+
+    // 2. Running tool call -> "Editing main.js"
+    view.groupedItems = [
+      { id: "u-1", kind: "user", text: "Edita main.js" },
+      { id: "tg-1", kind: "tool_group", calls: [{ toolName: "Edit", filePath: "/repo/main.js", status: "running" }] },
+    ];
+    const treeTool = view.render(cx);
+    assert.equal(collectStr(findNode(treeTool, "agent-chat-working-shimmer")).join(""), "Editing main.js");
+
+    // 3. Default working state (no thinking/tool yet) -> "Working"
+    view.groupedItems = [{ id: "u-1", kind: "user", text: "Hola" }];
+    const treeWork = view.render(cx);
+    assert.equal(collectStr(findNode(treeWork, "agent-chat-working-shimmer")).join(""), "Working");
+
+    view.close();
+  });
 });

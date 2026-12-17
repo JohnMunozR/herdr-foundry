@@ -54,6 +54,7 @@ import {
   computePasteCaretTarget,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  computeTextShimmerColors,
   createChatDraftStore,
   createOptimisticUserMessage,
   createSeenMarkerTracker,
@@ -400,6 +401,7 @@ export default class AgentChat extends View {
     this.workingStartedAt = 0;
     this.workingPulse = 0;
     this.breathPhase = 0;
+    this.shimmerNow = Date.now();
     this.seenRowIds = new Set();
     this.rowEnterTimes = new Map();
     this.hasLoadedInitialRows = false;
@@ -562,12 +564,9 @@ export default class AgentChat extends View {
       this.sending ||
       now < this.awaitingReplyUntil;
     if (!isThinking && !hasEnteringRows) return;
-    if (!hasEnteringRows) {
-      this.breathTickCounter = (this.breathTickCounter + 1) % 3;
-      if (this.breathTickCounter !== 0) return;
-    }
     if (isThinking) {
-      // Time-based phase (1.8s smooth breathing cycle) immune to timer jitter
+      // Smooth 80ms tick for left-to-right text shimmer wave (zero work when idle)
+      this.shimmerNow = now;
       const CYCLE_MS = 1800;
       this.breathPhase = ((now % CYCLE_MS) / CYCLE_MS) * Math.PI * 2;
     }
@@ -579,18 +578,26 @@ export default class AgentChat extends View {
       this.cancelPendingSeenTask();
       return;
     }
-    const { agent, terminal } = this.resolveCurrentContext();
+    const { activeTab, agent, terminal } = this.resolveCurrentContext();
     if (!agent) {
       this.cancelPendingSeenTask();
       return;
     }
     this.scheduleMarkAgentSeen(agent, terminal, cx);
     this.pollCounter += 1;
+    const now = Date.now();
+    if (agent.status === "working") {
+      if (!this.workingStartedAt) {
+        this.workingStartedAt = Number(agent.since || activeTab?.working_since || now);
+      }
+    } else if (!this.sending && now >= this.awaitingReplyUntil) {
+      this.workingStartedAt = 0;
+    }
     const isActive =
       agent.status === "working" ||
       agent.status === "blocked" ||
       this.sending ||
-      Date.now() < this.awaitingReplyUntil ||
+      now < this.awaitingReplyUntil ||
       this.getActivePendingUserMessages().length > 0;
     if (isActive) {
       this.workingPulse = (this.workingPulse + 1) % 3;
@@ -876,6 +883,13 @@ export default class AgentChat extends View {
       if (!agent?.address) return;
       const prevStatus = this.activeAgent?.status || null;
       this.activeAgent = agent;
+      if (agent.status === "working") {
+        if (!this.workingStartedAt) {
+          this.workingStartedAt = Number(agent.since || activeTab?.working_since || Date.now());
+        }
+      } else if (!this.sending && Date.now() >= this.awaitingReplyUntil) {
+        this.workingStartedAt = 0;
+      }
       const kind = detectAgentKind(agent);
       const cwd = pane?.cwd || space?.folder || "";
       const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
@@ -3427,9 +3441,10 @@ export default class AgentChat extends View {
     }
   }
 
-  renderWorkingBanner(agent, t) {
+  renderWorkingBanner(agent, t, activeTab = null) {
     const activity = describeWorkingActivity({
       agent,
+      tab: activeTab,
       groupedItems: this.groupedItems,
       sending: this.sending,
       awaitingReply: Date.now() < this.awaitingReplyUntil,
@@ -3440,55 +3455,62 @@ export default class AgentChat extends View {
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
     const pad = this.columnPad();
-    const dimDot = p.lineStrong;
+    const shimmerChars = computeTextShimmerColors(activity.shimmerText || "Working", {
+      now: this.shimmerNow || Date.now(),
+      baseColor: p.inkMuted,
+      highlightColor: p.inkPrimary,
+    });
 
     return div()
+      .id("agent-chat-working")
       .w_full()
       .pl(pad)
       .pr(pad)
-      .pt(10)
-      .pb(8)
+      .pt(6)
+      .pb(6)
       .flex_none()
       .child(
         h_flex()
-          .w_full()
-          .h(34)
-          .px(12)
-          .gap(10)
           .items_center()
-          .rounded(RADIUS_SM)
-          .bg(p.canvas)
-          .border_1()
-          .border_color(p.line)
-          .child(this.renderBreathingDot(p.signalRed, 14))
-          .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .font_family(fonts.sans)
-              .text_size(12)
-              .font_medium()
-              .text_color(p.inkPrimary)
-              .child(activity.label),
-          )
+          .gap(8)
           .child(
             h_flex()
-              .gap(4)
+              .id("agent-chat-working-shimmer")
               .items_center()
+              .gap(0)
               .flex_none()
-              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 0 ? p.signalRed : dimDot))
-              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 1 ? p.signalRed : dimDot))
-              .child(div().w(5).h(5).rounded_full().bg(this.workingPulse === 2 ? p.signalRed : dimDot)),
+              .children(
+                shimmerChars.map((ch) =>
+                  div()
+                    .font_family(fonts.sans)
+                    .text_size(12.5)
+                    .font_medium()
+                    .text_color(ch.color)
+                    .child(ch.char),
+                ),
+              ),
           )
-          .when(activity.elapsedSec > 0, (el) =>
+          .when(Boolean(activity.detail), (el) =>
             el.child(
               div()
-                .flex_none()
+                .max_w(320)
+                .min_w(0)
+                .truncate()
                 .font_family(fonts.mono)
-                .text_size(10.5)
+                .text_size(11.5)
                 .text_color(p.inkMuted)
-                .child(`${activity.elapsedSec}s`),
+                .child(activity.detail),
+            ),
+          )
+          .when(Boolean(activity.elapsedText), (el) =>
+            el.child(
+              div()
+                .id("agent-chat-working-elapsed")
+                .flex_none()
+                .font_family(fonts.sans)
+                .text_size(12)
+                .text_color(p.inkMuted)
+                .child(activity.elapsedText),
             ),
           ),
       );
@@ -5092,7 +5114,7 @@ export default class AgentChat extends View {
       }
 
       const hasEarlier = (this.groupedItems?.length || 0) > (this.visibleRows?.length || 0);
-      const workingBannerEl = this.renderWorkingBanner(agent, t);
+      const workingBannerEl = this.renderWorkingBanner(agent, t, activeTab);
       const blockedCardEl = this.blockedCard ? this.renderBlockedCard(t, mono, cx) : null;
       const latestLinksEl = !blockedCardEl ? this.renderLatestLinksBar(t) : null;
 

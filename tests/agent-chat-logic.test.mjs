@@ -19,6 +19,7 @@ import {
   computePasteCaretTarget,
   computeRowEnterMotion,
   computeTableColumnLayout,
+  computeTextShimmerColors,
   createChatDraftStore,
   createOptimisticUserMessage,
   createSeenMarkerTracker,
@@ -39,8 +40,10 @@ import {
   extractToolFilePath,
   formatMessageWithAttachments,
   formatRelativeAge,
+  formatRunningToolAction,
   formatSubagentUsage,
   formatTokenCount,
+  formatWorkingElapsed,
   getModelPresetsForAgent,
   groupChatItems,
   isSlashCommandMessage,
@@ -537,8 +540,10 @@ test("layout-settings font discovery, filtering, and normalization", () => {
     now: 17_000,
   });
   assert.equal(working.active, true);
-  assert.equal(working.label, "Running · Edited main.js");
+  assert.equal(working.shimmerText, "Editing main.js");
+  assert.equal(working.label, "Editing main.js");
   assert.equal(working.elapsedSec, 7);
+  assert.equal(working.elapsedText, "7s");
 
   assert.equal(describeWorkingActivity({ agent: { app: "claude-code", status: "idle" } }), null);
 
@@ -2270,4 +2275,73 @@ test("createOptimisticUserMessage and reconcileOptimisticMessages display sent p
   // Expired pending messages beyond TTL are dropped cleanly
   const rExpired = reconcileOptimisticMessages([], [termMsg], { now: 90_000, ttlMs: 45_000 });
   assert.deepEqual(rExpired.remaining, []);
+});
+
+test("computeTextShimmerColors sweeps left-to-right and describeWorkingActivity surfaces live action and elapsed duration", () => {
+  // Shimmer peak moves monotonically left -> middle -> right across "Working"
+  const early = computeTextShimmerColors("Working", { now: 250, cycleMs: 1500, baseColor: "#7D7D76", highlightColor: "#F3F3EE" });
+  const mid = computeTextShimmerColors("Working", { now: 580, cycleMs: 1500, baseColor: "#7D7D76", highlightColor: "#F3F3EE" });
+  const late = computeTextShimmerColors("Working", { now: 900, cycleMs: 1500, baseColor: "#7D7D76", highlightColor: "#F3F3EE" });
+  const rest = computeTextShimmerColors("Working", { now: 1350, cycleMs: 1500, baseColor: "#7D7D76", highlightColor: "#F3F3EE" });
+
+  assert.equal(early.length, 7);
+  const peakIdx = (arr) => arr.reduce((best, item, i) => (item.intensity > arr[best].intensity ? i : best), 0);
+  assert.ok(peakIdx(early) < peakIdx(mid), "shimmer peak should advance from left toward middle");
+  assert.ok(peakIdx(mid) < peakIdx(late), "shimmer peak should advance from middle toward right");
+  assert.ok(rest.every((c) => c.intensity === 0 && c.color === "#7d7d76"), "shimmer should rest cleanly at baseColor between sweeps");
+
+  // Elapsed formatting
+  assert.equal(formatWorkingElapsed(0), "0s");
+  assert.equal(formatWorkingElapsed(52), "52s");
+  assert.equal(formatWorkingElapsed(72), "1m 12s");
+  assert.equal(formatWorkingElapsed(120), "2m");
+  assert.equal(formatWorkingElapsed(3660), "1h 1m");
+
+  // Running tool actions
+  assert.deepEqual(formatRunningToolAction({ toolName: "Read", filePath: "/repo/src/app.js" }), {
+    action: "Reading app.js",
+    detail: "",
+  });
+  assert.deepEqual(formatRunningToolAction({ toolName: "Bash", summary: "npm test" }), {
+    action: "Running command",
+    detail: "npm test",
+  });
+  assert.deepEqual(formatRunningToolAction({ toolName: "Grep", summary: 'Searched "auth"' }), {
+    action: "Searching",
+    detail: '"auth"',
+  });
+
+  // Thinking, Writing, Working, and ignoring stale agent.since when sending
+  const thinking = describeWorkingActivity({
+    agent: { app: "claude-code", status: "working", since: 100_000 },
+    groupedItems: [
+      { kind: "user", text: "Help" },
+      { kind: "thinking", text: "Analyzing..." },
+    ],
+    now: 152_000,
+  });
+  assert.equal(thinking.shimmerText, "Thinking");
+  assert.equal(thinking.elapsedText, "52s");
+
+  const writing = describeWorkingActivity({
+    agent: { app: "claude-code", status: "working", since: 100_000 },
+    groupedItems: [
+      { kind: "user", text: "Help" },
+      { kind: "assistant", markdown: "Here is the answer" },
+    ],
+    now: 112_000,
+  });
+  assert.equal(writing.shimmerText, "Writing");
+  assert.equal(writing.elapsedText, "12s");
+
+  // While sending (agent still "done" with stale since from 10 minutes ago), use startedAt instead of stale agent.since
+  const sendingAct = describeWorkingActivity({
+    agent: { app: "claude-code", status: "done", since: 10_000 },
+    sending: true,
+    startedAt: 600_000,
+    now: 602_000,
+  });
+  assert.equal(sendingAct.shimmerText, "Sending");
+  assert.equal(sendingAct.elapsedSec, 2);
+  assert.equal(sendingAct.elapsedText, "2s");
 });

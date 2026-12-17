@@ -1472,39 +1472,230 @@ export function extractMarkdownLinks(markdown, maxLinks = 8) {
   return links;
 }
 
+export const SHIMMER_CYCLE_MS = 1500;
+
+function parseHexRgb(hex) {
+  if (typeof hex !== "string" || !hex.startsWith("#")) return null;
+  let raw = hex.slice(1);
+  if (raw.length === 3) {
+    raw = raw[0] + raw[0] + raw[1] + raw[1] + raw[2] + raw[2];
+  }
+  if (raw.length !== 6 && raw.length !== 8) return null;
+  const r = parseInt(raw.slice(0, 2), 16);
+  const g = parseInt(raw.slice(2, 4), 16);
+  const b = parseInt(raw.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null;
+  return [r, g, b];
+}
+
+function formatHexRgb(r, g, b) {
+  const clamp = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return `#${clamp(r)}${clamp(g)}${clamp(b)}`;
+}
+
 /**
- * Derive the live working-indicator label and elapsed seconds while an agent is responding.
+ * Compute per-character colors for a smooth left-to-right light shimmer wave
+ * sweeping across `text` from `baseColor` to `highlightColor`.
+ */
+export function computeTextShimmerColors(
+  text,
+  {
+    now = 0,
+    cycleMs = SHIMMER_CYCLE_MS,
+    baseColor = "#7D7D76",
+    highlightColor = "#F3F3EE",
+    spread = 1.65,
+    sweepPortion = 0.78,
+  } = {},
+) {
+  const chars = Array.from(String(text || ""));
+  if (chars.length === 0) return [];
+
+  const baseRgb = parseHexRgb(baseColor);
+  const highRgb = parseHexRgb(highlightColor);
+  if (!baseRgb || !highRgb) {
+    return chars.map((char) => ({ char, color: baseColor, intensity: 0 }));
+  }
+
+  const safeCycle = Number.isFinite(Number(cycleMs)) && Number(cycleMs) > 0 ? Number(cycleMs) : SHIMMER_CYCLE_MS;
+  const safeNow = Number.isFinite(Number(now)) ? Number(now) : 0;
+  const safeSpread = Number.isFinite(Number(spread)) && Number(spread) > 0 ? Number(spread) : 1.65;
+  const safePortion =
+    Number.isFinite(Number(sweepPortion)) && Number(sweepPortion) > 0 && Number(sweepPortion) <= 1
+      ? Number(sweepPortion)
+      : 0.78;
+
+  const phase = (((safeNow % safeCycle) + safeCycle) % safeCycle) / safeCycle;
+  if (phase >= safePortion) {
+    const restHex = formatHexRgb(baseRgb[0], baseRgb[1], baseRgb[2]);
+    return chars.map((char) => ({ char, color: restHex, intensity: 0 }));
+  }
+
+  const progress = phase / safePortion;
+  const startPos = -safeSpread * 1.4;
+  const endPos = (chars.length - 1) + safeSpread * 1.8;
+  const center = startPos + (endPos - startPos) * progress;
+  const denom = 2 * safeSpread * safeSpread;
+
+  return chars.map((char, idx) => {
+    const dist = idx - center;
+    const rawIntensity = Math.exp(-(dist * dist) / denom);
+    const intensity = rawIntensity < 0.01 ? 0 : rawIntensity;
+    const color = formatHexRgb(
+      baseRgb[0] + (highRgb[0] - baseRgb[0]) * intensity,
+      baseRgb[1] + (highRgb[1] - baseRgb[1]) * intensity,
+      baseRgb[2] + (highRgb[2] - baseRgb[2]) * intensity,
+    );
+    return { char, color, intensity };
+  });
+}
+
+/**
+ * Format elapsed working duration cleanly (e.g., "0s", "52s", "1m 12s", "1h 4m").
+ */
+export function formatWorkingElapsed(elapsedSec) {
+  const secs = Number.isFinite(Number(elapsedSec)) ? Math.max(0, Math.floor(Number(elapsedSec))) : 0;
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const remSec = secs % 60;
+  if (mins < 60) {
+    return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  }
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return remMin > 0 ? `${hrs}h ${remMin}m` : `${hrs}h`;
+}
+
+/**
+ * Format an active running tool call into a crisp present-participle action label
+ * (e.g., "Editing main.js", "Reading chat-logic.js", "Running command", "Searching")
+ * plus an optional secondary detail snippet.
+ */
+export function formatRunningToolAction(call) {
+  if (!call || typeof call !== "object") {
+    return { action: "Working", detail: "" };
+  }
+  const toolName = String(call.toolName || "").trim();
+  const lower = toolName.toLowerCase();
+  const cat = call.category || classifyToolCategory(toolName);
+  const summary = String(call.summary || "").trim();
+  const fileBase = call.filePath ? basenameOf(call.filePath) : "";
+
+  if (cat === "edit") {
+    const target = fileBase || (summary.startsWith("Edited ") ? summary.slice(7).trim() : "");
+    return { action: target ? `Editing ${target}` : "Editing file", detail: "" };
+  }
+  if (cat === "file") {
+    if (lower === "ls" || lower === "list_dir") {
+      return { action: "Listing files", detail: fileBase };
+    }
+    const target = fileBase || (summary.startsWith("Read ") ? summary.slice(5).trim() : "");
+    return { action: target ? `Reading ${target}` : "Reading file", detail: "" };
+  }
+  if (cat === "terminal") {
+    const cmdDetail = summary && summary !== "Ran command" && summary !== toolName ? summary : "";
+    return { action: "Running command", detail: cmdDetail };
+  }
+  if (cat === "search") {
+    if (lower === "search_web" || lower === "websearch" || lower === "webfetch") {
+      const webDetail = summary.startsWith("Searched ") ? summary.slice(9).trim() : "";
+      return { action: "Searching web", detail: webDetail };
+    }
+    const qDetail = summary.startsWith("Searched ") ? summary.slice(9).trim() : "";
+    return { action: "Searching", detail: qDetail };
+  }
+  if (lower === "task" || lower === "agent" || lower === "invoke_subagent") {
+    const subDetail = summary && summary !== toolName ? summary : "";
+    return { action: "Running agent", detail: subDetail };
+  }
+  if (summary && summary !== toolName) {
+    if (summary.startsWith("Edited ")) return { action: `Editing ${summary.slice(7).trim()}`, detail: "" };
+    if (summary.startsWith("Read ")) return { action: `Reading ${summary.slice(5).trim()}`, detail: "" };
+    if (summary.startsWith("Searched ")) return { action: "Searching", detail: summary.slice(9).trim() };
+    return { action: summary.length > 32 ? `${summary.slice(0, 31)}…` : summary, detail: "" };
+  }
+  if (toolName) {
+    return { action: `Running ${toolName}`, detail: "" };
+  }
+  return { action: "Working", detail: "" };
+}
+
+/**
+ * Derive the live Antigravity-style working action label, optional detail, and elapsed
+ * execution time while an agent is responding.
  */
 export function describeWorkingActivity({
   agent,
+  tab = null,
   groupedItems = [],
   sending = false,
   awaitingReply = false,
   startedAt = 0,
   now = Date.now(),
 } = {}) {
-  const active = Boolean(sending || awaitingReply || agent?.status === "working");
+  const isWorking = agent?.status === "working";
+  const active = Boolean(sending || awaitingReply || isWorking);
   if (!active) return null;
 
-  const name = agentDisplayName(agent);
-  let label = sending ? `Sending to ${name}…` : `${name} is thinking…`;
+  let action = sending ? "Sending" : "Working";
+  let detail = "";
 
-  // If the latest tool_group has an active running call, surface what it is running
+  // Inspect only items from the current active turn (after the latest user message)
+  let foundCurrentTurnAction = false;
   for (let i = groupedItems.length - 1; i >= 0; i -= 1) {
     const it = groupedItems[i];
-    if (it?.kind === "tool_group" && Array.isArray(it.calls)) {
-      const running = it.calls.find((c) => c?.status === "running");
-      if (running) {
-        label = `Running · ${running.summary || running.toolName || "tool"}`;
+    if (!it) continue;
+    if (it.kind === "user") break;
+
+    if (it.kind === "tool_group" && Array.isArray(it.calls)) {
+      let running = null;
+      for (let c = it.calls.length - 1; c >= 0; c -= 1) {
+        if (it.calls[c]?.status === "running") {
+          running = it.calls[c];
+          break;
+        }
       }
-      break;
+      if (running) {
+        const formatted = formatRunningToolAction(running);
+        action = formatted.action;
+        detail = formatted.detail;
+        foundCurrentTurnAction = true;
+        break;
+      }
     }
-    if (it?.kind === "user") break;
+
+    if (!foundCurrentTurnAction && i === groupedItems.length - 1) {
+      if (it.kind === "thinking") {
+        action = "Thinking";
+        foundCurrentTurnAction = true;
+      } else if (it.kind === "assistant" && String(it.markdown || "").trim().length > 0 && isWorking) {
+        action = "Writing";
+        foundCurrentTurnAction = true;
+      }
+    }
   }
 
-  const since = Number(agent?.since || startedAt || 0);
+  // Only consult agent.since / tab.working_since when the agent is actually in "working" state,
+  // avoiding stale completion timestamps from a prior turn while a new message is being sent.
+  const agentSince = isWorking ? Number(agent?.since || 0) : 0;
+  const tabSince = isWorking ? Number(tab?.working_since || 0) : 0;
+  const fallbackStarted = Number(startedAt || 0);
+  const since =
+    (Number.isFinite(agentSince) && agentSince > 0 ? agentSince : 0) ||
+    (Number.isFinite(tabSince) && tabSince > 0 ? tabSince : 0) ||
+    (Number.isFinite(fallbackStarted) && fallbackStarted > 0 ? fallbackStarted : 0);
   const elapsedSec = since > 0 && now >= since ? Math.floor((now - since) / 1000) : 0;
-  return { active: true, label, elapsedSec };
+  const elapsedText = since > 0 ? formatWorkingElapsed(elapsedSec) : "";
+  const shimmerText = action.length > 36 ? `${action.slice(0, 35)}…` : action;
+
+  return {
+    active: true,
+    label: shimmerText,
+    shimmerText,
+    detail,
+    elapsedSec,
+    elapsedText,
+  };
 }
 
 export function normalizeAttachedPaths(existing = [], incoming = [], maxFiles = 10) {
