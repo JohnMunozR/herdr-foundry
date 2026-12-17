@@ -14,9 +14,12 @@ import {
   buildScopedTextViewId,
   clampSelectionRange,
   computeBreathingDotFrame,
+  computeChatScrollbarMetrics,
+  computeCheckpointPopoverTop,
   computeComposerHeight,
   computeEffectiveColumnWidth,
   computePasteCaretTarget,
+  computePromptCheckpoints,
   computeRowEnterMotion,
   computeTableColumnLayout,
   computeTextShimmerColors,
@@ -38,6 +41,7 @@ import {
   filterSlashCommands,
   findMatchingCatalogModel,
   extractToolFilePath,
+  formatCheckpointPreview,
   formatMessageWithAttachments,
   formatRelativeAge,
   formatRunningToolAction,
@@ -2344,4 +2348,58 @@ test("computeTextShimmerColors sweeps left-to-right and describeWorkingActivity 
   assert.equal(sendingAct.shimmerText, "Sending");
   assert.equal(sendingAct.elapsedSec, 2);
   assert.equal(sendingAct.elapsedText, "2s");
+});
+
+test("always-visible chat scrollbar metrics, prompt checkpoints, and hover popover geometry work cleanly", () => {
+  // Non-scrollable content still returns a full-track always-visible thumb
+  const shortMetrics = computeChatScrollbarMetrics({
+    offsetY: 0,
+    viewportHeight: 500,
+    contentHeight: 320,
+    trackHeight: 480,
+  });
+  assert.equal(shortMetrics.scrollable, false);
+  assert.equal(shortMetrics.thumbTop, 0);
+  assert.equal(shortMetrics.thumbHeight, 480);
+
+  // Scrollable content computes proportional thumb height and top offset
+  const longMetrics = computeChatScrollbarMetrics({
+    offsetY: 750,
+    viewportHeight: 500,
+    contentHeight: 2000,
+    trackHeight: 400,
+  });
+  assert.equal(longMetrics.scrollable, true);
+  assert.equal(longMetrics.thumbHeight, 100);
+  assert.equal(longMetrics.ratio, 0.5);
+  assert.equal(longMetrics.thumbTop, 150);
+
+  // Checkpoint extraction maps user prompts proportionally along the track and formats previews
+  const rows = [
+    { id: "u-1", kind: "user", text: "Primer prompt del usuario" },
+    { id: "a-1", kind: "assistant", markdown: "Respuesta larga\n".repeat(40) },
+    { id: "u-2", kind: "user", text: "Segundo prompt con varias lineas\nlinea 2\nlinea 3\nlinea 4\nlinea 5" },
+    { id: "a-2", kind: "assistant", markdown: "Segunda respuesta\n".repeat(25) },
+  ];
+  const cps = computePromptCheckpoints(rows, { contentWidth: 740, trackHeight: 400 });
+  assert.equal(cps.length, 2);
+  assert.equal(cps[0].rowIndex, 0);
+  assert.equal(cps[0].promptNumber, 1);
+  assert.equal(cps[0].preview, "Primer prompt del usuario");
+  assert.equal(cps[1].rowIndex, 2);
+  assert.equal(cps[1].promptNumber, 2);
+  assert.ok(cps[1].yPx > cps[0].yPx + 40, "second prompt checkpoint should sit further down the track");
+  assert.ok(cps[1].preview.endsWith("…"));
+
+  // formatCheckpointPreview unwraps pasted_content tags and truncates long prompts
+  assert.equal(
+    formatCheckpointPreview('<pasted_content id="1">\nSELECT * FROM p2p\n</pasted_content id="1">'),
+    "SELECT * FROM p2p",
+  );
+  assert.equal(formatCheckpointPreview("a".repeat(300), 60).length, 60);
+
+  // Popover vertical clamping never clips above top edge or below bottom edge
+  assert.equal(computeCheckpointPopoverTop(10, 400, 108), 8);
+  assert.equal(computeCheckpointPopoverTop(395, 400, 108), 284);
+  assert.equal(computeCheckpointPopoverTop(200, 400, 108), 146);
 });

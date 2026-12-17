@@ -191,6 +191,7 @@ moduleApi.registerHooks({
                 if (prop === "when") return (cond, fn) => { if (cond && typeof fn === "function") fn(proxy); return proxy; };
                 if (prop === "when_some") return (val, fn) => { if (val != null && typeof fn === "function") fn(proxy, val); return proxy; };
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
+                if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
                 return () => proxy;
               },
             });
@@ -217,7 +218,8 @@ moduleApi.registerHooks({
           export const ScrollHandle = {
             new: () => ({
               _released: false,
-              scroll_to_item() {},
+              _scrolledTo: [],
+              scroll_to_item(idx) { this._scrolledTo.push(idx); },
               offset() { return { x: 0, y: 0 }; },
               viewport_size() { return { width: 800, height: 600 }; },
               content_size() { return { width: 800, height: 600 }; },
@@ -305,6 +307,7 @@ function createFakeCx() {
     notify() {
       notifyCount += 1;
     },
+    stop_propagation() {},
     focus_handle() {
       return { focus() {} };
     },
@@ -1756,6 +1759,71 @@ describe("AgentChat end-to-end functional flows", () => {
     view.groupedItems = [{ id: "u-1", kind: "user", text: "Hola" }];
     const treeWork = view.render(cx);
     assert.equal(collectStr(findNode(treeWork, "agent-chat-working-shimmer")).join(""), "Working");
+
+    view.close();
+  });
+
+  it("renders always-visible scrollbar with user prompt checkpoints, hover preview modal, and click-to-jump", async () => {
+    const findNode = (root, id) => {
+      if (!root || typeof root !== "object") return null;
+      if (root._id === id) return root;
+      for (const ch of root._children || []) {
+        const hit = findNode(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectStr = (node, out = []) => {
+      if (typeof node === "string") out.push(node);
+      else if (node && typeof node === "object") {
+        for (const ch of node._children || []) collectStr(ch, out);
+      }
+      return out;
+    };
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.render(cx);
+    await cx.flush();
+
+    view.groupedItems = [
+      { id: "u-1", kind: "user", text: "Explica el flujo de pagos P2P" },
+      { id: "a-1", kind: "assistant", markdown: "Detalle del flujo\n".repeat(30) },
+      { id: "u-2", kind: "user", text: "Ahora agrega pruebas unitarias para el rollback" },
+      { id: "a-2", kind: "assistant", markdown: "Pruebas añadidas\n".repeat(20) },
+    ];
+    view.rebuildVisibleRows();
+
+    // 1. Always-visible scrollbar rail & thumb + both prompt checkpoints render without hovering
+    const tree1 = view.render(cx);
+    assert.ok(findNode(tree1, "agent-chat-scrollbar"), "always-visible scrollbar container must exist");
+    assert.ok(findNode(tree1, "agent-chat-scrollbar-track"), "scrollbar track rail must exist");
+    assert.ok(findNode(tree1, "agent-chat-scrollbar-thumb"), "scrollbar thumb must exist");
+    const cp0 = findNode(tree1, "chat-checkpoint-0");
+    const cp2 = findNode(tree1, "chat-checkpoint-2");
+    assert.ok(cp0, "first user prompt checkpoint must render");
+    assert.ok(cp2, "second user prompt checkpoint must render");
+    assert.equal(findNode(tree1, "agent-chat-checkpoint-popover"), null, "hover popover must stay closed when not hovered");
+
+    // 2. Hovering checkpoint 0 opens preview modal showing Prompt #1 and its text
+    cp0._handlers.hover(true, cx);
+    const treeHover = view.render(cx);
+    const popover = findNode(treeHover, "agent-chat-checkpoint-popover");
+    assert.ok(popover, "checkpoint hover popover must open on hover");
+    const popoverText = collectStr(popover).join(" ");
+    assert.match(popoverText, /Prompt #1/);
+    assert.match(popoverText, /Explica el flujo de pagos P2P/);
+
+    // 3. Clicking checkpoint 2 jumps straight to row index 2 via scrollHandle.scroll_to_item
+    cp2._handlers.click({}, cx);
+    assert.equal(view.scrollHandle._scrolledTo.at(-1), 2);
+    assert.equal(view.userScrolledUp, true);
+
+    // 4. Leaving hover closes the preview modal cleanly
+    cp0._handlers.hover(false, cx);
+    const treeAfterLeave = view.render(cx);
+    assert.equal(findNode(treeAfterLeave, "agent-chat-checkpoint-popover"), null);
 
     view.close();
   });

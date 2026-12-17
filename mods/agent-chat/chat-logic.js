@@ -2720,6 +2720,157 @@ export function reconcileOptimisticMessages(
 }
 
 /**
+ * Format a user prompt into a clean, compact preview for checkpoint hover popovers.
+ */
+export function formatCheckpointPreview(text, maxChars = 220, maxLines = 4) {
+  const cleaned = unwrapPastedContentTags(String(text || ""))
+    .replace(/\r\n/g, "\n")
+    .trim();
+  if (!cleaned) return "";
+  const cap = Number.isFinite(Number(maxChars)) && Number(maxChars) > 16 ? Math.floor(Number(maxChars)) : 220;
+  const lineCap = Number.isFinite(Number(maxLines)) && Number(maxLines) > 0 ? Math.floor(Number(maxLines)) : 4;
+  const rawLines = cleaned.split("\n").map((l) => l.trim()).filter(Boolean);
+  let joined = rawLines.slice(0, lineCap).join("\n");
+  const truncatedLines = rawLines.length > lineCap;
+  if (joined.length > cap) {
+    joined = `${joined.slice(0, cap - 1).trimEnd()}…`;
+  } else if (truncatedLines) {
+    joined = `${joined}…`;
+  }
+  return joined;
+}
+
+/**
+ * Compute proportional thumb geometry for the always-visible chat scrollbar rail.
+ */
+export function computeChatScrollbarMetrics({
+  offsetY = 0,
+  viewportHeight = 0,
+  contentHeight = 0,
+  trackHeight = 0,
+  minThumbHeight = 28,
+} = {}) {
+  const safeTrack = Math.max(24, Math.floor(Number(trackHeight) || Number(viewportHeight) || 240));
+  const vp = Math.max(0, Number(viewportHeight) || 0);
+  const content = Math.max(vp, Number(contentHeight) || 0);
+  const maxScroll = Math.max(0, content - vp);
+  const scrollable = maxScroll > 2 && vp > 0 && content > vp;
+
+  if (!scrollable) {
+    return {
+      scrollable: false,
+      trackHeight: safeTrack,
+      thumbHeight: safeTrack,
+      thumbTop: 0,
+      ratio: 0,
+      maxScroll: 0,
+    };
+  }
+
+  const safeMinThumb = Math.min(safeTrack, Math.max(16, Math.floor(Number(minThumbHeight) || 28)));
+  const rawThumb = Math.round(safeTrack * (vp / content));
+  const thumbHeight = Math.max(safeMinThumb, Math.min(safeTrack, rawThumb));
+  const ratio = Math.max(0, Math.min(1, (Number(offsetY) || 0) / maxScroll));
+  const travel = Math.max(0, safeTrack - thumbHeight);
+  const thumbTop = Math.round(ratio * travel);
+
+  return {
+    scrollable: true,
+    trackHeight: safeTrack,
+    thumbHeight,
+    thumbTop,
+    ratio,
+    maxScroll,
+  };
+}
+
+/**
+ * Compute vertical scrollbar checkpoint positions for every user prompt in `visibleRows`,
+ * weighted by estimated row heights so indicators align with each prompt's location.
+ */
+export function computePromptCheckpoints(
+  visibleRows,
+  {
+    contentWidth = 740,
+    trackHeight = 400,
+    expandedIds = null,
+    allToolsExpanded = false,
+    fontSize = 13.5,
+    isWindows = false,
+  } = {},
+) {
+  const rows = Array.isArray(visibleRows) ? visibleRows : [];
+  if (rows.length === 0) return [];
+
+  const safeTrack = Math.max(24, Math.floor(Number(trackHeight) || 400));
+  const expandedLookup = allToolsExpanded
+    ? { has: () => true }
+    : expandedIds;
+
+  const rowTops = new Array(rows.length);
+  let cumH = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    rowTops[i] = cumH;
+    const h = estimateChatRowHeight(rows[i], contentWidth, expandedLookup, fontSize, {
+      isWindows,
+      isLast: i === rows.length - 1,
+    });
+    cumH += Math.max(24, Number(h) || 40);
+  }
+  const totalH = Math.max(1, cumH);
+
+  const padEdge = 8;
+  const usable = Math.max(0, safeTrack - padEdge * 2);
+  const checkpoints = [];
+  let promptNumber = 0;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (row?.kind !== "user") continue;
+    const preview = formatCheckpointPreview(row.text || "");
+    if (!preview) continue;
+    promptNumber += 1;
+    const ratio = Math.max(0, Math.min(1, rowTops[i] / totalH));
+    const yPx = Math.round(padEdge + ratio * usable);
+    checkpoints.push({
+      id: row.id || `user-cp-${i}`,
+      rowIndex: i,
+      promptNumber,
+      ratio,
+      yPx,
+      preview,
+    });
+  }
+
+  // Gentle anti-collision nudging so densely clustered prompts remain individually hoverable
+  const minGap = 10;
+  if (checkpoints.length > 1 && checkpoints.length * minGap <= usable) {
+    for (let i = 1; i < checkpoints.length; i += 1) {
+      if (checkpoints[i].yPx - checkpoints[i - 1].yPx < minGap) {
+        checkpoints[i].yPx = Math.min(safeTrack - padEdge, checkpoints[i - 1].yPx + minGap);
+      }
+    }
+    for (let i = checkpoints.length - 2; i >= 0; i -= 1) {
+      if (checkpoints[i + 1].yPx - checkpoints[i].yPx < minGap) {
+        checkpoints[i].yPx = Math.max(padEdge, checkpoints[i + 1].yPx - minGap);
+      }
+    }
+  }
+
+  return checkpoints;
+}
+
+/**
+ * Clamp the floating checkpoint preview popover vertically within the chat viewport.
+ */
+export function computeCheckpointPopoverTop(anchorYPx, trackHeight, popoverHeight = 108) {
+  const safeTrack = Math.max(40, Math.floor(Number(trackHeight) || 400));
+  const popH = Math.max(48, Math.floor(Number(popoverHeight) || 108));
+  const centered = Math.round((Number(anchorYPx) || 0) - popH / 2);
+  return Math.max(8, Math.min(Math.max(8, safeTrack - popH - 8), centered));
+}
+
+/**
  * Bounded LRU store isolating composer text, attachments, and selection per chat.
  */
 export function createChatDraftStore({ maxEntries = 64 } = {}) {
