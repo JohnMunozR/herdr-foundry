@@ -290,13 +290,14 @@ if not isinstance(keys.get("global"), dict):
 
 keys["global"].setdefault("ctrl-p", "mod.open:files-search")
 keys["global"].setdefault("alt-f", "mod.open:files-search")
+keys["global"].setdefault("ctrl-t", "foundry-tabs.toggle_chat")
 if keys["global"].get("ctrl-shift-k") in (None, "mod.open:picker"):
     keys["global"]["ctrl-shift-k"] = "mod.open:foundry-modals"
 
 with open(path, "w", encoding="utf-8") as f:
     json.dump(keys, f, indent=2)
     f.write("\n")
-print("herdr-foundry: Registered Ctrl+P, Alt+F, and Ctrl+Shift+K in keys.json")
+print("herdr-foundry: Registered Ctrl+P, Alt+F, Ctrl+T, and Ctrl+Shift+K in keys.json")
 '
 fi
 

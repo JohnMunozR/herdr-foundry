@@ -19,6 +19,7 @@ import {
   shouldConfirmTabClose,
   resolveMainStackTarget,
   toggleTabChatMode,
+  isToggleChatCommand,
 } from "../mods/foundry-tabs/tab-logic.js";
 
 describe("foundry-tabs tab-logic", () => {
@@ -248,5 +249,15 @@ describe("foundry-tabs tab-logic", () => {
     });
     assert.equal(manualTerm.target, "main-terminal");
     assert.equal(manualTerm.eligible, true);
+  });
+
+  test("isToggleChatCommand recognizes Ctrl+T toggle command variants", () => {
+    assert.equal(isToggleChatCommand("toggle_chat"), true);
+    assert.equal(isToggleChatCommand("toggle"), true);
+    assert.equal(isToggleChatCommand("foundry-tabs.toggle_chat"), true);
+    assert.equal(isToggleChatCommand("foundry-tabs:toggle_chat"), true);
+    assert.equal(isToggleChatCommand({ name: "toggle_chat" }), true);
+    assert.equal(isToggleChatCommand("focus"), false);
+    assert.equal(isToggleChatCommand(null), false);
   });
 });

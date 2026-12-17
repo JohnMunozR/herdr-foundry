@@ -3671,3 +3671,24 @@ export function resolveEmptyViewportState({
   }
   return "ready";
 }
+
+/**
+ * Normalize a command delivered by Herdr's `nextCommand()`.
+ */
+export function parseModCommandName(rawCmd) {
+  if (typeof rawCmd === "string") return rawCmd.trim().toLowerCase();
+  if (rawCmd && typeof rawCmd === "object") {
+    const val = rawCmd.name ?? rawCmd.command ?? "";
+    return typeof val === "string" ? val.trim().toLowerCase() : "";
+  }
+  return "";
+}
+
+/**
+ * Return true when a `nextCommand()` payload requests toggling between
+ * the Agent Chat view and the raw Terminal view (bound to `ctrl-t`).
+ */
+export function isToggleChatViewCommand(rawCmd) {
+  const name = parseModCommandName(rawCmd);
+  return name === "toggle" || name === "agent-chat.toggle" || name === "agent-chat:toggle";
+}

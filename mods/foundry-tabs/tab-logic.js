@@ -371,3 +371,19 @@ export function toggleTabChatMode(chatViewOverrides, tabId, currentTarget, now =
     [tabId]: { mode: nextMode, updatedAt: now },
   };
 }
+
+export function isToggleChatCommand(rawCmd) {
+  const raw =
+    typeof rawCmd === "string"
+      ? rawCmd
+      : rawCmd && typeof rawCmd === "object"
+        ? (rawCmd.name ?? rawCmd.command ?? "")
+        : "";
+  const name = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return (
+    name === "toggle_chat" ||
+    name === "toggle" ||
+    name === "foundry-tabs.toggle_chat" ||
+    name === "foundry-tabs:toggle_chat"
+  );
+}

@@ -20,6 +20,7 @@ import {
   exec,
   hc,
   run,
+  nextCommand,
   watchFolder,
   shared,
   setShared,
@@ -82,6 +83,7 @@ import {
   getModelPresetsForAgent,
   groupChatItems,
   isSlashCommandMessage,
+  isToggleChatViewCommand,
   mergeModelCatalog,
   normalizeAttachedPaths,
   parseAgyModelsOutput,
@@ -447,10 +449,33 @@ export default class AgentChat extends View {
 
     this.pollTask = cx.timer.every(WORKING_POLL_MS, (cx) => this.onPollTick(cx));
     this.breathTask = cx.timer.every(80, (cx) => this.onBreathTick(cx));
+    this.pendingCommandPromise = null;
+    if (!safeIsChecking() && typeof nextCommand === "function") {
+      cx.spawn(async (loopCx) => {
+        while (!this.closed) {
+          let cmd;
+          try {
+            const p = nextCommand();
+            this.pendingCommandPromise = p;
+            cmd = await p;
+          } catch {
+            break;
+          } finally {
+            this.pendingCommandPromise = null;
+          }
+          if (this.closed || !cmd) break;
+          if (isToggleChatViewCommand(cmd)) {
+            this.toggleChatTerminalView(loopCx);
+          }
+        }
+      });
+    }
   }
 
   close() {
     this.closed = true;
+    try { this.pendingCommandPromise?.cancel?.(); } catch {}
+    this.pendingCommandPromise = null;
     try { this.logger?.dispose?.(); } catch {}
     try { this.pollTask?.cancel(); } catch {}
     try { this.breathTask?.cancel(); } catch {}
@@ -544,12 +569,14 @@ export default class AgentChat extends View {
     const allAgents = agents() ?? [];
     const allTerminals = terminals() ?? [];
     const overrides = safeSharedObj(CHAT_VIEW_KEY);
+    const openFileTabs = safeSharedObj("foundry.openFileTabs");
     const resolved = resolveMainStackTarget({
       activeTab,
       panes: allPanes,
       agents: allAgents,
       terminals: allTerminals,
       chatViewOverrides: overrides,
+      openFileEntry: activeTab ? openFileTabs[activeTab.id] ?? null : null,
     });
     const pane = resolved.agent
       ? allPanes.find((p) => p.terminal === resolved.agent.address || p.pane === resolved.agent.pane)
@@ -1824,13 +1851,38 @@ export default class AgentChat extends View {
   }
 
   switchToTerminal(cx) {
-    const { activeTab } = this.resolveCurrentContext();
+    const { activeTab, agent, pane } = this.resolveCurrentContext();
     if (!activeTab?.id) return;
     this.cancelPendingComposerFocus();
     const next = toggleTabChatMode(safeSharedObj(CHAT_VIEW_KEY), activeTab.id, "main-chat");
     setShared(CHAT_VIEW_KEY, next);
     run("layout.select", { stack: "main-stack", child: "main-terminal" });
-    cx.notify();
+    if (pane?.pane) run("pane.focus", { pane: pane.pane });
+    else if (agent?.address) run("pane.focus", { terminal: agent.address });
+    cx?.notify?.();
+  }
+
+  toggleChatTerminalView(cx) {
+    const { activeTab, agent, pane, resolved } = this.resolveCurrentContext();
+    if (!activeTab?.id || !resolved?.eligible) return false;
+    const currentTarget = isMainChatVisible() ? "main-chat" : "main-terminal";
+    const nextTarget = currentTarget === "main-chat" ? "main-terminal" : "main-chat";
+    const nextOverrides = toggleTabChatMode(
+      safeSharedObj(CHAT_VIEW_KEY),
+      activeTab.id,
+      currentTarget,
+    );
+    if (nextTarget === "main-terminal") {
+      this.cancelPendingComposerFocus();
+    }
+    setShared(CHAT_VIEW_KEY, nextOverrides);
+    run("layout.select", { stack: "main-stack", child: nextTarget });
+    if (nextTarget === "main-terminal") {
+      if (pane?.pane) run("pane.focus", { pane: pane.pane });
+      else if (agent?.address) run("pane.focus", { terminal: agent.address });
+    }
+    cx?.notify?.();
+    return true;
   }
 
   addAttachedFiles(paths, cx) {

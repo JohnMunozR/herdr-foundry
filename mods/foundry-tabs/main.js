@@ -1,7 +1,8 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import {
-  spaces, panes, terminals, agents, exec, hc, run, openOverlay, closeOverlay, props, keys,
+  spaces, panes, terminals, agents, exec, hc, run, nextCommand, checking,
+  openOverlay, closeOverlay, props, keys,
   theme, window, shared, setShared, layout, layoutOptions, settings, appHome,
 } from "herdr";
 import * as fs from "fs/promises";
@@ -22,6 +23,7 @@ import {
   shouldConfirmTabClose,
   resolveMainStackTarget,
   toggleTabChatMode,
+  isToggleChatCommand,
 } from "./tab-logic.js";
 import { createModLogger, renderErrorFallbackCard } from "./diagnostics.js";
 import {
@@ -123,11 +125,44 @@ export default class FoundryTabs extends View {
       }
     });
 
+    this.closed = false;
+    this.pendingCommandPromise = null;
     this.scanUnnamedTabs(cx);
     cx.timer.every(5000, (cx) => this.scanUnnamedTabs(cx));
+
+    const isCheckMode = (() => {
+      try {
+        return typeof checking === "function" ? Boolean(checking()) : false;
+      } catch {
+        return false;
+      }
+    })();
+    if (!isCheckMode && typeof nextCommand === "function") {
+      cx.spawn(async (loopCx) => {
+        while (!this.closed) {
+          let cmd;
+          try {
+            const p = nextCommand();
+            this.pendingCommandPromise = p;
+            cmd = await p;
+          } catch {
+            break;
+          } finally {
+            this.pendingCommandPromise = null;
+          }
+          if (this.closed || !cmd) break;
+          if (isToggleChatCommand(cmd)) {
+            this.toggleActiveTabChatView(loopCx);
+          }
+        }
+      });
+    }
   }
 
   close() {
+    this.closed = true;
+    try { this.pendingCommandPromise?.cancel?.(); } catch {}
+    this.pendingCommandPromise = null;
     try { this.logger?.dispose?.(); } catch {}
     try { this.focusRenameTask?.cancel(); } catch {}
     try { this.pendingPanelSyncTask?.cancel(); } catch {}
@@ -141,6 +176,55 @@ export default class FoundryTabs extends View {
     this.pendingFontPickerTask = null;
     try { this.renameInput?.release(); } catch {}
     try { this.scroll?.release(); } catch {}
+  }
+
+  toggleActiveTabChatView(cx) {
+    const allSpaces = spaces() ?? [];
+    const space = allSpaces.find((s) => s.active) || allSpaces[0] || null;
+    const activeTab = space?.tabs?.find((t) => t.active) || null;
+    if (!activeTab?.id) return false;
+
+    const allPanes = panes() ?? [];
+    const allAgents = agents() ?? [];
+    const allTerminals = terminals() ?? [];
+    const chatViewOverrides = safeReadSharedObject("foundry.chatView");
+    const openFileTabs = safeReadSharedObject("foundry.openFileTabs");
+    let autoSwitchChat = true;
+    try {
+      const lo = typeof layoutOptions === "function" ? layoutOptions() : null;
+      if (lo && (lo.auto_switch_chat === false || lo.auto_switch_chat === "off")) {
+        autoSwitchChat = false;
+      }
+    } catch {}
+
+    const chatStack = resolveMainStackTarget({
+      activeTab,
+      panes: allPanes,
+      agents: allAgents,
+      terminals: allTerminals,
+      chatViewOverrides,
+      openFileEntry: openFileTabs[activeTab.id] ?? null,
+      autoSwitchChat,
+    });
+    if (!chatStack.eligible) return false;
+
+    const mainStack = findNode(layout(), "main-stack");
+    const currentChild = (mainStack?.active ?? chatStack.target) === "main-chat" ? "main-chat" : "main-terminal";
+    const nextChild = currentChild === "main-chat" ? "main-terminal" : "main-chat";
+    const nextOverrides = toggleTabChatMode(chatViewOverrides, activeTab.id, currentChild);
+    this.lastMainStackTarget = nextChild;
+    setShared("foundry.chatView", nextOverrides);
+    run("layout.select", { stack: "main-stack", child: nextChild });
+    if (nextChild === "main-terminal") {
+      const agent = chatStack.agent;
+      const pane = agent
+        ? allPanes.find((p) => p.terminal === agent.address || p.pane === agent.pane)
+        : allPanes.find((p) => p.tab === activeTab.id);
+      if (pane?.pane) run("pane.focus", { pane: pane.pane });
+      else if (agent?.address) run("pane.focus", { terminal: agent.address });
+    }
+    cx?.notify?.();
+    return true;
   }
 
   startRename(tab, currentName, cx) {
@@ -1087,7 +1171,7 @@ export default class FoundryTabs extends View {
                 .font_family(fonts.sans)
                 .text_size(11)
                 .cursor_pointer()
-                .tooltip("Switch to Agent Chat view")
+                .tooltip("Switch to Agent Chat view (Ctrl+T)")
                 .when(inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
                 .when(!inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
                 .on_click(() => switchMode("main-chat"))
@@ -1105,7 +1189,7 @@ export default class FoundryTabs extends View {
                 .font_family(fonts.sans)
                 .text_size(11)
                 .cursor_pointer()
-                .tooltip("Switch to raw terminal")
+                .tooltip("Switch to raw terminal (Ctrl+T)")
                 .when(!inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
                 .when(inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
                 .on_click(() => switchMode("main-terminal"))

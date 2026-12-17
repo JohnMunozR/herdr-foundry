@@ -52,6 +52,7 @@ import {
   getModelPresetsForAgent,
   groupChatItems,
   isSlashCommandMessage,
+  isToggleChatViewCommand,
   mergeModelCatalog,
   normalizeAttachedPaths,
   parseAgyModelsOutput,
@@ -64,6 +65,7 @@ import {
   parseCodexModelsCache,
   parseNonNegativeInt,
   parseOpenCodeModelsOutput,
+  parseModCommandName,
   parsePiModelsOutput,
   parseTomlStringValue,
   planSeenLabelUpdate,
@@ -2497,4 +2499,25 @@ test("createChatTranscriptCache enforces LRU eviction and resolveEmptyViewportSt
     resolveEmptyViewportState({ visibleRowCount: 0, loadingTranscript: false, loadingStartedAt: 0, now: 1180 }),
     "ready",
   );
+});
+
+test("Ctrl+T chat/terminal toggle command parser and keys.json / install.sh registration", () => {
+  assert.equal(parseModCommandName("toggle"), "toggle");
+  assert.equal(parseModCommandName("  AGENT-CHAT.TOGGLE  "), "agent-chat.toggle");
+  assert.equal(parseModCommandName({ name: "agent-chat:toggle" }), "agent-chat:toggle");
+  assert.equal(parseModCommandName({ command: "toggle" }), "toggle");
+  assert.equal(parseModCommandName(null), "");
+
+  assert.equal(isToggleChatViewCommand("toggle"), true);
+  assert.equal(isToggleChatViewCommand("agent-chat.toggle"), true);
+  assert.equal(isToggleChatViewCommand("agent-chat:toggle"), true);
+  assert.equal(isToggleChatViewCommand({ name: "toggle" }), true);
+  assert.equal(isToggleChatViewCommand("focus"), false);
+  assert.equal(isToggleChatViewCommand(""), false);
+
+  const keysCfg = JSON.parse(fs.readFileSync(path.resolve("keys.json"), "utf8"));
+  assert.equal(keysCfg.global["ctrl-t"], "foundry-tabs.toggle_chat");
+
+  const installSh = fs.readFileSync(path.resolve("install.sh"), "utf8");
+  assert.match(installSh, /setdefault\("ctrl-t",\s*"foundry-tabs\.toggle_chat"\)/);
 });

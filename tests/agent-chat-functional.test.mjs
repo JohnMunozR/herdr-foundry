@@ -271,6 +271,17 @@ moduleApi.registerHooks({
           export const shared = (k) => (k ? st().sharedData[k] : st().sharedData);
           export const setShared = (k, v) => { st().sharedData[k] = v; };
           export const run = (cmd, args) => { st().runCalls.push({ cmd, args }); return null; };
+          export const nextCommand = () => {
+            if (!st().enableNextCommand) return Promise.resolve("");
+            if (Array.isArray(st().commandQueue) && st().commandQueue.length > 0) {
+              return Promise.resolve(st().commandQueue.shift());
+            }
+            let resolveFn;
+            const p = new Promise((r) => { resolveFn = r; });
+            p.cancel = () => resolveFn("");
+            st().commandWaiters.push(resolveFn);
+            return p;
+          };
           export const pickFiles = async () => null;
           export const notify = (arg) => { st().notifyCalls.push(arg); return "toast-1"; };
           export const exec = async (cmd, args) => {
@@ -450,6 +461,9 @@ describe("AgentChat end-to-end functional flows", () => {
     mockState.notifyCalls = [];
     mockState.runCalls = [];
     mockState.watchHandles = [];
+    mockState.enableNextCommand = false;
+    mockState.commandQueue = [];
+    mockState.commandWaiters = [];
     setWorld();
   });
 
@@ -2033,5 +2047,66 @@ describe("AgentChat end-to-end functional flows", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("toggles between Chat and Terminal via nextCommand (Ctrl+T / agent-chat.toggle), focusing terminal or composer cleanly", async () => {
+    mockState.enableNextCommand = true;
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.render(cx);
+    await cx.flush({ awaitSpawned: false });
+
+    const deliverCommand = async (cmd) => {
+      if (mockState.commandWaiters.length > 0) {
+        const resolve = mockState.commandWaiters.shift();
+        resolve(cmd);
+      } else {
+        mockState.commandQueue.push(cmd);
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    // 1. Ctrl+T in Chat mode -> switches to Terminal mode, writes foundry.chatView override, focuses pane p1
+    mockState.runCalls = [];
+    await deliverCommand("toggle");
+    assert.equal(mockState.sharedData["foundry.chatView"]?.["tb-a"]?.mode, "terminal");
+    assert.deepEqual(mockState.runCalls, [
+      { cmd: "layout.select", args: { stack: "main-stack", child: "main-terminal" } },
+      { cmd: "pane.focus", args: { pane: "p1" } },
+    ]);
+
+    // 2. Host switches stack to main-terminal; Ctrl+T again -> switches back to Chat mode & focuses composer
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-terminal" });
+    view.render(cx);
+    view.composer.blur();
+    mockState.runCalls = [];
+    await deliverCommand("agent-chat.toggle");
+    assert.equal(mockState.sharedData["foundry.chatView"]?.["tb-a"]?.mode, "chat");
+    assert.deepEqual(mockState.runCalls, [
+      { cmd: "layout.select", args: { stack: "main-stack", child: "main-chat" } },
+    ]);
+
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+    view.render(cx);
+    await cx.flush({ awaitSpawned: false });
+    assert.equal(view.composer.is_focused(), true, "toggling back to Chat via Ctrl+T must focus composer");
+
+    // 3. Non-agent shell tab: Ctrl+T is a safe no-op
+    setWorld({
+      activeTabId: "tb-shell",
+      tabs: [{ id: "tb-shell", name: "bash", active: true, panes: 1 }],
+      agentsList: [],
+      terminalsList: [{ address: "t9", turn: 0, labels: {} }],
+      mainStackActive: "main-terminal",
+    });
+    mockState.panes = [{ pane: "p9", tab: "tb-shell", terminal: "t9", cwd: "/repo" }];
+    mockState.runCalls = [];
+    await deliverCommand("toggle");
+    assert.deepEqual(mockState.runCalls, []);
+
+    view.close();
   });
 });
