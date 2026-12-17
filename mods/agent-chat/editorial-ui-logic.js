@@ -41,20 +41,44 @@ export const SIGNAL_PET_ICON_FILES = Object.freeze([
 ]);
 
 /**
+ * Normalize an alpha value (2-digit hex byte or numeric opacity 0..1) into a 2-digit hex byte.
+ * Returns null if the alpha value is not a valid hex byte or finite opacity.
+ */
+function normalizeAlphaHex(alpha) {
+  if (typeof alpha === "number") {
+    if (!Number.isFinite(alpha)) return null;
+    const clamped = Math.max(0, Math.min(1, alpha));
+    return Math.round(clamped * 255).toString(16).padStart(2, "0");
+  }
+  if (typeof alpha !== "string") return null;
+  const trimmed = alpha.trim();
+  if (/^[0-9a-fA-F]{2}$/.test(trimmed)) return trimmed;
+  if (/^[0-9a-fA-F]$/.test(trimmed)) return trimmed + trimmed;
+  if (/^(?:0?\.\d+|1(?:\.0+)?)$/.test(trimmed)) {
+    const clamped = Math.max(0, Math.min(1, Number(trimmed)));
+    return Math.round(clamped * 255).toString(16).padStart(2, "0");
+  }
+  return null;
+}
+
+/**
  * Append an 8-digit hex alpha suffix cleanly to any RGB / RRGGBB / RRGGBBAA color token.
- * Returns the input unchanged if it is not a hex color.
+ * Accepts either a 2-digit hex alpha byte (e.g. "24") or a numeric opacity in 0..1 (e.g. 0.14).
+ * Returns the input unchanged if the color is not a hex color or the alpha is invalid.
  */
 export function withHexAlpha(color, alphaHex) {
   if (typeof color !== "string" || !color.startsWith("#")) return color;
+  const hexByte = normalizeAlphaHex(alphaHex);
+  if (!hexByte) return color;
   const raw = color.slice(1);
   if (raw.length === 3) {
     const r = raw[0] + raw[0];
     const g = raw[1] + raw[1];
     const b = raw[2] + raw[2];
-    return `#${r}${g}${b}${alphaHex}`;
+    return `#${r}${g}${b}${hexByte}`;
   }
-  if (raw.length === 6) return `#${raw}${alphaHex}`;
-  if (raw.length === 8) return `#${raw.slice(0, 6)}${alphaHex}`;
+  if (raw.length === 6) return `#${raw}${hexByte}`;
+  if (raw.length === 8) return `#${raw.slice(0, 6)}${hexByte}`;
   return color;
 }
 

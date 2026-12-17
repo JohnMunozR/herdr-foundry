@@ -5277,9 +5277,9 @@ export default class AgentChat extends View {
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
     const headerLabel = items.length === 1 ? "Queued message" : `${items.length} queued messages`;
-    const sendNowBg = withHexAlpha(p.signalRed, 0.14);
-    const sendNowBorder = withHexAlpha(p.signalRed, 0.42);
-    const deleteHoverBg = withHexAlpha(p.signalRed, 0.12);
+    const sendNowBg = withHexAlpha(p.signalRed, "24");
+    const sendNowBorder = withHexAlpha(p.signalRed, "6b");
+    const deleteHoverBg = withHexAlpha(p.signalRed, "1f");
 
     return div()
       .w_full()

@@ -174,6 +174,12 @@ moduleApi.registerHooks({
         shortCircuit: true,
         format: "module",
         source: `
+          const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+          function assertGpuiColor(prop, val) {
+            if (typeof val === "string" && !HEX_COLOR_RE.test(val)) {
+              throw new TypeError(\`'\${val}' is not a valid color literal (expected #rgb, #rrggbb or #rrggbbaa) in .\${prop}()\`);
+            }
+          }
           function makeEl(kind, arg) {
             const el = {
               _kind: kind,
@@ -190,6 +196,10 @@ moduleApi.registerHooks({
                 if (prop === "children") return (arr) => { if (Array.isArray(arr)) target._children.push(...arr); return proxy; };
                 if (prop === "when") return (cond, fn) => { if (cond && typeof fn === "function") fn(proxy); return proxy; };
                 if (prop === "when_some") return (val, fn) => { if (val != null && typeof fn === "function") fn(proxy, val); return proxy; };
+                if (prop === "hover") return (fn) => { if (typeof fn === "function") fn(makeEl("style")); return proxy; };
+                if (prop === "bg" || prop === "border_color" || prop === "text_color") {
+                  return (c) => { assertGpuiColor(prop, c); return proxy; };
+                }
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
                 if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
                 if (prop === "mode") return (v) => { target._mode = v; return proxy; };

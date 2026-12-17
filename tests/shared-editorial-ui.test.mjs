@@ -198,6 +198,17 @@ test("radii, typography, hex alpha, sentence-case section labels, and source car
 
   assert.equal(withHexAlpha("#FF3B00", "1a"), "#FF3B001a");
   assert.equal(withHexAlpha("#abc", "20"), "#aabbcc20");
+  assert.equal(withHexAlpha("#FF4D1A", 0.14), "#FF4D1A24");
+  assert.equal(withHexAlpha("#FF4D1A", 0.42), "#FF4D1A6b");
+  assert.equal(withHexAlpha("#FF4D1A", 0.12), "#FF4D1A1f");
+  assert.equal(withHexAlpha("#FF4D1A", 0), "#FF4D1A00");
+  assert.equal(withHexAlpha("#FF4D1A", 1), "#FF4D1Aff");
+  assert.equal(withHexAlpha("#FF4D1A", -0.5), "#FF4D1A00");
+  assert.equal(withHexAlpha("#FF4D1A", 2), "#FF4D1Aff");
+  assert.equal(withHexAlpha("#FF4D1A", "0.14"), "#FF4D1A24");
+  assert.equal(withHexAlpha("#FF4D1A", "not-alpha"), "#FF4D1A");
+  assert.equal(withHexAlpha("#FF4D1A", Number.NaN), "#FF4D1A");
+  assert.match(withHexAlpha("#FF4D1A", 0.14), /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/);
   assert.ok(computeHexLuma("#F5F5F2") > 0.9);
   assert.ok(computeHexLuma("#111110") < 0.15);
 
