@@ -724,6 +724,120 @@ export function extractSessionSignalsFromJsonl(jsonlText, { isWindows: _isWindow
   };
 }
 
+export const DEFAULT_JSONL_TAIL_BYTES = 393_216;
+export const DEFAULT_JSONL_MAX_FULL_READ_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_JSONL_NOSTAT_TTL_MS = 4000;
+
+/**
+ * Read up to the trailing `tailBytes` of an agent JSONL transcript without
+ * assuming `fsPromises.stat` or `fsPromises.open` exist (Herdr QuickJS
+ * runtimes omit both). Never falls back to an unbounded `readFile` when the
+ * file size is unknown, preventing QuickJS OOM on multi-MB transcripts.
+ */
+export async function readBoundedJsonlTail(
+  jsonlPath,
+  {
+    fsApi = null,
+    execFn = null,
+    isWindows = false,
+    tailBytes = DEFAULT_JSONL_TAIL_BYTES,
+    maxFullReadBytes = DEFAULT_JSONL_MAX_FULL_READ_BYTES,
+    nowMs = Date.now(),
+    noStatTtlMs = DEFAULT_JSONL_NOSTAT_TTL_MS,
+    cache = null,
+  } = {},
+) {
+  if (!jsonlPath) return { sigKey: "", rawSlice: "", fromCache: false, cached: null };
+  const limit = Math.max(1024, Number(tailBytes) || DEFAULT_JSONL_TAIL_BYTES);
+
+  let st = null;
+  if (typeof fsApi?.stat === "function") {
+    try {
+      st = await fsApi.stat(jsonlPath);
+    } catch {
+      st = null;
+    }
+  }
+
+  const hasStat = Boolean(st && Number.isFinite(Number(st.size)));
+  const stSize = hasStat ? Math.max(0, Number(st.size)) : -1;
+  const ttl = Math.max(500, Number(noStatTtlMs) || DEFAULT_JSONL_NOSTAT_TTL_MS);
+  const sigKey = hasStat
+    ? `${jsonlPath}|${stSize}:${Math.trunc(Number(st.mtimeMs || 0))}`
+    : `${jsonlPath}|nostat:${Math.floor((Number(nowMs) || Date.now()) / ttl)}`;
+
+  if (cache instanceof Map && cache.has(sigKey)) {
+    return { sigKey, rawSlice: "", fromCache: true, cached: cache.get(sigKey) };
+  }
+
+  let rawSlice = "";
+  const needsTailRead = !hasStat || stSize > limit;
+
+  if (needsTailRead) {
+    if (hasStat && typeof fsApi?.open === "function") {
+      let fh = null;
+      try {
+        fh = await fsApi.open(jsonlPath, "r");
+        const startPos = Math.max(0, stSize - limit);
+        const readLen = stSize - startPos;
+        const buf = new Uint8Array(readLen);
+        let totalRead = 0;
+        while (totalRead < readLen) {
+          const res = await fh.read(buf, totalRead, readLen - totalRead, startPos + totalRead);
+          const bytesRead = Number(res?.bytesRead || 0);
+          if (bytesRead <= 0) break;
+          totalRead += bytesRead;
+        }
+        if (totalRead > 0) {
+          const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
+          if (typeof TextDecoder === "function") rawSlice = new TextDecoder("utf-8").decode(slice);
+          else if (typeof Buffer !== "undefined") rawSlice = Buffer.from(slice).toString("utf8");
+        }
+      } catch {
+        rawSlice = "";
+      } finally {
+        try { await fh?.close?.(); } catch {}
+      }
+    }
+
+    if (!rawSlice && typeof execFn === "function") {
+      if (!isWindows) {
+        try {
+          const tailRes = await execFn("tail", ["-c", String(limit), jsonlPath], { timeout: 2500 });
+          rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+        } catch {
+          rawSlice = "";
+        }
+      } else {
+        try {
+          const escapedJsonl = String(jsonlPath).replace(/'/g, "''");
+          const psTail = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $s = [Math]::Max([int64]0, $fs.Length - [int64]${limit}); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $n = [int]($fs.Length - $s); if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } finally { $fs.Dispose() }`;
+          const tailRes = await execFn("powershell", ["-NoProfile", "-Command", psTail], { timeout: 3500 });
+          rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+        } catch {
+          rawSlice = "";
+        }
+      }
+    }
+  }
+
+  if (!rawSlice && hasStat && stSize > 0 && stSize <= maxFullReadBytes && typeof fsApi?.readFile === "function") {
+    try {
+      const full = String(await fsApi.readFile(jsonlPath, "utf8") || "");
+      rawSlice = full.length > limit ? full.slice(-limit) : full;
+    } catch {
+      rawSlice = "";
+    }
+  }
+
+  if (rawSlice && ((hasStat && stSize > limit) || rawSlice.length >= limit)) {
+    const nlIdx = rawSlice.indexOf("\n");
+    if (nlIdx >= 0) rawSlice = rawSlice.slice(nlIdx + 1);
+  }
+
+  return { sigKey, rawSlice, fromCache: false, cached: null };
+}
+
 /**
  * Compute unique service ID and non-colliding display label for a linked Git worktree
  * so multiple microservices using the same branch/worktree basename never collide in Review.

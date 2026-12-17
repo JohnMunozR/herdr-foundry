@@ -41,6 +41,7 @@ import {
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
   extractSessionSignalsFromJsonl,
+  readBoundedJsonlTail,
   buildWorktreeServiceIdentity,
   serviceMentionedInTranscript as sharedServiceMentionedInTranscript,
   normalizeTranscriptForMatching,
@@ -219,6 +220,25 @@ export function direntIsDir(entry) {
   return typeof entry?.isDirectory === "function"
     ? Boolean(entry.isDirectory())
     : Boolean(entry?.isDirectory);
+}
+
+/**
+ * Call `readdir` with optional `opts`, falling back to a 1-arg `readdir(dirPath)`
+ * call when runtimes (such as Herdr QuickJS) reject `{ withFileTypes: true }`.
+ */
+export async function safeReaddirEntries(readdirFn, dirPath, opts) {
+  if (typeof readdirFn !== "function" || !dirPath) return null;
+  try {
+    const res = opts !== undefined ? await readdirFn(dirPath, opts) : await readdirFn(dirPath);
+    if (Array.isArray(res)) return res;
+  } catch {}
+  if (opts !== undefined) {
+    try {
+      const res = await readdirFn(dirPath);
+      if (Array.isArray(res)) return res;
+    } catch {}
+  }
+  return null;
 }
 
 /**
@@ -1586,6 +1606,7 @@ export {
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
   extractSessionSignalsFromJsonl,
+  readBoundedJsonlTail,
   buildWorktreeServiceIdentity,
   normalizeTranscriptForMatching,
   includesBoundedToken,

@@ -74,6 +74,8 @@ import {
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
   extractSessionSignalsFromJsonl,
+  readBoundedJsonlTail,
+  safeReaddirEntries,
   buildWorktreeServiceIdentity,
   resolveSessionWorktreeBindings,
   runWithConcurrency,
@@ -3377,12 +3379,178 @@ describe("changes-review review-logic", () => {
     assert.equal(shouldRunBackgroundPoll({ tickCount: 1, watcherCount: 5, agentStatus: "blocked" }), true);
   });
 
-  test("regression: changes-review main.js preserves candidateCacheMap across tab switches, bounds snapshots-siblings, resets refreshPhase on timeout, and avoids multi-MB readFile on Windows", () => {
+  test("regression: safeReaddirEntries falls back to 1-arg readdir when { withFileTypes: true } throws or returns non-array", async () => {
+    const calls = [];
+    const quickJsReaddir = async (dir, opts) => {
+      calls.push([dir, opts]);
+      if (opts !== undefined) {
+        throw new TypeError("unexpected options argument");
+      }
+      return ["ms-wallet", "node_modules", "ms-product-gateway"];
+    };
+    const entries = await safeReaddirEntries(quickJsReaddir, "C:/Dev/Global66", { withFileTypes: true });
+    assert.deepEqual(entries, ["ms-wallet", "node_modules", "ms-product-gateway"]);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(extractScanDirNames(entries), ["ms-wallet", "ms-product-gateway"]);
+
+    // Non-array return with opts also triggers 1-arg fallback
+    const weirdReaddir = async (_dir, opts) => (opts ? null : ["svc-a"]);
+    assert.deepEqual(await safeReaddirEntries(weirdReaddir, "/ws", { withFileTypes: true }), ["svc-a"]);
+
+    // Missing/failing readdir returns null cleanly without throwing
+    assert.equal(await safeReaddirEntries(null, "/ws", { withFileTypes: true }), null);
+    assert.equal(await safeReaddirEntries(async () => { throw new Error("EACCES"); }, "/ws"), null);
+  });
+
+  test("regression: readBoundedJsonlTail never throws TypeError when fsApi.stat and fsApi.open are absent (Herdr QuickJS on Windows/POSIX)", async () => {
+    const jsonlLine = JSON.stringify({
+      type: "assistant",
+      cwd: "C:/Dev/Global66/ms-product-gateway",
+      message: {
+        content: [
+          { type: "tool_use", name: "Edit", input: { file_path: "src/index.ts" } },
+        ],
+      },
+    });
+    let readFileCalls = 0;
+    const execCalls = [];
+    const quickJsFs = {
+      // Notice: NO .stat and NO .open, matching Herdr QuickJS fs/promises
+      readFile: async () => {
+        readFileCalls += 1;
+        return jsonlLine;
+      },
+    };
+    const fakeExec = async (cmd, args, opts) => {
+      execCalls.push({ cmd, args, opts });
+      return { code: 0, stdout: `${jsonlLine}\n` };
+    };
+    const cache = new Map();
+
+    // Windows QuickJS: must use bounded PowerShell FileShare.ReadWrite tail, never throw, never call unbounded readFile
+    const winRes = await readBoundedJsonlTail("C:/Users/dev/.claude/projects/slug/sess.jsonl", {
+      fsApi: quickJsFs,
+      execFn: fakeExec,
+      isWindows: true,
+      nowMs: 10_000,
+      noStatTtlMs: 4000,
+      cache,
+    });
+    assert.equal(winRes.fromCache, false);
+    assert.match(winRes.sigKey, /\|nostat:2$/);
+    assert.equal(readFileCalls, 0, "must never call unbounded readFile when stat is unavailable");
+    assert.equal(execCalls.length, 1);
+    assert.equal(execCalls[0].cmd, "powershell");
+    assert.match(execCalls[0].args[2], /FileShare\]::ReadWrite/);
+    const winSignals = extractSessionSignalsFromJsonl(winRes.rawSlice, { isWindows: true });
+    assert.deepEqual(winSignals.editedPaths, ["C:/Dev/Global66/ms-product-gateway/src/index.ts"]);
+    cache.set(winRes.sigKey, winSignals);
+
+    // Within same TTL bucket: returns cached signals without re-spawning PowerShell
+    const cachedHit = await readBoundedJsonlTail("C:/Users/dev/.claude/projects/slug/sess.jsonl", {
+      fsApi: quickJsFs,
+      execFn: fakeExec,
+      isWindows: true,
+      nowMs: 11_500,
+      noStatTtlMs: 4000,
+      cache,
+    });
+    assert.equal(cachedHit.fromCache, true);
+    assert.equal(cachedHit.cached, winSignals);
+    assert.equal(execCalls.length, 1);
+
+    // After TTL bucket expires: refreshes instead of staying pinned forever under |0:0
+    const nextBucket = await readBoundedJsonlTail("C:/Users/dev/.claude/projects/slug/sess.jsonl", {
+      fsApi: quickJsFs,
+      execFn: fakeExec,
+      isWindows: true,
+      nowMs: 16_000,
+      noStatTtlMs: 4000,
+      cache,
+    });
+    assert.equal(nextBucket.fromCache, false);
+    assert.match(nextBucket.sigKey, /\|nostat:4$/);
+    assert.equal(execCalls.length, 2);
+
+    // POSIX QuickJS without stat: uses bounded tail -c
+    const posixRes = await readBoundedJsonlTail("/home/dev/.claude/projects/slug/sess.jsonl", {
+      fsApi: quickJsFs,
+      execFn: fakeExec,
+      isWindows: false,
+      tailBytes: 2048,
+      nowMs: 10_000,
+    });
+    assert.equal(execCalls[2].cmd, "tail");
+    assert.deepEqual(execCalls[2].args, ["-c", "2048", "/home/dev/.claude/projects/slug/sess.jsonl"]);
+    assert.equal(readFileCalls, 0);
+    assert.ok(posixRes.rawSlice.includes("ms-product-gateway"));
+  });
+
+  test("readBoundedJsonlTail uses readFile for small stat-verified files and fsApi.open for large files", async () => {
+    let execCalled = 0;
+    const fakeExec = async () => {
+      execCalled += 1;
+      return { code: 0, stdout: "" };
+    };
+
+    // Known small file: reads via readFile with zero subprocess spawns
+    const smallRes = await readBoundedJsonlTail("/tmp/small.jsonl", {
+      fsApi: {
+        stat: async () => ({ size: 120, mtimeMs: 1700000000 }),
+        readFile: async () => '{"type":"assistant"}\n',
+      },
+      execFn: fakeExec,
+      tailBytes: 4096,
+    });
+    assert.equal(smallRes.sigKey, "/tmp/small.jsonl|120:1700000000");
+    assert.equal(smallRes.rawSlice, '{"type":"assistant"}\n');
+    assert.equal(execCalled, 0);
+
+    // Known large file with fsApi.open: seeks and drops partial leading line without exec
+    const payload = Buffer.from('partial-cut-prefix"}\n{"type":"assistant","ok":true}\n', "utf8");
+    let openedAt = -1;
+    let payloadOffset = 0;
+    let closed = false;
+    const largeRes = await readBoundedJsonlTail("/tmp/large.jsonl", {
+      fsApi: {
+        stat: async () => ({ size: 500_000, mtimeMs: 1700000001 }),
+        open: async () => ({
+          read: async (buf, offset, length, pos) => {
+            if (openedAt < 0) openedAt = pos;
+            const remaining = payload.length - payloadOffset;
+            if (remaining <= 0) return { bytesRead: 0 };
+            const n = Math.min(length, remaining);
+            payload.copy(Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength), offset, payloadOffset, payloadOffset + n);
+            payloadOffset += n;
+            return { bytesRead: n };
+          },
+          close: async () => { closed = true; },
+        }),
+      },
+      execFn: fakeExec,
+      tailBytes: 2048,
+    });
+    assert.equal(openedAt, 500_000 - 2048);
+    assert.equal(closed, true);
+    assert.equal(execCalled, 0);
+    assert.equal(largeRes.rawSlice, '{"type":"assistant","ok":true}\n');
+  });
+
+  test("regression: changes-review main.js preserves candidateCacheMap across tab switches, bounds snapshots-siblings, resets refreshPhase on timeout, and guards all fsPromises.stat calls", () => {
     const mainSrc = readFileSync(join(fileURLToPath(import.meta.url), "../../mods/changes-review/main.js"), "utf8");
+    const sessionReposSrc = readFileSync(join(fileURLToPath(import.meta.url), "../../mods/changes-review/session-repos-logic.js"), "utf8");
     assert.match(mainSrc, /const REPO_CACHE_TTL_MS = 120000;/);
     assert.match(mainSrc, /this\.candidateCacheMap = new Map\(\);/);
     assert.match(mainSrc, /extractScanDirNames\(level1, DISCOVER_SKIP_DIRS\)/);
     assert.match(mainSrc, /shouldRunBackgroundPoll\(\{/);
+    assert.match(mainSrc, /safeReaddirEntries\(readdir, p, opts\)/);
+    assert.match(mainSrc, /readBoundedJsonlTail\(jsonlPath,/);
+
+    // Guard invariant: every fsPromises.stat( call in changes-review/main.js must be preceded by typeof guard
+    for (const m of mainSrc.matchAll(/fsPromises\.stat\(/g)) {
+      const before = mainSrc.slice(Math.max(0, m.index - 220), m.index);
+      assert.match(before, /typeof\s+fsPromises\??\.stat\s*===\s*"function"|typeof\s+fsPromises\??\.stat\s*!==\s*"function"/);
+    }
 
     // Watchdog resets refreshPhase so post-timeout logs/errors do not report stale phase
     const watchdogIdx = mainSrc.indexOf("formatRefreshTimeoutError(stalledPhase, watchdogMs)");
@@ -3396,9 +3564,9 @@ describe("changes-review review-logic", () => {
     const siblingsWindow = mainSrc.slice(siblingsIdx, siblingsIdx + 650);
     assert.match(siblingsWindow, /raceWithTimeout\(/);
 
-    // loadJsonlSignalsForTab uses fsPromises.open / FileShare::ReadWrite and caps readFile fallback at 8MB
-    assert.match(mainSrc, /fsPromises\.open\(jsonlPath, "r"\)/);
-    assert.match(mainSrc, /FileShare\]::ReadWrite/);
-    assert.match(mainSrc, /stSize <= 8 \* 1024 \* 1024/);
+    // readBoundedJsonlTail uses fsApi.open / FileShare::ReadWrite and never calls unbounded readFile without stat
+    assert.match(sessionReposSrc, /fsApi\.open\(jsonlPath, "r"\)/);
+    assert.match(sessionReposSrc, /FileShare\]::ReadWrite/);
+    assert.match(sessionReposSrc, /hasStat && stSize > 0 && stSize <= maxFullReadBytes/);
   });
 });

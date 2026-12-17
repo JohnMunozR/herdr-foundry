@@ -26,6 +26,8 @@ import {
   isSameOrChildPath,
   resolveNormalizedPath,
   extractScanDirNames,
+  safeReaddirEntries,
+  readBoundedJsonlTail,
   shouldRunBackgroundPoll,
   hasRelevantWatchChange,
   isRelevantWorktreeGitDirChange,
@@ -535,11 +537,7 @@ async function safeExists(p) {
 }
 
 async function safeReaddir(p, opts) {
-  try {
-    return await readdir(p, opts);
-  } catch {
-    return null;
-  }
+  return safeReaddirEntries(readdir, p, opts);
 }
 
 const DISCOVER_FS_CONCURRENCY = 8;
@@ -2203,7 +2201,9 @@ export default class ChangesReview extends View {
           for (const pid of pids) {
             let rawPid = "";
             try {
-              rawPid = await fsPromises.readFile(`${claudeSessionsDir}/${pid}.json`, "utf8");
+              if (typeof fsPromises?.readFile === "function") {
+                rawPid = await fsPromises.readFile(`${claudeSessionsDir}/${pid}.json`, "utf8");
+              }
             } catch {
               rawPid = "";
             }
@@ -2296,59 +2296,28 @@ export default class ChangesReview extends View {
             if (!jsonlPath || seenJsonl.has(jsonlPath)) continue;
             seenJsonl.add(jsonlPath);
 
-            const st = await fsPromises.stat(jsonlPath).catch(() => null);
-            const sigKey = `${jsonlPath}|${Number(st?.size || 0)}:${Math.trunc(Number(st?.mtimeMs || 0))}`;
-            let signals = this.agentJsonlSignalsCache?.get(sigKey) || null;
-            if (!signals) {
-              let rawSlice = "";
-              const stSize = Number(st?.size || 0);
-              if (stSize > AGENT_JSONL_TAIL_BYTES) {
-                if (typeof fsPromises.open === "function") {
-                  let fh = null;
-                  try {
-                    fh = await fsPromises.open(jsonlPath, "r");
-                    const startPos = Math.max(0, stSize - AGENT_JSONL_TAIL_BYTES);
-                    const readLen = stSize - startPos;
-                    const buf = new Uint8Array(readLen);
-                    let totalRead = 0;
-                    while (totalRead < readLen) {
-                      const res = await fh.read(buf, totalRead, readLen - totalRead, startPos + totalRead);
-                      const bytesRead = Number(res?.bytesRead || 0);
-                      if (bytesRead <= 0) break;
-                      totalRead += bytesRead;
-                    }
-                    if (totalRead > 0) {
-                      const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
-                      if (typeof TextDecoder === "function") rawSlice = new TextDecoder("utf-8").decode(slice);
-                      else if (typeof Buffer !== "undefined") rawSlice = Buffer.from(slice).toString("utf8");
-                    }
-                  } catch {
-                    rawSlice = "";
-                  } finally {
-                    try { await fh?.close?.(); } catch {}
-                  }
-                }
-                if (!rawSlice && !isWindows) {
-                  const tailRes = await exec("tail", ["-c", String(AGENT_JSONL_TAIL_BYTES), jsonlPath], { timeout: 2500 }).catch(() => null);
-                  rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
-                } else if (!rawSlice && isWindows) {
-                  const escapedJsonl = jsonlPath.replace(/'/g, "''");
-                  const psTail = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $s = [Math]::Max([int64]0, $fs.Length - [int64]${AGENT_JSONL_TAIL_BYTES}); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $n = [int]($fs.Length - $s); if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } finally { $fs.Dispose() }`;
-                  const tailRes = await exec("powershell", ["-NoProfile", "-Command", psTail], { timeout: 3500 }).catch(() => null);
-                  rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+            let signals = null;
+            try {
+              const tailResult = await readBoundedJsonlTail(jsonlPath, {
+                fsApi: fsPromises,
+                execFn: exec,
+                isWindows,
+                tailBytes: AGENT_JSONL_TAIL_BYTES,
+                noStatTtlMs: TRANSCRIPT_THROTTLE_MS,
+                cache: this.agentJsonlSignalsCache,
+              });
+              if (tailResult.fromCache && tailResult.cached) {
+                signals = tailResult.cached;
+              } else {
+                signals = extractSessionSignalsFromJsonl(tailResult.rawSlice, { isWindows, homeDir: userHomeDir });
+                if (tailResult.sigKey) {
+                  setBoundedCacheEntry(this.agentJsonlSignalsCache, tailResult.sigKey, signals, 16);
                 }
               }
-              if (!rawSlice && stSize <= 8 * 1024 * 1024) {
-                const full = await fsPromises.readFile(jsonlPath, "utf8").catch(() => "");
-                rawSlice = full.length > AGENT_JSONL_TAIL_BYTES ? full.slice(-AGENT_JSONL_TAIL_BYTES) : full;
-              }
-              if (Number(st?.size || 0) > AGENT_JSONL_TAIL_BYTES || rawSlice.length >= AGENT_JSONL_TAIL_BYTES) {
-                const nlIdx = rawSlice.indexOf("\n");
-                if (nlIdx >= 0) rawSlice = rawSlice.slice(nlIdx + 1);
-              }
-              signals = extractSessionSignalsFromJsonl(rawSlice, { isWindows, homeDir: userHomeDir });
-              setBoundedCacheEntry(this.agentJsonlSignalsCache, sigKey, signals, 16);
+            } catch {
+              signals = null;
             }
+            if (!signals) continue;
             for (const p of signals.editedPaths || []) pathSet.add(p);
             for (const wt of signals.worktreeAddTargets || []) wtAdds.push(wt);
             if (signals.commandText) cmdChunks.push(signals.commandText);
