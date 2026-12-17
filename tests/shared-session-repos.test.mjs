@@ -667,8 +667,8 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
         };
       }
       if (cmd === "powershell") {
-        // Must use generous >=10s timeout (Windows cold start ~4.7s) and handle CRLF boundary
-        assert.ok(opts.timeout >= 10_000, `Windows PowerShell timeout must be >=10000ms, got ${opts.timeout}`);
+        // Must use generous >=7s timeout (Windows cold start ~4.7s) and handle CRLF boundary
+        assert.ok(opts.timeout >= 7_000, `Windows PowerShell timeout must be >=7000ms, got ${opts.timeout}`);
         return {
           code: 0,
           stdout: `${parentLine1}\r\n__HERDR_JSONL_BOUNDARY__\r\npartial_tail\r\n${sub1Content}`,

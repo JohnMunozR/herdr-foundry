@@ -2207,6 +2207,22 @@ export default class ChangesReview extends View {
         let sessionJsonlCount = 0;
         let sessionSubagentJsonlCount = 0;
 
+        const trackedExec = async (cmd, args, execOpts) => {
+          this.logger?.trackSpawn?.(cmd, cx);
+          const t0 = Date.now();
+          const out = await exec(cmd, args, execOpts);
+          this.logger?.perfIfSlow?.("perf.slowExec", Date.now() - t0, 1000, {
+            cmd: String(cmd || ""),
+            arg0: Array.isArray(args) && args.length > 0 ? String(args[0]) : "",
+            phase: this.refreshPhase || "",
+          }, cx);
+          return out;
+        };
+        const boundedExec = wrapBoundedExec(trackedExec, {
+          timeoutMs: DEFAULT_GIT_EXEC_TIMEOUT_MS,
+          timer: cx?.timer || null,
+        });
+
         const resolveAgentJsonlPathForAddr = async (addr, pids, hintCwd, fgName) => {
           if (on || !userHomeDir) return "";
           const cached = !force ? this.agentJsonlPathCache?.get(addr) : null;
@@ -2371,7 +2387,7 @@ export default class ChangesReview extends View {
 
           const batchResults = await readBoundedJsonlBatch(batchItems, {
             fsApi: fsPromises,
-            execFn: exec,
+            execFn: boundedExec,
             isWindows,
             noStatTtlMs: TRANSCRIPT_THROTTLE_MS,
             cache: this.agentJsonlSignalsCache,
@@ -2425,9 +2441,14 @@ export default class ChangesReview extends View {
             return sessionTranscriptText;
           }
           this.refreshPhase = phaseName;
+          const emptyJsonlSignals = { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
           const [reads, jsonlSignals] = await Promise.all([
             Promise.all(tabTermAddrs.slice(0, 3).map((addr) => hcReadBounded(["read", "--lines", "180", addr], cx))),
-            loadJsonlSignalsForTab(),
+            raceWithTimeout(
+              loadJsonlSignalsForTab().catch(() => emptyJsonlSignals),
+              6_000,
+              { fallback: emptyJsonlSignals, timer: cx?.timer || null },
+            ),
           ]);
           const scrollTranscript = reads.map(extractHcReadText).filter(Boolean).join("\n");
           sessionEditedPaths = jsonlSignals.editedPaths || [];
@@ -2448,22 +2469,6 @@ export default class ChangesReview extends View {
           };
           return sessionTranscriptText;
         };
-
-        const trackedExec = async (cmd, args, execOpts) => {
-          this.logger?.trackSpawn?.(cmd, cx);
-          const t0 = Date.now();
-          const out = await exec(cmd, args, execOpts);
-          this.logger?.perfIfSlow?.("perf.slowExec", Date.now() - t0, 1000, {
-            cmd: String(cmd || ""),
-            arg0: Array.isArray(args) && args.length > 0 ? String(args[0]) : "",
-            phase: this.refreshPhase || "",
-          }, cx);
-          return out;
-        };
-        const boundedExec = wrapBoundedExec(trackedExec, {
-          timeoutMs: DEFAULT_GIT_EXEC_TIMEOUT_MS,
-          timer: cx?.timer || null,
-        });
 
         let candidateServices;
         const usingBusCandidates = Boolean(busFresh && Array.isArray(bus?.candidates) && bus.candidates.length > 0);
@@ -2759,6 +2764,7 @@ export default class ChangesReview extends View {
             16,
             (mainRoot) => readLinkedWorktreesCached(mainRoot),
             isStale,
+            { budgetMs: 4_500, minCompleted: 1 },
           );
           if (isStale()) return;
           for (let i = 0; i < scanList.length; i += 1) {

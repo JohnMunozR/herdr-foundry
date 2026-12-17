@@ -3562,6 +3562,8 @@ describe("changes-review review-logic", () => {
     assert.match(mainSrc, /findLocalGitRoot\(dir,\s*16\)/);
     assert.match(mainSrc, /review\.worktreeLocalFallback/);
     assert.match(mainSrc, /"worktree",\s*"list",\s*"--porcelain"/);
+    assert.match(mainSrc, /readBoundedJsonlBatch\(batchItems,\s*\{[\s\S]*?execFn:\s*boundedExec/);
+    assert.match(mainSrc, /raceWithTimeout\(\s*loadJsonlSignalsForTab\(\)/);
 
     // Guard invariant: every fsPromises.stat( call in changes-review/main.js must be preceded by typeof guard
     for (const m of mainSrc.matchAll(/fsPromises\.stat\(/g)) {
