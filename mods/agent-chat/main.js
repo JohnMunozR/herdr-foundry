@@ -54,9 +54,11 @@ import {
   computeCheckpointPopoverTop,
   computeComposerHeight,
   computeEffectiveColumnWidth,
+  computeIsNearBottom,
   computePasteCaretTarget,
   computePromptCheckpoints,
   computeRowEnterMotion,
+  computeStableVisibleWindowStart,
   computeTableColumnLayout,
   computeTextShimmerColors,
   createChatDraftStore,
@@ -104,7 +106,9 @@ import {
   resolveMainStackTarget,
   segmentChatMarkdown,
   shouldAutoFocusComposer,
+  shouldAutoScrollOnTranscriptUpdate,
   shouldMarkAgentSeen,
+  shouldShowJumpToLatest,
   stripSubmitNewline,
   summarizeSessionUsage,
   toggleTabChatMode,
@@ -443,6 +447,9 @@ export default class AgentChat extends View {
     this.hasLoadedInitialRows = false;
     this.copiedId = null;
     this.userScrolledUp = false;
+    this.hasUnreadBelow = false;
+    this.hasCompletedInitialScroll = false;
+    this.lastSliceStart = null;
     this.pendingScrollToBottom = false;
     this.autoScrollUntil = 0;
     this.lastRowMeasuredH = 0;
@@ -683,8 +690,15 @@ export default class AgentChat extends View {
     if (isActive) {
       this.workingPulse = (this.workingPulse + 1) % 3;
     }
-    if (this.userScrolledUp && Date.now() - (this.lastWheelUpAt || 0) > 250 && this.isNearBottom()) {
+    const nearBottom = this.checkNearBottom();
+    if (nearBottom === true && (this.userScrolledUp || this.hasUnreadBelow) && Date.now() - (this.lastWheelUpAt || 0) > 250) {
       this.userScrolledUp = false;
+      this.hasUnreadBelow = false;
+      cx.notify();
+    } else if (nearBottom === false && !this.userScrolledUp) {
+      this.autoScrollUntil = 0;
+      this.pendingScrollToBottom = false;
+      this.userScrolledUp = true;
       cx.notify();
     }
     if (!isActive && this.pollCounter % Math.max(1, Math.round(IDLE_POLL_MS / WORKING_POLL_MS)) !== 0) {
@@ -1000,6 +1014,9 @@ export default class AgentChat extends View {
     this.recentSessions = [];
     this.rowEnterTimes = new Map();
     this.userScrolledUp = false;
+    this.hasUnreadBelow = false;
+    this.hasCompletedInitialScroll = false;
+    this.lastSliceStart = null;
     this.pendingScrollToBottom = true;
     this.hoveredCheckpointId = null;
 
@@ -1176,7 +1193,12 @@ export default class AgentChat extends View {
         if (rawChanged || reconciledChanged) {
           this.rebuildVisibleRows();
           this.refreshGate.markVisibleSynced();
-          if (!this.userScrolledUp) this.pendingScrollToBottom = true;
+          if (shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: this.hasCompletedInitialScroll }) && !this.userScrolledUp) {
+            this.pendingScrollToBottom = true;
+          } else if (rawChanged && this.checkNearBottom() !== true) {
+            this.autoScrollUntil = 0;
+            this.hasUnreadBelow = true;
+          }
           needsRender = true;
         }
       }
@@ -1493,8 +1515,14 @@ export default class AgentChat extends View {
       if (nextLast?.kind === "assistant") {
         this.awaitingReplyUntil = 0;
       }
-      if (!this.userScrolledUp) {
+      if (shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: this.hasCompletedInitialScroll }) && !this.userScrolledUp) {
         this.pendingScrollToBottom = true;
+      } else {
+        // Keep the user's reading viewport anchored while the agent streams new output.
+        this.autoScrollUntil = 0;
+        if (this.checkNearBottom() !== true) {
+          this.hasUnreadBelow = true;
+        }
       }
     }
     return true;
@@ -1580,28 +1608,33 @@ export default class AgentChat extends View {
     entry.beforeLines = beforeLines;
     if (changed) {
       this.rebuildVisibleRows();
-      if (!this.userScrolledUp && this.visibleRows.length > 0) {
+      if (!this.userScrolledUp && !this.hasUnreadBelow && this.visibleRows.length > 0 && this.checkNearBottom() === true) {
         this.scrollToBottom(cx);
       }
       cx.notify();
     }
   }
 
-  isNearBottom() {
+  checkNearBottom() {
     try {
       const off = this.scrollHandle?.offset?.();
       const vp = this.scrollHandle?.viewport_size?.();
       const cs = this.scrollHandle?.content_size?.();
-      if (!off || !vp || !cs || cs.height <= 0 || vp.height <= 0) return true;
-      return off.y + vp.height >= cs.height - 28;
+      return computeIsNearBottom(off, vp, cs, 28);
     } catch {
-      return true;
+      return null;
     }
+  }
+
+  isNearBottom() {
+    return this.checkNearBottom() === true;
   }
 
   scrollToBottom(cx = null) {
     if (!this.scrollHandle || this.visibleRows.length === 0) return;
-    this.autoScrollUntil = Date.now() + 900;
+    this.hasCompletedInitialScroll = true;
+    this.hasUnreadBelow = false;
+    this.autoScrollUntil = Date.now() + 250;
     try {
       // Reveal the 1px trailing bottom anchor (direct child index === visibleRows.length)
       // so GPUI scrolls to the exact bottom edge after native layout.
@@ -1611,7 +1644,7 @@ export default class AgentChat extends View {
       try { this.scrollFollowUpTask?.cancel(); } catch {}
       this.scrollFollowUpTask = cx.timer.after(60, (c) => {
         this.scrollFollowUpTask = null;
-        if (!this.userScrolledUp && this.visibleRows.length > 0) {
+        if (!this.userScrolledUp && Date.now() <= this.autoScrollUntil && this.visibleRows.length > 0) {
           try {
             this.scrollHandle.scroll_to_item(this.visibleRows.length);
           } catch {}
@@ -1836,7 +1869,11 @@ export default class AgentChat extends View {
       pending.length > 0 || extras.length > 0
         ? [...allBase, ...pending, ...extras]
         : allBase;
-    const sliceStart = Math.max(0, all.length - this.visibleLimit);
+    const sliceStart = computeStableVisibleWindowStart(all.length, this.visibleLimit, {
+      prevSliceStart: this.lastSliceStart,
+      preserveTopAnchor: this.hasCompletedInitialScroll,
+    });
+    this.lastSliceStart = all.length > 0 ? sliceStart : null;
     this.visibleRows = sliceStart > 0 ? all.slice(sliceStart) : all;
 
     // Track newly arriving rows for subtle upward glide + fade-in (skip initial history load)
@@ -2150,6 +2187,8 @@ export default class AgentChat extends View {
       this.lastComposerCaret = 0;
     }
     this.userScrolledUp = false;
+    this.hasUnreadBelow = false;
+    this.lastSliceStart = null;
     this.pendingScrollToBottom = true;
 
     let optimisticMsg = null;
@@ -5434,6 +5473,7 @@ export default class AgentChat extends View {
                   .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                   .on_click((_e, cx) => {
                     this.visibleLimit += DEFAULT_INITIAL_WINDOW;
+                    this.lastSliceStart = null;
                     this.rebuildVisibleRows();
                     cx.notify();
                   })
@@ -5456,18 +5496,31 @@ export default class AgentChat extends View {
             .w_full()
             .relative()
             .on_scroll_wheel((e, cx) => {
-              if (e?.delta?.y > 0) {
+              const dy = Number(e?.delta?.y) || 0;
+              if (dy !== 0) {
+                this.autoScrollUntil = 0;
+                this.pendingScrollToBottom = false;
+                try { this.scrollFollowUpTask?.cancel(); } catch {}
+                this.scrollFollowUpTask = null;
+              }
+              if (dy > 0) {
                 this.lastWheelUpAt = Date.now();
                 if (!this.userScrolledUp) {
                   this.userScrolledUp = true;
                   cx.notify();
                 }
-              } else if (e?.delta?.y < 0 && this.userScrolledUp) {
+              }
+              if (dy !== 0) {
                 try { this.scrollCheckTask?.cancel(); } catch {}
                 this.scrollCheckTask = cx.timer.after(32, (c) => {
                   this.scrollCheckTask = null;
-                  if (this.userScrolledUp && this.isNearBottom()) {
+                  const near = this.checkNearBottom();
+                  if (near === true && (this.userScrolledUp || this.hasUnreadBelow)) {
                     this.userScrolledUp = false;
+                    this.hasUnreadBelow = false;
+                    c.notify();
+                  } else if (near === false && !this.userScrolledUp) {
+                    this.userScrolledUp = true;
                     c.notify();
                   }
                 });
@@ -5650,7 +5703,14 @@ export default class AgentChat extends View {
                   );
                 });
             })
-            .when(this.userScrolledUp && this.visibleRows.length > 0, (el) =>
+            .when(
+              shouldShowJumpToLatest({
+                visibleRowCount: this.visibleRows.length,
+                userScrolledUp: this.userScrolledUp,
+                hasUnreadBelow: this.hasUnreadBelow,
+                nearBottom: this.checkNearBottom(),
+              }),
+              (el) =>
               el.child(
                 h_flex()
                   .id("agent-chat-scroll-bottom")
@@ -5672,6 +5732,9 @@ export default class AgentChat extends View {
                   .on_click((_e, cx) => {
                     cx.stop_propagation();
                     this.userScrolledUp = false;
+                    this.hasUnreadBelow = false;
+                    this.lastSliceStart = null;
+                    this.rebuildVisibleRows();
                     this.scrollToBottom(cx);
                     cx.notify();
                   })

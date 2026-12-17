@@ -3692,3 +3692,68 @@ export function isToggleChatViewCommand(rawCmd) {
   const name = parseModCommandName(rawCmd);
   return name === "toggle" || name === "agent-chat.toggle" || name === "agent-chat:toggle";
 }
+
+/**
+ * Determine whether a GPUI `ScrollHandle` is currently near the bottom edge.
+ * Handles both negative GPUI `offset.y` (`-scrollTop`) and positive `scrollTop`.
+ * Returns `null` when layout metrics are unavailable (`height <= 0`) so callers
+ * never falsely assume the user is at the bottom and yank their reading view.
+ */
+export function computeIsNearBottom(offset, viewportSize, contentSize, thresholdPx = 28) {
+  const vpH = Number(viewportSize?.height) || 0;
+  const csH = Number(contentSize?.height) || 0;
+  if (vpH <= 0 || csH <= 0) return null;
+  if (csH <= vpH + 4) return true;
+  const scrollTop = Math.abs(Number(offset?.y) || 0);
+  const safeThreshold = Math.max(0, Number(thresholdPx) || 28);
+  return scrollTop + vpH >= csH - safeThreshold;
+}
+
+/**
+ * Compute the starting slice index for `visibleRows`.
+ * When `preserveTopAnchor` is true (user has finished initial load and may be reading
+ * while new messages stream in), never advance `sliceStart` upward — preventing top-row
+ * evictions that abruptly shift text upward under the user's eyes.
+ */
+export function computeStableVisibleWindowStart(
+  totalCount,
+  visibleLimit,
+  { prevSliceStart = null, preserveTopAnchor = false } = {},
+) {
+  const total = Math.max(0, Math.floor(Number(totalCount) || 0));
+  const limit = Math.max(1, Math.floor(Number(visibleLimit) || 60));
+  const defaultStart = Math.max(0, total - limit);
+  if (!preserveTopAnchor || prevSliceStart === null || prevSliceStart === undefined) {
+    return defaultStart;
+  }
+  const prev = Math.max(0, Math.floor(Number(prevSliceStart) || 0));
+  if (total === 0) return 0;
+  return Math.min(prev, defaultStart);
+}
+
+/**
+ * Decide whether an incoming transcript update should force-scroll to bottom.
+ * Only initial chat load or explicit user actions (chat switch, send message, clicking
+ * `Latest`) auto-scroll; ongoing streaming updates keep the user's current reading view anchored.
+ */
+export function shouldAutoScrollOnTranscriptUpdate({
+  hasCompletedInitialScroll = false,
+  isExplicitScrollRequest = false,
+} = {}) {
+  return Boolean(isExplicitScrollRequest || !hasCompletedInitialScroll);
+}
+
+/**
+ * Decide whether the floating `Latest` jump button should be visible.
+ */
+export function shouldShowJumpToLatest({
+  visibleRowCount = 0,
+  userScrolledUp = false,
+  hasUnreadBelow = false,
+  nearBottom = null,
+} = {}) {
+  if (Number(visibleRowCount) <= 0) return false;
+  if (nearBottom === true) return false;
+  if (nearBottom === false) return true;
+  return Boolean(userScrolledUp || hasUnreadBelow);
+}

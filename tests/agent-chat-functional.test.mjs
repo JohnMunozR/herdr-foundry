@@ -2109,4 +2109,137 @@ describe("AgentChat end-to-end functional flows", () => {
 
     view.close();
   });
+
+  it("keeps reading viewport anchored while agent streams new text, pins top window rows, and shows Latest jump button", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-chat-scroll-"));
+    try {
+      const sessDir = path.join(tmpDir, ".claude", "sessions");
+      const projDir = path.join(tmpDir, ".claude", "projects", "-repo");
+      await fs.mkdir(sessDir, { recursive: true });
+      await fs.mkdir(projDir, { recursive: true });
+
+      const sessionPath = path.join(projDir, "sess-stream.jsonl");
+      const mkUser = (uuid, text) =>
+        JSON.stringify({ type: "user", uuid, message: { role: "user", content: text } });
+      const mkAssistant = (uuid, text) =>
+        JSON.stringify({ type: "assistant", uuid, message: { role: "assistant", content: [{ type: "text", text }] } });
+
+      const initialLines = [
+        mkUser("u-1", "Analiza el flujo de remesas"),
+        mkAssistant("a-1", "Párrafo 1: inicio del análisis que el usuario está leyendo."),
+      ];
+      await fs.writeFile(path.join(sessDir, "9001.json"), JSON.stringify({ sessionId: "sess-stream", cwd: "/repo" }));
+      await fs.writeFile(sessionPath, initialLines.join("\n") + "\n");
+
+      mockState.home = tmpDir;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "get") {
+          return { code: 0, stdout: JSON.stringify({ pid: 9001, cwd: "/repo", foreground: { pid: 9001, cwd: "/repo" } }) };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agents: [{ address: "t1", tab: "tb-a", app: "claude", status: "working", since: Date.now() - 2000 }],
+      });
+
+      const findById = (node, id) => {
+        if (!node || typeof node !== "object") return null;
+        if (node._id === id) return node;
+        for (const ch of node._children || []) {
+          const hit = findById(ch, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      await cx.flush();
+
+      // 1. Initial load scrolls once to bottom and marks initial scroll complete
+      assert.equal(view.hasCompletedInitialScroll, true);
+      const initialScrollCalls = view.scrollHandle._scrolledTo.length;
+      assert.ok(initialScrollCalls >= 1, "initial chat load must scroll once to bottom");
+
+      // Simulate viewport overflowing as agent streams below (GPUI negative offset.y = -200, viewport 600, content 1800)
+      let fakeOffY = -200;
+      let fakeContentH = 1800;
+      view.scrollHandle.offset = () => ({ x: 0, y: fakeOffY });
+      view.scrollHandle.viewport_size = () => ({ width: 800, height: 600 });
+      view.scrollHandle.content_size = () => ({ width: 800, height: fakeContentH });
+
+      // 2. Agent streams multiple new responses while working -> ZERO scroll_to_item pushes!
+      const scrolledBeforeStream = view.scrollHandle._scrolledTo.length;
+      const streamedLines = [
+        ...initialLines,
+        mkAssistant("a-2", "Párrafo 2 generado mientras el usuario lee el párrafo 1."),
+        mkAssistant("a-3", "Párrafo 3 con más detalles de arquitectura."),
+      ];
+      await fs.writeFile(sessionPath, streamedLines.join("\n") + "\n");
+      fakeContentH = 2400;
+      await view.refreshTranscript(cx);
+      await cx.flush();
+
+      assert.equal(
+        view.scrollHandle._scrolledTo.length,
+        scrolledBeforeStream,
+        "streaming agent output must NOT call scroll_to_item or push the user's reading view",
+      );
+      assert.equal(view.hasUnreadBelow, true, "unread output below viewport must be tracked");
+
+      // 3. Render shows floating `Latest` jump button so user can jump down whenever ready
+      const treeWhileReading = view.render(cx);
+      const latestBtn = findById(treeWhileReading, "agent-chat-scroll-bottom");
+      assert.ok(latestBtn, "Latest button must appear when streaming content extends below viewport");
+
+      // 4. Even when total rows exceed visibleLimit while reading, top visible row stays pinned (no upward jump!)
+      view.visibleLimit = 3;
+      view.lastSliceStart = 0;
+      const extraLines = [
+        ...streamedLines,
+        mkAssistant("a-4", "Párrafo 4"),
+        mkAssistant("a-5", "Párrafo 5"),
+      ];
+      await fs.writeFile(sessionPath, extraLines.join("\n") + "\n");
+      await view.refreshTranscript(cx);
+      await cx.flush();
+      assert.equal(view.visibleRows[0]?.id, "u-1", "top visible row must remain pinned while reading so content never shifts upward");
+      assert.equal(
+        view.scrollHandle._scrolledTo.length,
+        scrolledBeforeStream,
+        "appending rows past visibleLimit must still trigger 0 auto-scrolls",
+      );
+
+      // 5. Unavailable layout metrics (0x0) during poll must NEVER falsely clear userScrolledUp
+      view.userScrolledUp = true;
+      view.lastWheelUpAt = 0;
+      view.scrollHandle.viewport_size = () => ({ width: 0, height: 0 });
+      view.scrollHandle.content_size = () => ({ width: 0, height: 0 });
+      view.onPollTick(cx);
+      assert.equal(view.userScrolledUp, true, "zero layout metrics must never reset userScrolledUp");
+
+      // 6. Clicking `Latest` explicitly scrolls to bottom once, clears unread state, and re-centers window
+      view.scrollHandle.viewport_size = () => ({ width: 800, height: 600 });
+      view.scrollHandle.content_size = () => ({ width: 800, height: 2400 });
+      fakeOffY = -1800; // now at bottom edge
+      latestBtn._handlers.click({ stop_propagation() {} }, cx);
+      assert.ok(view.scrollHandle._scrolledTo.length > scrolledBeforeStream, "clicking Latest must scroll to bottom");
+      assert.equal(view.userScrolledUp, false);
+      assert.equal(view.hasUnreadBelow, false);
+      const treeAtBottom = view.render(cx);
+      assert.equal(
+        findById(treeAtBottom, "agent-chat-scroll-bottom"),
+        null,
+        "Latest button must hide once user is at the bottom",
+      );
+
+      view.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

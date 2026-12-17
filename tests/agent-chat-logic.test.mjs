@@ -18,9 +18,11 @@ import {
   computeCheckpointPopoverTop,
   computeComposerHeight,
   computeEffectiveColumnWidth,
+  computeIsNearBottom,
   computePasteCaretTarget,
   computePromptCheckpoints,
   computeRowEnterMotion,
+  computeStableVisibleWindowStart,
   computeTableColumnLayout,
   computeTextShimmerColors,
   createChatDraftStore,
@@ -75,7 +77,9 @@ import {
   resolveEmptyViewportState,
   segmentChatMarkdown,
   shouldAutoFocusComposer,
+  shouldAutoScrollOnTranscriptUpdate,
   shouldMarkAgentSeen,
+  shouldShowJumpToLatest,
   splitCodePillLines,
   stripSubmitNewline,
   summarizeSessionUsage,
@@ -2520,4 +2524,37 @@ test("Ctrl+T chat/terminal toggle command parser and keys.json / install.sh regi
 
   const installSh = fs.readFileSync(path.resolve("install.sh"), "utf8");
   assert.match(installSh, /setdefault\("ctrl-t",\s*"foundry-tabs\.toggle_chat"\)/);
+});
+
+test("reading-first scroll anchoring helpers handle GPUI negative offsets, zero metrics, top-anchor stability, and Latest pill", () => {
+  // 1. Negative GPUI offset.y (`-scrollTop`) and positive scrollTop both work identically
+  assert.equal(computeIsNearBottom({ x: 0, y: -1400 }, { height: 600 }, { height: 2000 }), true);
+  assert.equal(computeIsNearBottom({ x: 0, y: -1380 }, { height: 600 }, { height: 2000 }), true);
+  assert.equal(computeIsNearBottom({ x: 0, y: -900 }, { height: 600 }, { height: 2000 }), false);
+  assert.equal(computeIsNearBottom({ x: 0, y: 0 }, { height: 600 }, { height: 2000 }), false);
+  assert.equal(computeIsNearBottom({ x: 0, y: 1400 }, { height: 600 }, { height: 2000 }), true);
+  // Content fits in viewport -> near bottom
+  assert.equal(computeIsNearBottom({ x: 0, y: 0 }, { height: 600 }, { height: 420 }), true);
+  // Unavailable layout metrics -> null (never falsely returns true!)
+  assert.equal(computeIsNearBottom({ x: 0, y: 0 }, { height: 0 }, { height: 0 }), null);
+  assert.equal(computeIsNearBottom(null, null, null), null);
+
+  // 2. Top-anchor stability freezes sliceStart while streaming so top rows are never evicted
+  assert.equal(computeStableVisibleWindowStart(70, 60, { prevSliceStart: null, preserveTopAnchor: false }), 10);
+  assert.equal(computeStableVisibleWindowStart(75, 60, { prevSliceStart: 10, preserveTopAnchor: true }), 10);
+  assert.equal(computeStableVisibleWindowStart(75, 60, { prevSliceStart: 10, preserveTopAnchor: false }), 15);
+  assert.equal(computeStableVisibleWindowStart(50, 60, { prevSliceStart: 10, preserveTopAnchor: true }), 0);
+
+  // 3. Ongoing streaming updates must NOT force auto-scroll once initial load completed
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: false }), true);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true }), false);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true, isExplicitScrollRequest: true }), true);
+
+  // 4. Floating Latest pill visibility
+  assert.equal(shouldShowJumpToLatest({ visibleRowCount: 0, userScrolledUp: true }), false);
+  assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: false, hasUnreadBelow: false, nearBottom: true }), false);
+  assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: false, hasUnreadBelow: true, nearBottom: false }), true);
+  assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: false, hasUnreadBelow: true, nearBottom: null }), true);
+  assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: true, hasUnreadBelow: false, nearBottom: null }), true);
+  assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: false, hasUnreadBelow: false, nearBottom: false }), true);
 });
