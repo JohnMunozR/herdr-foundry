@@ -16,6 +16,7 @@ import {
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
+  computePasteCaretTarget,
   computeRowEnterMotion,
   computeTableColumnLayout,
   createChatDraftStore,
@@ -2068,4 +2069,137 @@ test("buildWindowsTailReadScript uses FileShare.ReadWrite, UTF-8 encoding, and e
   assert.match(script, /'C:\\Dev\\user''s repo\\sess\.jsonl'/);
   assert.match(script, /\[int64\]4096/);
   assert.match(script, /\[int64\]2048/);
+});
+
+test("computePasteCaretTarget advances stuck caret to end of pasted text without breaking typing or deletions", () => {
+  // 1. Paste into empty composer (stuck at 0)
+  assert.deepEqual(
+    computePasteCaretTarget({
+      prevText: "",
+      nextText: "pasted text",
+      selectedRange: { start: 0, end: 0 },
+      prevCaret: 0,
+    }),
+    { targetOffset: 11, stuckOffset: 0 },
+  );
+
+  // 2. Paste at end of existing text (stuck at 5)
+  assert.deepEqual(
+    computePasteCaretTarget({
+      prevText: "Hola ",
+      nextText: "Hola mundo",
+      selectedRange: { start: 5, end: 5 },
+      prevCaret: 5,
+    }),
+    { targetOffset: 10, stuckOffset: 5 },
+  );
+
+  // 3. Paste in the middle of existing text (stuck at insertion point 5)
+  assert.deepEqual(
+    computePasteCaretTarget({
+      prevText: "Hola mundo",
+      nextText: "Hola buen mundo",
+      selectedRange: { start: 5, end: 5 },
+      prevCaret: 5,
+    }),
+    { targetOffset: 10, stuckOffset: 5 },
+  );
+
+  // 4. Multi-line paste
+  assert.deepEqual(
+    computePasteCaretTarget({
+      prevText: "Query:\n",
+      nextText: "Query:\nSELECT 1;\nSELECT 2;",
+      selectedRange: { start: 7, end: 7 },
+      prevCaret: 7,
+    }),
+    { targetOffset: 26, stuckOffset: 7 },
+  );
+
+  // 5. Replacement paste shorter than replaced selection ("Hola mundo grande" -> "Hola sol")
+  assert.deepEqual(
+    computePasteCaretTarget({
+      prevText: "Hola mundo grande",
+      nextText: "Hola sol",
+      selectedRange: { start: 5, end: 5 },
+      prevCaret: 5,
+    }),
+    { targetOffset: 8, stuckOffset: 5 },
+  );
+
+  // 6. Repeated identical multi-char paste ("foo|" -> "foofoo", stuck at 3 with prevCaret 3)
+  assert.deepEqual(
+    computePasteCaretTarget({
+      prevText: "foo",
+      nextText: "foofoo",
+      selectedRange: { start: 3, end: 3 },
+      prevCaret: 3,
+    }),
+    { targetOffset: 6, stuckOffset: 3 },
+  );
+
+  // 7. Single-char paste via explicit paste shortcut even when identical to previous char ("a" -> "aa")
+  assert.deepEqual(
+    computePasteCaretTarget({
+      prevText: "a",
+      nextText: "aa",
+      selectedRange: { start: 1, end: 1 },
+      prevCaret: 1,
+      isPasteShortcut: true,
+    }),
+    { targetOffset: 2, stuckOffset: 1 },
+  );
+
+  // Non-interference checks:
+  // Normal typing ("a" inserted after first "a" inside "aa" -> "aa|a", caret at 2, prevCaret was 1)
+  assert.equal(
+    computePasteCaretTarget({
+      prevText: "aa",
+      nextText: "aaa",
+      selectedRange: { start: 2, end: 2 },
+      prevCaret: 1,
+    }),
+    null,
+  );
+  // Caret already at end of pasted text
+  assert.equal(
+    computePasteCaretTarget({
+      prevText: "Hola ",
+      nextText: "Hola mundo",
+      selectedRange: { start: 10, end: 10 },
+      prevCaret: 5,
+    }),
+    null,
+  );
+  // Backspace / Delete
+  assert.equal(
+    computePasteCaretTarget({
+      prevText: "Hola mundo",
+      nextText: "Hola ",
+      selectedRange: { start: 5, end: 5 },
+      prevCaret: 10,
+    }),
+    null,
+  );
+  // Undo/Redo shortcut
+  assert.equal(
+    computePasteCaretTarget({
+      prevText: "",
+      nextText: "Hola mundo",
+      selectedRange: { start: 0, end: 0 },
+      prevCaret: 0,
+      isUndoRedo: true,
+    }),
+    null,
+  );
+  // Non-collapsed selection
+  assert.equal(
+    computePasteCaretTarget({
+      prevText: "",
+      nextText: "Hola mundo",
+      selectedRange: { start: 0, end: 10 },
+      prevCaret: 0,
+    }),
+    null,
+  );
 });

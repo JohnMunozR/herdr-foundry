@@ -2289,6 +2289,83 @@ export function clampSelectionRange(range, textLength) {
 }
 
 /**
+ * Detect when a `TextareaState` `"change"` event inserted text (e.g. plain-text paste)
+ * while leaving a collapsed caret stuck before the newly inserted text, and compute
+ * the UTF-16 offset at the end of the inserted text.
+ * Returns `{ targetOffset, stuckOffset }` or `null` when the caret should not be moved.
+ */
+export function computePasteCaretTarget({
+  prevText = "",
+  nextText = "",
+  selectedRange = null,
+  prevCaret = null,
+  isPasteShortcut = false,
+  isUndoRedo = false,
+} = {}) {
+  if (typeof prevText !== "string" || typeof nextText !== "string" || prevText === nextText) {
+    return null;
+  }
+  if (isUndoRedo) return null;
+  if (!selectedRange || typeof selectedRange !== "object") return null;
+
+  const clamped = clampSelectionRange(selectedRange, nextText.length);
+  if (clamped.start !== clamped.end) return null;
+  const curPos = clamped.start;
+  const delta = nextText.length - prevText.length;
+
+  // Case A: Pure insertion (no characters deleted) where text grew by `delta > 0`.
+  if (delta > 0 && curPos <= prevText.length) {
+    const stuckAtStart =
+      prevText.slice(0, curPos) === nextText.slice(0, curPos) &&
+      prevText.slice(curPos) === nextText.slice(curPos + delta);
+    if (stuckAtStart) {
+      const validEndOfInsert =
+        curPos >= delta &&
+        prevText.slice(0, curPos - delta) === nextText.slice(0, curPos - delta) &&
+        prevText.slice(curPos - delta) === nextText.slice(curPos);
+      // Avoid touching normal typing of repeated characters (e.g. typing "a" inside "a|a" -> "aa|a").
+      // If `validEndOfInsert` also holds (e.g. pasting "foo" right after "foo|"), advance only when
+      // a paste shortcut fired or multi-char insertion occurred with an unmoved caret.
+      const prevCaretNum = Number.isFinite(Number(prevCaret)) ? Math.floor(Number(prevCaret)) : null;
+      const repeatedPaste =
+        isPasteShortcut || (delta >= 2 && prevCaretNum !== null && curPos === prevCaretNum);
+      if (!validEndOfInsert || repeatedPaste) {
+        return { targetOffset: curPos + delta, stuckOffset: curPos };
+      }
+      return null;
+    }
+  }
+
+  // Case B: Replacement paste (pasting over a selected range, even if pasted text is shorter/equal).
+  const minLen = Math.min(prevText.length, nextText.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && prevText.charCodeAt(prefixLen) === nextText.charCodeAt(prefixLen)) {
+    prefixLen += 1;
+  }
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    prevText.charCodeAt(prevText.length - 1 - suffixLen) ===
+      nextText.charCodeAt(nextText.length - 1 - suffixLen)
+  ) {
+    suffixLen += 1;
+  }
+  const editStart = prefixLen;
+  const editEnd = nextText.length - suffixLen;
+  const insertedLen = editEnd - editStart;
+  if (insertedLen <= 0) return null; // Pure deletion (Backspace / Delete / Cut)
+
+  if (curPos <= editStart && curPos < editEnd && prevText.slice(0, curPos) === nextText.slice(0, curPos)) {
+    const minInserted = isPasteShortcut ? 1 : 2;
+    if (insertedLen >= minInserted || (curPos === editStart && insertedLen === 1 && prevText.length !== nextText.length)) {
+      return { targetOffset: editEnd, stuckOffset: curPos };
+    }
+  }
+  return null;
+}
+
+/**
  * Bounded LRU store isolating composer text, attachments, and selection per chat.
  */
 export function createChatDraftStore({ maxEntries = 64 } = {}) {

@@ -72,6 +72,20 @@ class FakeTextareaState {
     }
   }
 
+  _userPasteStuck(pastedText, cx, { resetAfterChange = false } = {}) {
+    const start = Math.max(0, Math.min(this._val.length, this._range?.start ?? this._val.length));
+    const end = Math.max(start, Math.min(this._val.length, this._range?.end ?? start));
+    this._val = this._val.slice(0, start) + pastedText + this._val.slice(end);
+    // Simulate GPUI leaving collapsed caret stuck at the pre-paste insertion offset.
+    this._range = { start, end: start };
+    for (const fn of this._handlers.change) {
+      fn({}, cx);
+    }
+    if (resetAfterChange) {
+      this._range = { start, end: start };
+    }
+  }
+
   _userSubmit(cx, event = {}) {
     for (const fn of this._handlers.submit) {
       fn(event, cx);
@@ -1496,6 +1510,75 @@ describe("AgentChat end-to-end functional flows", () => {
     assert.ok(errToast, "expected Could not send message notification");
     assert.equal(errToast.level, "error");
     assert.match(errToast.body, /timed out after 30000ms/);
+
+    view.close();
+  });
+
+  it("moves caret to the end of pasted text across empty, mid-text, replacement, and post-change-reset pastes", async () => {
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.render(cx);
+    await cx.flush();
+
+    // 1. Paste into empty composer
+    view.composer._userPasteStuck("SELECT * FROM users;", cx);
+    assert.equal(view.composer.value(), "SELECT * FROM users;");
+    assert.deepEqual(view.composer.selected_range(), { start: 20, end: 20 });
+
+    // 2. Paste at end of existing text
+    view.composer._userType("Revisa ", cx);
+    view.composer._userPasteStuck("este query", cx);
+    assert.equal(view.composer.value(), "Revisa este query");
+    assert.deepEqual(view.composer.selected_range(), { start: 17, end: 17 });
+
+    // 3. Paste in middle of existing text
+    view.composer.set_selected_range({ start: 7, end: 7 });
+    view.lastComposerCaret = 7;
+    view.composer._userPasteStuck("por favor ", cx);
+    assert.equal(view.composer.value(), "Revisa por favor este query");
+    assert.deepEqual(view.composer.selected_range(), { start: 17, end: 17 });
+
+    // 4. Paste over a selected range (replacement shorter than replaced text)
+    view.composer.set_selected_range({ start: 7, end: 21 });
+    view.composer._userPasteStuck("mi", cx);
+    assert.equal(view.composer.value(), "Revisa mi query");
+    assert.deepEqual(view.composer.selected_range(), { start: 9, end: 9 });
+
+    // 5. Repeated identical paste immediately after itself
+    view.composer._userType("foo", cx);
+    view.composer._userPasteStuck("foo", cx);
+    assert.equal(view.composer.value(), "foofoo");
+    assert.deepEqual(view.composer.selected_range(), { start: 6, end: 6 });
+
+    // 6. Native GPUI reset right after "change" returns -> deferred timer(0) fixes it and saves draft
+    view.composer._userType("Base: ", cx);
+    view.composer._userPasteStuck("valor copiado", cx, { resetAfterChange: true });
+    await cx.flush();
+    assert.equal(view.composer.value(), "Base: valor copiado");
+    assert.deepEqual(view.composer.selected_range(), { start: 19, end: 19 });
+
+    // Switching chats and coming back preserves the end-of-paste caret position
+    setWorld({ activeTabId: "tb-b" });
+    view.render(cx);
+    await cx.flush();
+    setWorld({ activeTabId: "tb-a" });
+    view.render(cx);
+    await cx.flush();
+    assert.equal(view.composer.value(), "Base: valor copiado");
+    assert.deepEqual(view.composer.selected_range(), { start: 19, end: 19 });
+
+    // 7. Normal repeated typing ("a" in middle of "a|a") keeps cursor right after typed char
+    view.composer._userType("aa", cx, { start: 1, end: 1 });
+    view.lastComposerCaret = 1;
+    view.composer._userType("aaa", cx, { start: 2, end: 2 });
+    assert.deepEqual(view.composer.selected_range(), { start: 2, end: 2 });
+
+    // 8. Pasting file:// URI still attaches file instead of inserting raw text
+    view.composer._userType("", cx);
+    view.composer._userPasteStuck("file:///repo/README.md", cx);
+    assert.equal(view.composer.value(), "");
+    assert.deepEqual(view.attachedFiles, ["/repo/README.md"]);
 
     view.close();
   });

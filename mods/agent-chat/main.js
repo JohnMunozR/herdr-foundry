@@ -51,6 +51,7 @@ import {
   computeBreathingDotFrame,
   computeComposerHeight,
   computeEffectiveColumnWidth,
+  computePasteCaretTarget,
   computeRowEnterMotion,
   computeTableColumnLayout,
   createChatDraftStore,
@@ -228,6 +229,10 @@ export default class AgentChat extends View {
     this.draftStore = createChatDraftStore();
     this.composerDraftKey = null;
     this.restoringComposer = false;
+    this.lastComposerCaret = 0;
+    this.pasteCaretTask = null;
+    this.lastComposerPasteKeyAt = 0;
+    this.lastComposerUndoRedoAt = 0;
     this.composer.on("change", (_e, cx) => {
       if (this.restoringComposer) return;
       if (!this.composerDraftKey && this.activeAgentKey) {
@@ -238,11 +243,15 @@ export default class AgentChat extends View {
       if (v.includes("file://")) {
         const lines = v.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         if (lines.length > 0 && lines.every((l) => /^file:\/\//i.test(l))) {
+          try { this.pasteCaretTask?.cancel(); } catch {}
+          this.pasteCaretTask = null;
           const uris = parseClipboardFileUris(v);
           if (uris.length > 0) {
             this.addAttachedFiles(uris, cx);
-            this.setComposerValueSilently(this.typed[1] || "");
-            this.composerHasText = Boolean((this.typed[1] || "").trim());
+            const preserved = this.typed[1] || "";
+            this.setComposerValueSilently(preserved);
+            this.lastComposerCaret = preserved.length;
+            this.composerHasText = Boolean(preserved.trim());
             this.syncSlashState();
             this.saveCurrentComposerDraft();
             cx.notify();
@@ -250,7 +259,58 @@ export default class AgentChat extends View {
           }
         }
       }
+      const prevVal = this.typed[1] || "";
+      const curRange = this.readComposerSelection(v.length);
+      const now = Date.now();
+      const isPasteShortcut = (now - (this.lastComposerPasteKeyAt || 0)) <= 500;
+      const isUndoRedo = (now - (this.lastComposerUndoRedoAt || 0)) <= 500;
+      const pasteCaret = computePasteCaretTarget({
+        prevText: prevVal,
+        nextText: v,
+        selectedRange: curRange,
+        prevCaret: this.lastComposerCaret,
+        isPasteShortcut,
+        isUndoRedo,
+      });
+
       if (v !== this.typed[1]) this.typed = [this.typed[1], v];
+      try { this.pasteCaretTask?.cancel(); } catch {}
+      this.pasteCaretTask = null;
+
+      let caretAdjusted = false;
+      if (pasteCaret) {
+        try {
+          this.composer?.set_selected_range?.({
+            start: pasteCaret.targetOffset,
+            end: pasteCaret.targetOffset,
+          });
+        } catch {}
+        this.lastComposerCaret = pasteCaret.targetOffset;
+        this.lastComposerPasteKeyAt = 0;
+        caretAdjusted = true;
+        if (typeof cx?.timer?.after === "function") {
+          const expectedValue = v;
+          const { targetOffset, stuckOffset } = pasteCaret;
+          this.pasteCaretTask = cx.timer.after(0, (c) => {
+            this.pasteCaretTask = null;
+            if (this.closed || this.restoringComposer) return;
+            const liveVal = this.composer?.value?.() ?? "";
+            if (liveVal !== expectedValue) return;
+            const liveRange = this.readComposerSelection(liveVal.length);
+            if (liveRange && liveRange.start === stuckOffset && liveRange.end === stuckOffset) {
+              try {
+                this.composer?.set_selected_range?.({ start: targetOffset, end: targetOffset });
+              } catch {}
+              this.lastComposerCaret = targetOffset;
+              this.saveCurrentComposerDraft();
+              c.notify();
+            }
+          });
+        }
+      } else if (curRange) {
+        this.lastComposerCaret = curRange.end;
+      }
+
       const prevSlashOpen = this.slashOpen;
       const prevSlashQuery = this.slashQuery;
       const prevHasText = this.composerHasText;
@@ -258,8 +318,9 @@ export default class AgentChat extends View {
       this.syncSlashState();
       this.saveCurrentComposerDraft();
       // Textarea renders typing/Backspace natively in Rust; only re-render the parent
-      // AgentChat view when Send-button state or slash-command menu actually changes.
+      // AgentChat view when Send-button state, slash-command menu, or adjusted caret changes.
       if (
+        caretAdjusted ||
         this.composerHasText !== prevHasText ||
         this.slashOpen !== prevSlashOpen ||
         this.slashQuery !== prevSlashQuery
@@ -382,6 +443,8 @@ export default class AgentChat extends View {
     try { this.scrollFollowUpTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
     try { this.copiedResetTask?.cancel(); } catch {}
+    try { this.pasteCaretTask?.cancel(); } catch {}
+    this.pasteCaretTask = null;
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
     this.seenMarkerTracker?.clear?.();
@@ -723,6 +786,8 @@ export default class AgentChat extends View {
       return;
     }
     const draft = this.draftStore.get(targetKey);
+    try { this.pasteCaretTask?.cancel(); } catch {}
+    this.pasteCaretTask = null;
     this.composerDraftKey = targetKey;
     this.attachedFiles = draft.attachedFiles;
     this.typed = [draft.text, draft.text];
@@ -731,6 +796,7 @@ export default class AgentChat extends View {
     try {
       this.composer?.set_selected_range?.(draft.selectedRange);
     } catch {}
+    this.lastComposerCaret = draft.selectedRange?.end ?? draft.text.length;
     this.syncSlashState();
   }
 
@@ -1675,7 +1741,10 @@ export default class AgentChat extends View {
     const text = formatMessageWithAttachments(cleaned, this.attachedFiles);
     if (!text || this.sending) {
       if (fromSubmit && !text && raw) {
+        try { this.pasteCaretTask?.cancel(); } catch {}
+        this.pasteCaretTask = null;
         this.setComposerValueSilently("");
+        this.lastComposerCaret = 0;
         this.typed = ["", ""];
         this.composerHasText = false;
         if (this.composerDraftKey) {
@@ -1702,11 +1771,14 @@ export default class AgentChat extends View {
       this.draftStore.delete(sendDraftKey);
     }
     if (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) {
+      try { this.pasteCaretTask?.cancel(); } catch {}
+      this.pasteCaretTask = null;
       this.slashOpen = false;
       this.attachedFiles = [];
       this.typed = ["", ""];
       this.composerHasText = false;
       this.setComposerValueSilently("");
+      this.lastComposerCaret = 0;
     }
     this.userScrolledUp = false;
     this.pendingScrollToBottom = true;
@@ -1738,10 +1810,19 @@ export default class AgentChat extends View {
         const curText = this.composer?.value?.() ?? "";
         const canRestoreComposer = !this.closed && (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) && !curText;
         if (canRestoreComposer) {
+          try { this.pasteCaretTask?.cancel(); } catch {}
+          this.pasteCaretTask = null;
           this.attachedFiles = [...savedAttachments];
           this.typed = [savedDraftText, savedDraftText];
           this.composerHasText = Boolean(savedDraftText.trim());
           this.setComposerValueSilently(savedDraftText);
+          try {
+            this.composer?.set_selected_range?.({
+              start: savedDraftText.length,
+              end: savedDraftText.length,
+            });
+          } catch {}
+          this.lastComposerCaret = savedDraftText.length;
           this.saveCurrentComposerDraft();
         } else {
           this.draftStore.set(sendDraftKey, {
@@ -3526,7 +3607,13 @@ export default class AgentChat extends View {
               if (!this.composerDraftKey && this.activeAgentKey) {
                 this.composerDraftKey = this.activeAgentKey;
               }
+              try { this.pasteCaretTask?.cancel(); } catch {}
+              this.pasteCaretTask = null;
               this.setComposerValueSilently(nextVal);
+              try {
+                this.composer?.set_selected_range?.({ start: nextVal.length, end: nextVal.length });
+              } catch {}
+              this.lastComposerCaret = nextVal.length;
               this.typed = [nextVal, nextVal];
               this.composerHasText = true;
               this.slashOpen = false;
@@ -4705,6 +4792,29 @@ export default class AgentChat extends View {
                   .px(12)
                   .py(9)
                   .on_key_down((e, cx) => {
+                    const ks = String(e?.keystroke || "").toLowerCase();
+                    const key = String(e?.key || "").toLowerCase();
+                    const mods = e?.modifiers || {};
+                    const hasCmdCtrl = Boolean(mods.control || mods.platform);
+                    if (
+                      (hasCmdCtrl && key === "v") ||
+                      (mods.shift && key === "insert") ||
+                      ks === "ctrl-v" ||
+                      ks === "cmd-v" ||
+                      ks === "shift-insert"
+                    ) {
+                      this.lastComposerPasteKeyAt = Date.now();
+                    } else if (
+                      (hasCmdCtrl && (key === "z" || key === "y")) ||
+                      ks === "ctrl-z" ||
+                      ks === "cmd-z" ||
+                      ks === "ctrl-y" ||
+                      ks === "cmd-y" ||
+                      ks === "ctrl-shift-z" ||
+                      ks === "cmd-shift-z"
+                    ) {
+                      this.lastComposerUndoRedoAt = Date.now();
+                    }
                     if (e.key === "escape" && this.slashOpen) {
                       this.slashOpen = false;
                       cx.notify();
