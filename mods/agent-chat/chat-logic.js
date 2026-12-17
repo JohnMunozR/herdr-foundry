@@ -3757,3 +3757,152 @@ export function shouldShowJumpToLatest({
   if (nearBottom === false) return true;
   return Boolean(userScrolledUp || hasUnreadBelow);
 }
+
+/**
+ * Decide whether a newly submitted composer message should be queued instead of
+ * dispatched immediately (slash commands always execute directly).
+ */
+export function shouldQueueComposerMessage({
+  agentStatus = "",
+  isSending = false,
+  isSlash = false,
+} = {}) {
+  if (isSlash) return false;
+  return agentStatus === "working" || Boolean(isSending);
+}
+
+/**
+ * Decide whether the next queued message for a chat can be automatically dispatched.
+ */
+export function canAutoFlushQueuedMessage({
+  agentStatus = "",
+  isSending = false,
+  isFlushing = false,
+  hasBlockedCard = false,
+  hasQueued = false,
+} = {}) {
+  if (!hasQueued || isSending || isFlushing || hasBlockedCard) return false;
+  const st = String(agentStatus || "").toLowerCase();
+  if (st === "working" || st === "blocked") return false;
+  return true;
+}
+
+/**
+ * Format a compact single-line preview for a queued message card.
+ */
+export function formatQueuedMessagePreview(rawText, attachments = [], maxChars = 140) {
+  const flat = String(rawText || "").replace(/\s+/g, " ").trim();
+  const limit = Math.max(24, Number(maxChars) || 140);
+  if (flat) {
+    return flat.length > limit ? `${flat.slice(0, limit - 1).trimEnd()}…` : flat;
+  }
+  const files = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+  if (files.length === 1) {
+    return `Attachment: ${basenameOf(files[0])}`;
+  }
+  if (files.length > 1) {
+    return `${files.length} attachments (${basenameOf(files[0])}, …)`;
+  }
+  return "";
+}
+
+/**
+ * Bounded per-chat FIFO queue store for user messages submitted while an agent is working.
+ * Strictly isolated by `chatKey` (`tabId::agentAddress`) so queued messages never bleed across chats.
+ */
+export function createMessageQueueStore({ maxChats = 24, maxPerChat = 12 } = {}) {
+  const capChats = Math.max(1, Number(maxChats) || 24);
+  const capItems = Math.max(1, Number(maxPerChat) || 12);
+  const byChat = new Map();
+  let seq = 0;
+
+  const touchChat = (chatKey, list) => {
+    if (byChat.has(chatKey)) byChat.delete(chatKey);
+    if (list.length > 0) {
+      byChat.set(chatKey, list);
+      while (byChat.size > capChats) {
+        const oldest = byChat.keys().next().value;
+        if (oldest === undefined) break;
+        byChat.delete(oldest);
+      }
+    }
+  };
+
+  return {
+    enqueue(chatKey, { rawText = "", attachments = [], text = "", now = Date.now() } = {}) {
+      if (!chatKey || !String(text || "").trim()) return null;
+      seq += 1;
+      const item = {
+        id: `q-${now}-${seq}`,
+        rawText: String(rawText || ""),
+        attachments: Array.isArray(attachments) ? [...attachments] : [],
+        text: String(text),
+        createdAt: Number(now) || Date.now(),
+      };
+      const prev = byChat.get(chatKey) || [];
+      const next = prev.length >= capItems ? [...prev.slice(prev.length - capItems + 1), item] : [...prev, item];
+      touchChat(chatKey, next);
+      return item;
+    },
+
+    unshift(chatKey, item) {
+      if (!chatKey || !item || !item.id) return false;
+      const prev = byChat.get(chatKey) || [];
+      if (prev.some((x) => x.id === item.id)) return false;
+      const next = [item, ...prev].slice(0, capItems);
+      touchChat(chatKey, next);
+      return true;
+    },
+
+    list(chatKey) {
+      if (!chatKey) return [];
+      const arr = byChat.get(chatKey);
+      return arr ? arr.map((it) => ({ ...it, attachments: [...it.attachments] })) : [];
+    },
+
+    count(chatKey) {
+      if (!chatKey) return 0;
+      return byChat.get(chatKey)?.length || 0;
+    },
+
+    peek(chatKey) {
+      if (!chatKey) return null;
+      const arr = byChat.get(chatKey);
+      return arr && arr.length > 0 ? { ...arr[0], attachments: [...arr[0].attachments] } : null;
+    },
+
+    shift(chatKey) {
+      if (!chatKey) return null;
+      const arr = byChat.get(chatKey);
+      if (!arr || arr.length === 0) return null;
+      const [first, ...rest] = arr;
+      touchChat(chatKey, rest);
+      return { ...first, attachments: [...first.attachments] };
+    },
+
+    remove(chatKey, itemId) {
+      if (!chatKey || !itemId) return null;
+      const arr = byChat.get(chatKey);
+      if (!arr || arr.length === 0) return null;
+      const idx = arr.findIndex((it) => it.id === itemId);
+      if (idx < 0) return null;
+      const removed = arr[idx];
+      const next = [...arr.slice(0, idx), ...arr.slice(idx + 1)];
+      touchChat(chatKey, next);
+      return { ...removed, attachments: [...removed.attachments] };
+    },
+
+    clearChat(chatKey) {
+      if (!chatKey) return;
+      byChat.delete(chatKey);
+    },
+
+    clearAll() {
+      byChat.clear();
+    },
+
+    chatKeys() {
+      return Array.from(byChat.keys());
+    },
+  };
+}

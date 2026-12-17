@@ -2242,4 +2242,153 @@ describe("AgentChat end-to-end functional flows", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("queues messages while agent is working and supports Send now, Edit, Delete, per-chat isolation, and auto-flush on done", async () => {
+    const sentPayloads = [];
+    let failNextSend = false;
+    mockState.hcImpl = async (args) => {
+      if (args[0] === "send") {
+        if (failNextSend) {
+          failNextSend = false;
+          throw new Error("temporary send failure");
+        }
+        sentPayloads.push({ address: args[3], text: args[4] });
+        return { code: 0, stdout: "{}" };
+      }
+      return { code: 0, stdout: "" };
+    };
+    const workingAgents = [
+      { address: "t1", tab: "tb-a", app: "claude", status: "working", since: Date.now() - 1000 },
+      { address: "t2", tab: "tb-b", app: "claude", status: "done" },
+    ];
+    setWorld({
+      activeTabId: "tb-a",
+      mainStackActive: "main-chat",
+      agentsList: workingAgents,
+    });
+
+    const findById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const ch of node._children || []) {
+        const hit = findById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectText = (node, out = []) => {
+      if (typeof node === "string") out.push(node);
+      else if (node && typeof node === "object") {
+        for (const ch of node._children || []) collectText(ch, out);
+      }
+      return out;
+    };
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.render(cx);
+    await cx.flush();
+
+    // 1. Composer shows "Queue" while agent is working and user has non-slash text
+    view.composer.set_value("Follow-up step one");
+    const typingTree = view.render(cx);
+    const sendBtn = findById(typingTree, "agent-chat-send");
+    assert.ok(collectText(sendBtn).includes("Queue"), "primary button must say Queue while working");
+
+    // 2. Submitting while working queues the message instead of calling hc send immediately
+    await view.sendComposerMessage(cx);
+    assert.equal(sentPayloads.length, 0, "queued message must not call hc send immediately");
+    assert.equal(view.composer.value(), "", "composer must clear after queuing");
+
+    // Queue a second message with an attachment
+    view.composer.set_value("Second queued prompt");
+    view.attachedFiles = ["/repo/src/spec.md"];
+    await view.sendComposerMessage(cx);
+    assert.equal(sentPayloads.length, 0);
+
+    // 3. Rendered queue card displays English labels: Send now, Edit, Delete
+    const queueTree = view.render(cx);
+    const card = findById(queueTree, "agent-chat-queue-card");
+    assert.ok(card, "queued messages card must render above composer");
+    const cardText = collectText(card).join(" ");
+    assert.match(cardText, /2 queued messages/);
+    assert.match(cardText, /Follow-up step one/);
+    assert.match(cardText, /Second queued prompt/);
+    assert.match(cardText, /\+1 file/);
+    assert.match(cardText, /Send now/);
+    assert.match(cardText, /Edit/);
+    assert.match(cardText, /Delete/);
+
+    // 4. Per-chat isolation: switching to Chat B hides Chat A's queue; switching back shows it
+    setWorld({ activeTabId: "tb-b", mainStackActive: "main-chat", agentsList: workingAgents });
+    const treeB = view.render(cx);
+    await cx.flush();
+    assert.equal(findById(treeB, "agent-chat-queue-card"), null, "Chat B must not see Chat A's queued messages");
+
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat", agentsList: workingAgents });
+    const treeABack = view.render(cx);
+    await cx.flush();
+    assert.ok(findById(treeABack, "agent-chat-queue-card"), "returning to Chat A must restore its queue card");
+
+    // 5. Clicking Edit on item 1 restores its text + attachment to composer, focuses it, and removes from queue
+    const editBtn1 = findById(treeABack, "agent-chat-queue-edit-1");
+    assert.ok(editBtn1);
+    editBtn1._handlers.click({ stop_propagation() {} }, cx);
+    assert.equal(view.composer.value(), "Second queued prompt");
+    assert.deepEqual(view.attachedFiles, ["/repo/src/spec.md"]);
+    assert.equal(view.composer.is_focused(), true);
+    assert.equal(view.messageQueue.count("tb-a::t1"), 1);
+
+    // Re-queue edited message and queue a third message to test Delete + Send now + Auto-flush
+    view.composer.set_value("Edited second prompt");
+    await view.sendComposerMessage(cx);
+    view.composer.set_value("Third disposable prompt");
+    await view.sendComposerMessage(cx);
+    assert.equal(view.messageQueue.count("tb-a::t1"), 3);
+
+    // 6. Clicking Delete removes the third message cleanly without sending
+    const tree3 = view.render(cx);
+    const delBtn2 = findById(tree3, "agent-chat-queue-delete-2");
+    assert.ok(delBtn2);
+    delBtn2._handlers.click({ stop_propagation() {} }, cx);
+    assert.equal(view.messageQueue.count("tb-a::t1"), 2);
+    assert.equal(sentPayloads.length, 0);
+
+    // 7. Clicking Send now dispatches immediately (and rolls back to front of queue on error!)
+    const tree2 = view.render(cx);
+    const sendNowBtn0 = findById(tree2, "agent-chat-queue-send-0");
+    assert.ok(sendNowBtn0);
+    failNextSend = true;
+    sendNowBtn0._handlers.click({ stop_propagation() {} }, cx);
+    await cx.flush();
+    assert.equal(sentPayloads.length, 0);
+    assert.equal(view.messageQueue.count("tb-a::t1"), 2, "failed Send now must restore item at front of queue");
+    assert.equal(view.messageQueue.peek("tb-a::t1")?.rawText, "Follow-up step one");
+
+    const treeRetry = view.render(cx);
+    findById(treeRetry, "agent-chat-queue-send-0")._handlers.click({ stop_propagation() {} }, cx);
+    await cx.flush();
+    assert.equal(sentPayloads.length, 1);
+    assert.equal(sentPayloads[0].text, "Follow-up step one");
+    assert.equal(view.messageQueue.count("tb-a::t1"), 1);
+
+    // 8. When agent finishes working (`status: "done"`), remaining queued message auto-flushes FIFO
+    setWorld({
+      activeTabId: "tb-a",
+      mainStackActive: "main-chat",
+      agentsList: [
+        { address: "t1", tab: "tb-a", app: "claude", status: "done" },
+        { address: "t2", tab: "tb-b", app: "claude", status: "done" },
+      ],
+    });
+    view.onPollTick(cx);
+    await cx.flush();
+    assert.equal(sentPayloads.length, 2, "agent finishing work must auto-flush the next queued message");
+    assert.match(sentPayloads[1].text, /Edited second prompt/);
+    assert.equal(view.messageQueue.count("tb-a::t1"), 0);
+    assert.equal(findById(view.render(cx), "agent-chat-queue-card"), null, "queue card must disappear once empty");
+
+    view.close();
+  });
 });

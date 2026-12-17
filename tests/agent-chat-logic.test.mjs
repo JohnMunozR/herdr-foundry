@@ -12,6 +12,7 @@ import {
   buildModelDropdownEntries,
   buildModelSwitchCommand,
   buildScopedTextViewId,
+  canAutoFlushQueuedMessage,
   clampSelectionRange,
   computeBreathingDotFrame,
   computeChatScrollbarMetrics,
@@ -27,6 +28,7 @@ import {
   computeTextShimmerColors,
   createChatDraftStore,
   createChatTranscriptCache,
+  createMessageQueueStore,
   createOptimisticUserMessage,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
@@ -46,6 +48,7 @@ import {
   extractToolFilePath,
   formatCheckpointPreview,
   formatMessageWithAttachments,
+  formatQueuedMessagePreview,
   formatRelativeAge,
   formatRunningToolAction,
   formatSubagentUsage,
@@ -79,6 +82,7 @@ import {
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
   shouldMarkAgentSeen,
+  shouldQueueComposerMessage,
   shouldShowJumpToLatest,
   splitCodePillLines,
   stripSubmitNewline,
@@ -2557,4 +2561,50 @@ test("reading-first scroll anchoring helpers handle GPUI negative offsets, zero 
   assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: false, hasUnreadBelow: true, nearBottom: null }), true);
   assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: true, hasUnreadBelow: false, nearBottom: null }), true);
   assert.equal(shouldShowJumpToLatest({ visibleRowCount: 5, userScrolledUp: false, hasUnreadBelow: false, nearBottom: false }), true);
+});
+
+test("queued message store and helpers isolate per chat, enforce FIFO/caps, and format previews", () => {
+  assert.equal(shouldQueueComposerMessage({ agentStatus: "working", isSending: false, isSlash: false }), true);
+  assert.equal(shouldQueueComposerMessage({ agentStatus: "done", isSending: true, isSlash: false }), true);
+  assert.equal(shouldQueueComposerMessage({ agentStatus: "working", isSending: false, isSlash: true }), false);
+  assert.equal(shouldQueueComposerMessage({ agentStatus: "done", isSending: false, isSlash: false }), false);
+
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "working", hasQueued: true }), false);
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "blocked", hasQueued: true }), false);
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "done", hasQueued: true, hasBlockedCard: true }), false);
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "done", hasQueued: true, isSending: true }), false);
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "done", hasQueued: true, isFlushing: true }), false);
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "done", hasQueued: false }), false);
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "done", hasQueued: true }), true);
+  assert.equal(canAutoFlushQueuedMessage({ agentStatus: "idle", hasQueued: true }), true);
+
+  assert.equal(formatQueuedMessagePreview("  Check   tests\nplease  ", []), "Check tests please");
+  assert.equal(formatQueuedMessagePreview("", ["/repo/src/app.js"]), "Attachment: app.js");
+  assert.equal(formatQueuedMessagePreview("", ["/a.js", "/b.js"]), "2 attachments (a.js, …)");
+  assert.ok(formatQueuedMessagePreview("x".repeat(200), [], 40).endsWith("…"));
+
+  const store = createMessageQueueStore({ maxChats: 2, maxPerChat: 2 });
+  const q1 = store.enqueue("tb-a::t1", { rawText: "First", text: "First", now: 100 });
+  const q2 = store.enqueue("tb-a::t1", { rawText: "Second", attachments: ["/f.ts"], text: "Second\n/f.ts", now: 200 });
+  store.enqueue("tb-b::t2", { rawText: "Chat B msg", text: "Chat B msg", now: 300 });
+  assert.equal(store.count("tb-a::t1"), 2);
+  assert.equal(store.count("tb-b::t2"), 1);
+
+  // Removing specific item preserves order and isolation
+  const removed = store.remove("tb-a::t1", q1.id);
+  assert.equal(removed?.rawText, "First");
+  assert.equal(store.peek("tb-a::t1")?.id, q2.id);
+
+  // Unshift restores item at front (used on send error rollback) without duplicating
+  assert.equal(store.unshift("tb-a::t1", removed), true);
+  assert.equal(store.unshift("tb-a::t1", removed), false);
+  assert.equal(store.shift("tb-a::t1")?.id, q1.id);
+
+  // LRU chat eviction respects maxChats
+  store.enqueue("tb-c::t3", { rawText: "Chat C", text: "Chat C", now: 400 });
+  assert.equal(store.count("tb-b::t2"), 0, "least recently touched chat must be evicted");
+  assert.equal(store.count("tb-a::t1"), 1);
+  assert.equal(store.count("tb-c::t3"), 1);
+  store.clearAll();
+  assert.equal(store.chatKeys().length, 0);
 });

@@ -49,6 +49,7 @@ import {
   buildModelDropdownEntries,
   buildModelSwitchCommand,
   buildScopedTextViewId,
+  canAutoFlushQueuedMessage,
   clampSelectionRange,
   computeBreathingDotFrame,
   computeCheckpointPopoverTop,
@@ -63,6 +64,7 @@ import {
   computeTextShimmerColors,
   createChatDraftStore,
   createChatTranscriptCache,
+  createMessageQueueStore,
   createOptimisticUserMessage,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
@@ -79,6 +81,7 @@ import {
   filterSlashCommands,
   findMatchingCatalogModel,
   formatMessageWithAttachments,
+  formatQueuedMessagePreview,
   formatRelativeAge,
   formatSubagentUsage,
   formatTokenCount,
@@ -108,6 +111,7 @@ import {
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
   shouldMarkAgentSeen,
+  shouldQueueComposerMessage,
   shouldShowJumpToLatest,
   stripSubmitNewline,
   summarizeSessionUsage,
@@ -477,6 +481,8 @@ export default class AgentChat extends View {
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
     this.pendingUserMessages = new Map();
+    this.messageQueue = createMessageQueueStore({ maxChats: 24, maxPerChat: 12 });
+    this.flushingQueue = false;
     this.optimisticMsgSeq = 0;
     this.transcriptCache = createChatTranscriptCache({ maxEntries: 8 });
     this.loadingTranscript = false;
@@ -536,6 +542,8 @@ export default class AgentChat extends View {
     this.pendingSeenKey = null;
     this.seenMarkerTracker?.clear?.();
     this.pendingUserMessages?.clear?.();
+    this.messageQueue?.clearAll?.();
+    this.flushingQueue = false;
     this.draftStore?.clear?.();
     this.composerDraftKey = null;
     this.restoringComposer = false;
@@ -702,8 +710,10 @@ export default class AgentChat extends View {
       cx.notify();
     }
     if (!isActive && this.pollCounter % Math.max(1, Math.round(IDLE_POLL_MS / WORKING_POLL_MS)) !== 0) {
+      this.maybeFlushQueuedMessage(activeTab, agent, cx);
       return;
     }
+    this.maybeFlushQueuedMessage(activeTab, agent, cx);
     cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: !this.sessionPath }));
   }
 
@@ -2145,8 +2155,8 @@ export default class AgentChat extends View {
     const raw = this.composer?.value?.() ?? "";
     const cleaned = fromSubmit ? stripSubmitNewline(raw, this.typed?.[0]) : raw;
     const text = formatMessageWithAttachments(cleaned, this.attachedFiles);
-    if (!text || this.sending) {
-      if (fromSubmit && !text && raw) {
+    if (!text) {
+      if (fromSubmit && raw) {
         try { this.pasteCaretTask?.cancel(); } catch {}
         this.pasteCaretTask = null;
         this.setComposerValueSilently("");
@@ -2167,14 +2177,41 @@ export default class AgentChat extends View {
     const isSlash = isSlashCommandMessage(text);
     const savedDraftText = cleaned;
     const savedAttachments = [...this.attachedFiles];
-    const beforeSlashLines = isSlash ? await this.readTerminalScreenLines(agent.address) : null;
-    let slashEntryId = null;
 
-    this.sending = true;
-    this.workingStartedAt = Date.now();
-    this.awaitingReplyUntil = isSlash ? this.workingStartedAt + 2200 : this.workingStartedAt + 8000;
+    // Queue non-slash messages submitted while the agent is still working so the user
+    // can inspect, send now, edit, or delete them without disrupting the active turn.
+    if (shouldQueueComposerMessage({ agentStatus: agent.status, isSending: this.sending, isSlash })) {
+      if (sendDraftKey) {
+        this.messageQueue.enqueue(sendDraftKey, {
+          rawText: savedDraftText,
+          attachments: savedAttachments,
+          text,
+          now: Date.now(),
+        });
+        this.draftStore.delete(sendDraftKey);
+      }
+      if (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) {
+        try { this.pasteCaretTask?.cancel(); } catch {}
+        this.pasteCaretTask = null;
+        this.slashOpen = false;
+        this.attachedFiles = [];
+        this.typed = ["", ""];
+        this.composerHasText = false;
+        this.setComposerValueSilently("");
+        this.lastComposerCaret = 0;
+      }
+      cx.notify();
+      return;
+    }
+
+    if (this.sending) return;
+
+    const beforeSlashLines = isSlash ? await this.readTerminalScreenLines(agent.address) : null;
     if (sendDraftKey) {
       this.draftStore.delete(sendDraftKey);
+      if (isSlash && /^\/(?:clear|new)(?:\s|$)/i.test(text)) {
+        this.messageQueue.clearChat(sendDraftKey);
+      }
     }
     if (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) {
       try { this.pasteCaretTask?.cancel(); } catch {}
@@ -2186,6 +2223,37 @@ export default class AgentChat extends View {
       this.setComposerValueSilently("");
       this.lastComposerCaret = 0;
     }
+
+    await this.dispatchMessageToAgent({
+      agentAddress: agent.address,
+      chatKey: sendDraftKey,
+      text,
+      rawText: savedDraftText,
+      attachments: savedAttachments,
+      isSlash,
+      beforeSlashLines,
+      fromQueueItem: null,
+      cx,
+    });
+  }
+
+  async dispatchMessageToAgent({
+    agentAddress,
+    chatKey,
+    text,
+    rawText = "",
+    attachments = [],
+    isSlash = false,
+    beforeSlashLines = null,
+    fromQueueItem = null,
+    cx,
+  }) {
+    if (!agentAddress || !text) return;
+    let slashEntryId = null;
+
+    this.sending = true;
+    this.workingStartedAt = Date.now();
+    this.awaitingReplyUntil = isSlash ? this.workingStartedAt + 2200 : this.workingStartedAt + 8000;
     this.userScrolledUp = false;
     this.hasUnreadBelow = false;
     this.lastSliceStart = null;
@@ -2193,8 +2261,8 @@ export default class AgentChat extends View {
 
     let optimisticMsg = null;
     if (isSlash) {
-      if (sendDraftKey && /^\/(?:clear|new)(?:\s|$)/i.test(text)) {
-        this.pendingUserMessages?.delete?.(sendDraftKey);
+      if (chatKey && /^\/(?:clear|new)(?:\s|$)/i.test(text)) {
+        this.pendingUserMessages?.delete?.(chatKey);
       }
       slashEntryId = `slash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const entry = {
@@ -2210,7 +2278,7 @@ export default class AgentChat extends View {
       };
       this.slashOutputs = [...(this.slashOutputs || []).slice(-11), entry];
       this.rebuildVisibleRows();
-    } else if (sendDraftKey) {
+    } else if (chatKey) {
       let baseUserCount = 0;
       for (const it of this.groupedItems || []) {
         if (it?.kind === "user") baseUserCount += 1;
@@ -2218,14 +2286,14 @@ export default class AgentChat extends View {
       this.optimisticMsgSeq = (this.optimisticMsgSeq || 0) + 1;
       optimisticMsg = createOptimisticUserMessage({
         text,
-        chatKey: sendDraftKey,
+        chatKey,
         baseItemCount: (this.groupedItems || []).length,
         baseUserCount,
         now: Date.now(),
         seq: this.optimisticMsgSeq,
       });
       if (optimisticMsg) {
-        this.addPendingUserMessage(sendDraftKey, optimisticMsg);
+        this.addPendingUserMessage(chatKey, optimisticMsg);
         this.rebuildVisibleRows();
         this.scrollToBottom(cx);
       }
@@ -2233,37 +2301,39 @@ export default class AgentChat extends View {
     cx.notify();
 
     try {
-      await hc(["send", "--force", "--json", agent.address, text]);
+      await hc(["send", "--force", "--json", agentAddress, text]);
     } catch (err) {
       this.logger?.error?.("send-message", err);
       this.awaitingReplyUntil = 0;
-      if (optimisticMsg && sendDraftKey) {
-        this.removePendingUserMessage(sendDraftKey, optimisticMsg.id);
+      if (optimisticMsg && chatKey) {
+        this.removePendingUserMessage(chatKey, optimisticMsg.id);
         this.rebuildVisibleRows();
       }
-      if (sendDraftKey) {
+      if (fromQueueItem && chatKey) {
+        this.messageQueue.unshift(chatKey, fromQueueItem);
+      } else if (chatKey) {
         const curText = this.composer?.value?.() ?? "";
-        const canRestoreComposer = !this.closed && (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) && !curText;
+        const canRestoreComposer = !this.closed && (!this.composerDraftKey || this.composerDraftKey === chatKey) && !curText;
         if (canRestoreComposer) {
           try { this.pasteCaretTask?.cancel(); } catch {}
           this.pasteCaretTask = null;
-          this.attachedFiles = [...savedAttachments];
-          this.typed = [savedDraftText, savedDraftText];
-          this.composerHasText = Boolean(savedDraftText.trim());
-          this.setComposerValueSilently(savedDraftText);
+          this.attachedFiles = [...attachments];
+          this.typed = [rawText, rawText];
+          this.composerHasText = Boolean(rawText.trim());
+          this.setComposerValueSilently(rawText);
           try {
             this.composer?.set_selected_range?.({
-              start: savedDraftText.length,
-              end: savedDraftText.length,
+              start: rawText.length,
+              end: rawText.length,
             });
           } catch {}
-          this.lastComposerCaret = savedDraftText.length;
+          this.lastComposerCaret = rawText.length;
           this.saveCurrentComposerDraft();
         } else {
-          this.draftStore.set(sendDraftKey, {
-            text: savedDraftText,
-            attachedFiles: savedAttachments,
-            selectedRange: { start: savedDraftText.length, end: savedDraftText.length },
+          this.draftStore.set(chatKey, {
+            text: rawText,
+            attachedFiles: [...attachments],
+            selectedRange: { start: rawText.length, end: rawText.length },
           });
         }
       }
@@ -2287,13 +2357,104 @@ export default class AgentChat extends View {
         this.cancelSlashCaptureTasks();
         for (const delay of [260, 650, 1300, 2200]) {
           const tHandle = cx.timer.after(delay, (c) => {
-            c.spawn((sCx) => this.captureSlashCommandOutput(agent.address, slashEntryId, beforeSlashLines || [], text, sCx));
+            c.spawn((sCx) => this.captureSlashCommandOutput(agentAddress, slashEntryId, beforeSlashLines || [], text, sCx));
           });
           this.slashCaptureTasks.push(tHandle);
         }
       }
       cx.notify();
     }
+  }
+
+  async sendQueuedMessageNow(chatKey, itemId, cx) {
+    if (!chatKey || !itemId || this.sending) return;
+    const { activeTab, agent } = this.resolveCurrentContext();
+    const activeKey = buildChatDraftKey(activeTab?.id, agent?.address);
+    if (!agent?.address || activeKey !== chatKey) return;
+    const item = this.messageQueue.remove(chatKey, itemId);
+    if (!item) return;
+    await this.dispatchMessageToAgent({
+      agentAddress: agent.address,
+      chatKey,
+      text: item.text,
+      rawText: item.rawText,
+      attachments: item.attachments,
+      isSlash: false,
+      beforeSlashLines: null,
+      fromQueueItem: item,
+      cx,
+    });
+  }
+
+  editQueuedMessage(chatKey, itemId, cx) {
+    if (!chatKey || !itemId) return;
+    const item = this.messageQueue.remove(chatKey, itemId);
+    if (!item) return;
+    const curText = this.composer?.value?.() ?? "";
+    const mergedText = curText.trim()
+      ? (item.rawText.trim() ? `${item.rawText}\n${curText}` : curText)
+      : item.rawText;
+    const mergedAttachments = Array.from(new Set([...(item.attachments || []), ...(this.attachedFiles || [])]));
+    try { this.pasteCaretTask?.cancel(); } catch {}
+    this.pasteCaretTask = null;
+    this.attachedFiles = mergedAttachments;
+    this.typed = [mergedText, mergedText];
+    this.composerHasText = Boolean(mergedText.trim());
+    this.setComposerValueSilently(mergedText);
+    try {
+      this.composer?.set_selected_range?.({
+        start: mergedText.length,
+        end: mergedText.length,
+      });
+    } catch {}
+    this.lastComposerCaret = mergedText.length;
+    this.saveCurrentComposerDraft();
+    try { this.composer?.focus?.(); } catch {}
+    cx?.notify?.();
+  }
+
+  deleteQueuedMessage(chatKey, itemId, cx) {
+    if (!chatKey || !itemId) return;
+    const removed = this.messageQueue.remove(chatKey, itemId);
+    if (removed) cx?.notify?.();
+  }
+
+  maybeFlushQueuedMessage(activeTab, agent, cx) {
+    if (this.closed || !agent?.address) return;
+    const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
+    if (!chatKey) return;
+    const hasQueued = this.messageQueue.count(chatKey) > 0;
+    const canFlush = canAutoFlushQueuedMessage({
+      agentStatus: agent.status,
+      isSending: this.sending,
+      isFlushing: this.flushingQueue,
+      hasBlockedCard: Boolean(this.blockedCard),
+      hasQueued,
+    });
+    if (!canFlush) return;
+    const agentDoneOrIdle = agent.status === "done" || agent.status === "idle" || agent.status === "ready";
+    if (!agentDoneOrIdle && Date.now() < (this.awaitingReplyUntil || 0)) return;
+
+    const nextItem = this.messageQueue.shift(chatKey);
+    if (!nextItem) return;
+    this.flushingQueue = true;
+    cx.spawn(async (sCx) => {
+      try {
+        await this.dispatchMessageToAgent({
+          agentAddress: agent.address,
+          chatKey,
+          text: nextItem.text,
+          rawText: nextItem.rawText,
+          attachments: nextItem.attachments,
+          isSlash: false,
+          beforeSlashLines: null,
+          fromQueueItem: nextItem,
+          cx: sCx,
+        });
+      } finally {
+        this.flushingQueue = false;
+      }
+    });
   }
 
   async interruptAgent(cx) {
@@ -5108,14 +5269,233 @@ export default class AgentChat extends View {
     return null;
   }
 
+  renderQueuedMessagesCard(activeTab, agent, t, cx) {
+    const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
+    const items = chatKey ? this.messageQueue.list(chatKey) : [];
+    if (items.length === 0) return null;
+
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const headerLabel = items.length === 1 ? "Queued message" : `${items.length} queued messages`;
+    const sendNowBg = withHexAlpha(p.signalRed, 0.14);
+    const sendNowBorder = withHexAlpha(p.signalRed, 0.42);
+    const deleteHoverBg = withHexAlpha(p.signalRed, 0.12);
+
+    return div()
+      .w_full()
+      .flex_none()
+      .px(20)
+      .pt(6)
+      .pb(2)
+      .child(
+        v_flex()
+          .id("agent-chat-queue-card")
+          .w_full()
+          .max_w(860)
+          .mx_auto()
+          .rounded(RADIUS_MD)
+          .bg(p.surface)
+          .border_1()
+          .border_color(p.lineStrong)
+          .shadow_sm()
+          .overflow_hidden()
+          .child(
+            h_flex()
+              .w_full()
+              .px(12)
+              .py(6)
+              .gap(8)
+              .items_center()
+              .justify_between()
+              .bg(p.recessed)
+              .border_b_1()
+              .border_color(p.line)
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(
+                    div()
+                      .w(6)
+                      .h(6)
+                      .rounded_full()
+                      .bg(p.signalRed)
+                  )
+                  .child(
+                    div()
+                      .font_family(fonts.sans)
+                      .text_size(11)
+                      .font_semibold()
+                      .text_color(p.inkPrimary)
+                      .child(headerLabel)
+                  )
+              )
+              .child(
+                div()
+                  .font_family(fonts.sans)
+                  .text_size(10.5)
+                  .text_color(p.inkMuted)
+                  .child("Will send when agent finishes")
+              )
+          )
+          .children(
+            items.map((item, idx) => {
+              const preview = formatQueuedMessagePreview(item.rawText, item.attachments, 140);
+              const attachCount = Array.isArray(item.attachments) ? item.attachments.length : 0;
+              return h_flex()
+                .id(`agent-chat-queue-item-${idx}`)
+                .w_full()
+                .px(12)
+                .py(7)
+                .gap(10)
+                .items_center()
+                .justify_between()
+                .when(idx > 0, (el) => el.border_t_1().border_color(p.line))
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(6)
+                    .items_center()
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .font_family(fonts.sans)
+                        .text_size(12)
+                        .text_color(p.inkPrimary)
+                        .truncate()
+                        .child(preview)
+                    )
+                    .when(attachCount > 0, (el) =>
+                      el.child(
+                        div()
+                          .flex_none()
+                          .px(6)
+                          .py(1)
+                          .rounded(RADIUS_XS)
+                          .bg(p.recessed)
+                          .border_1()
+                          .border_color(p.line)
+                          .font_family(fonts.mono)
+                          .text_size(10)
+                          .text_color(p.inkSecondary)
+                          .child(attachCount === 1 ? "+1 file" : `+${attachCount} files`)
+                      )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .gap(5)
+                    .items_center()
+                    .child(
+                      h_flex()
+                        .id(`agent-chat-queue-send-${idx}`)
+                        .h(24)
+                        .px(8)
+                        .gap(4)
+                        .items_center()
+                        .rounded(RADIUS_SM)
+                        .bg(sendNowBg)
+                        .border_1()
+                        .border_color(sendNowBorder)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(p.signalRed).border_color(p.signalRed))
+                        .tooltip("Send this message immediately")
+                        .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                        .on_click((_e, clickCx) => {
+                          clickCx.stop_propagation();
+                          clickCx.spawn((sCx) => this.sendQueuedMessageNow(chatKey, item.id, sCx));
+                        })
+                        .child(svg(ICON.send).size(10.5).text_color(p.inkPrimary))
+                        .child(
+                          div()
+                            .font_family(fonts.sans)
+                            .text_size(11)
+                            .font_semibold()
+                            .text_color(p.inkPrimary)
+                            .child("Send now")
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .id(`agent-chat-queue-edit-${idx}`)
+                        .h(24)
+                        .px(8)
+                        .gap(4)
+                        .items_center()
+                        .rounded(RADIUS_SM)
+                        .bg(p.recessed)
+                        .border_1()
+                        .border_color(p.line)
+                        .cursor_pointer()
+                        .hover((s) => s.border_color(p.lineInk))
+                        .tooltip("Move back to input to edit")
+                        .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                        .on_click((_e, clickCx) => {
+                          clickCx.stop_propagation();
+                          this.editQueuedMessage(chatKey, item.id, clickCx);
+                        })
+                        .child(svg(ICON.edit).size(10.5).text_color(p.inkSecondary))
+                        .child(
+                          div()
+                            .font_family(fonts.sans)
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(p.inkSecondary)
+                            .child("Edit")
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .id(`agent-chat-queue-delete-${idx}`)
+                        .h(24)
+                        .px(8)
+                        .gap(4)
+                        .items_center()
+                        .rounded(RADIUS_SM)
+                        .bg(p.recessed)
+                        .border_1()
+                        .border_color(p.line)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(deleteHoverBg).border_color(sendNowBorder))
+                        .tooltip("Remove from queue")
+                        .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                        .on_click((_e, clickCx) => {
+                          clickCx.stop_propagation();
+                          this.deleteQueuedMessage(chatKey, item.id, clickCx);
+                        })
+                        .child(svg(ICON.close).size(10).text_color(p.inkMuted))
+                        .child(
+                          div()
+                            .font_family(fonts.sans)
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(p.inkSecondary)
+                            .child("Delete")
+                        )
+                    )
+                );
+            })
+          )
+      );
+  }
+
   renderComposer(agent, pane, t, mono, cx) {
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
     const rawVal = this.composer?.value?.() ?? "";
     const val = rawVal.trim();
     const attached = this.attachedFiles || [];
-    const canSend = (val.length > 0 || attached.length > 0) && !this.sending;
     const isWorking = agent?.status === "working";
+    const hasInput = val.length > 0 || attached.length > 0;
+    const willQueue = hasInput && shouldQueueComposerMessage({
+      agentStatus: agent?.status,
+      isSending: this.sending,
+      isSlash: isSlashCommandMessage(val),
+    });
+    const canSend = hasInput && (willQueue || !this.sending);
     const isFocused = Boolean(this.composer?.is_focused?.());
     const cwdLabel = basenameOf(pane?.cwd || this.activeSpaceFolder || "");
     const pad = this.columnPad();
@@ -5338,7 +5718,13 @@ export default class AgentChat extends View {
                       .border_color(sendActive ? p.signalRed : p.line)
                       .cursor_pointer()
                       .when(sendActive, (el) => el.hover((s) => s.opacity(0.92)))
-                      .tooltip(canSend ? "Send message (Enter)" : isWorking ? "Interrupt agent (Ctrl+C)" : "Type a message")
+                      .tooltip(
+                        canSend
+                          ? (willQueue ? "Queue message while agent is working (Enter)" : "Send message (Enter)")
+                          : isWorking
+                            ? "Interrupt agent (Ctrl+C)"
+                            : "Type a message"
+                      )
                       .on_click((_e, clickCx) => {
                         if (canSend) clickCx.spawn((sCx) => this.sendComposerMessage(sCx));
                         else if (isWorking) clickCx.spawn((sCx) => this.interruptAgent(sCx));
@@ -5354,7 +5740,7 @@ export default class AgentChat extends View {
                           .text_size(11.5)
                           .font_semibold()
                           .text_color(sendActive ? p.accentForeground : p.inkMuted)
-                          .child(!canSend && isWorking ? "Stop" : "Send")
+                          .child(!canSend && isWorking ? "Stop" : (willQueue ? "Queue" : "Send"))
                       )
                   ),
               ),
@@ -5445,6 +5831,7 @@ export default class AgentChat extends View {
       const workingBannerEl = this.renderWorkingBanner(agent, t, activeTab);
       const blockedCardEl = this.blockedCard ? this.renderBlockedCard(t, mono, cx) : null;
       const latestLinksEl = !blockedCardEl ? this.renderLatestLinksBar(t) : null;
+      const queuedCardEl = this.renderQueuedMessagesCard(activeTab, agent, t, cx);
 
       return v_flex()
         .size_full()
@@ -5746,6 +6133,7 @@ export default class AgentChat extends View {
         .when(Boolean(workingBannerEl), (el) => el.child(workingBannerEl))
         .when(Boolean(blockedCardEl), (el) => el.child(blockedCardEl))
         .when(Boolean(latestLinksEl), (el) => el.child(latestLinksEl))
+        .when(Boolean(queuedCardEl), (el) => el.child(queuedCardEl))
         .child(this.renderComposer(agent, pane, t, mono, cx));
     } catch (err) {
       const ser = this.logger?.recordRenderError?.(err, { agent: this.activeAgentKey || null }, cx);
