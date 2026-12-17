@@ -503,7 +503,7 @@ function parseCdSegmentDir(seg) {
  * `-C <dir>`, `-b/-B <branch>`, quoted paths, and Windows separators.
  * Returns `{ path, gitCwd }[]` in chronological order (oldest -> newest).
  */
-export function extractWorktreeAddTargetsFromTranscript(transcript) {
+export function extractWorktreeAddTargetsFromTranscript(transcript, { isWindows = false } = {}) {
   if (typeof transcript !== "string" || !transcript) return [];
   const clean = stripAnsiEscapes(transcript);
   if (!clean) return [];
@@ -515,7 +515,9 @@ export function extractWorktreeAddTargetsFromTranscript(transcript) {
     for (const seg of splitShellChainSegments(rawLine)) {
       const cdDir = parseCdSegmentDir(seg);
       if (cdDir) {
-        lineCwd = lineCwd ? resolveNormalizedPath(lineCwd, cdDir) : cdDir;
+        lineCwd = lineCwd
+          ? resolveNormalizedPath(lineCwd, cdDir, "", isWindows)
+          : (isWindows ? (resolveNormalizedPath("", cdDir, "", true) || cdDir) : cdDir);
         continue;
       }
       const m = cmdRe.exec(seg);
@@ -526,7 +528,9 @@ export function extractWorktreeAddTargetsFromTranscript(transcript) {
       for (let i = 0; i < tokens.length; i += 1) {
         if (tokens[i] === "-C" && i + 1 < tokens.length) {
           const cArg = tokens[i + 1];
-          gitCwd = gitCwd ? resolveNormalizedPath(gitCwd, cArg) : cArg;
+          gitCwd = gitCwd
+            ? resolveNormalizedPath(gitCwd, cArg, "", isWindows)
+            : (isWindows ? (resolveNormalizedPath("", cArg, "", true) || cArg) : cArg);
           i += 1;
           continue;
         }
@@ -824,7 +828,7 @@ export function extractSessionSignalsFromJsonl(jsonlText, { isWindows = false, h
       commands.push(effectiveCmd);
     }
 
-    const wtAdds = extractWorktreeAddTargetsFromTranscript(effectiveCmd);
+    const wtAdds = extractWorktreeAddTargetsFromTranscript(effectiveCmd, { isWindows });
     for (const wt of wtAdds) {
       worktreeAddTargets.push(wt);
       const wtBase = wt.gitCwd
@@ -881,6 +885,28 @@ export function extractSessionSignalsFromJsonl(jsonlText, { isWindows = false, h
           }
         } else if (name === "bash" && typeof inp.command === "string") {
           handleShellCommand(inp.command, entryCwd);
+        } else if (name === "agent" || name === "task") {
+          // Delegated subagent invocation: preserve bounded path cues (without adding to
+          // `editedPaths`, so read-only references to a main repo never un-shadow it) and
+          // capture any embedded `git worktree add` directives.
+          const rawPrompt = [inp.description, inp.prompt]
+            .filter((v) => typeof v === "string" && v.trim())
+            .join(" ");
+          if (rawPrompt) {
+            const boundedPrompt = rawPrompt.slice(0, 2048);
+            const wtAdds = extractWorktreeAddTargetsFromTranscript(boundedPrompt, { isWindows });
+            for (const wt of wtAdds) {
+              worktreeAddTargets.push(wt);
+              const wtBase = wt.gitCwd
+                ? resolveNormalizedPath(entryCwd, wt.gitCwd, homeDir, isWindows)
+                : normPathStr(entryCwd);
+              const wtResolved = resolveNormalizedPath(wtBase, wt.path, homeDir, isWindows);
+              if (wtResolved) editedSet.add(wtResolved);
+            }
+            if ((boundedPrompt.includes("/") || boundedPrompt.includes("\\")) && commands.length < MAX_JSONL_COMMANDS) {
+              commands.push(boundedPrompt.replace(/\s+/g, " ").trim());
+            }
+          }
         }
       }
       continue;
@@ -913,14 +939,58 @@ export function extractSessionSignalsFromJsonl(jsonlText, { isWindows = false, h
 }
 
 export const DEFAULT_JSONL_TAIL_BYTES = 393_216;
+export const DEFAULT_JSONL_HEAD_BYTES = 131_072;
 export const DEFAULT_JSONL_MAX_FULL_READ_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_JSONL_NOSTAT_TTL_MS = 4000;
+const JSONL_HEAD_TAIL_BOUNDARY = "\n__HERDR_JSONL_BOUNDARY__\n";
+
+function trimPartialHeadChunk(raw) {
+  if (!raw) return "";
+  const lastNl = raw.lastIndexOf("\n");
+  return lastNl >= 0 ? raw.slice(0, lastNl) : raw;
+}
+
+function trimPartialTailChunk(raw) {
+  if (!raw) return "";
+  const firstNl = raw.indexOf("\n");
+  return firstNl >= 0 ? raw.slice(firstNl + 1) : raw;
+}
+
+function decodeUtf8Bytes(bytes) {
+  if (!bytes || bytes.length === 0) return "";
+  if (typeof TextDecoder === "function") return new TextDecoder("utf-8").decode(bytes);
+  if (typeof Buffer !== "undefined") return Buffer.from(bytes).toString("utf8");
+  return "";
+}
 
 /**
- * Read up to the trailing `tailBytes` of an agent JSONL transcript without
- * assuming `fsPromises.stat` or `fsPromises.open` exist (Herdr QuickJS
- * runtimes omit both). Never falls back to an unbounded `readFile` when the
- * file size is unknown, preventing QuickJS OOM on multi-MB transcripts.
+ * List bounded Claude Code subagent JSONL transcript paths (`<sessionId>/subagents/*.jsonl`)
+ * from a directory listing of `<parentJsonlPath without .jsonl>/subagents`.
+ */
+export function listSubagentJsonlPaths(parentJsonlPath, dirEntries, maxFiles = 8) {
+  if (typeof parentJsonlPath !== "string" || !/\.jsonl$/i.test(parentJsonlPath)) return [];
+  if (!Array.isArray(dirEntries) || dirEntries.length === 0) return [];
+  const cap = Math.max(1, Math.min(32, Number(maxFiles) || 8));
+  const subDir = `${parentJsonlPath.slice(0, -6)}/subagents`;
+  const names = [];
+  for (const entry of dirEntries) {
+    const name = typeof entry === "string" ? entry : entry?.name;
+    if (typeof name !== "string") continue;
+    const trimmed = name.trim();
+    if (!trimmed || trimmed.startsWith(".") || !trimmed.toLowerCase().endsWith(".jsonl")) continue;
+    names.push(trimmed);
+  }
+  names.sort((a, b) => a.localeCompare(b));
+  const selected = names.length > cap ? names.slice(names.length - cap) : names;
+  return selected.map((name) => `${subDir}/${name}`);
+}
+
+/**
+ * Read up to the trailing `tailBytes` (and optionally leading `headBytes` so early-session
+ * commands like `git worktree add` survive long transcripts) of an agent JSONL transcript
+ * without assuming `fsPromises.stat` or `fsPromises.open` exist (Herdr QuickJS runtimes omit
+ * both). Never falls back to an unbounded `readFile` when the file size is unknown, preventing
+ * QuickJS OOM on multi-MB transcripts.
  */
 export async function readBoundedJsonlTail(
   jsonlPath,
@@ -929,6 +999,7 @@ export async function readBoundedJsonlTail(
     execFn = null,
     isWindows = false,
     tailBytes = DEFAULT_JSONL_TAIL_BYTES,
+    headBytes = 0,
     maxFullReadBytes = DEFAULT_JSONL_MAX_FULL_READ_BYTES,
     nowMs = Date.now(),
     noStatTtlMs = DEFAULT_JSONL_NOSTAT_TTL_MS,
@@ -937,6 +1008,7 @@ export async function readBoundedJsonlTail(
 ) {
   if (!jsonlPath) return { sigKey: "", rawSlice: "", fromCache: false, cached: null };
   const limit = Math.max(1024, Number(tailBytes) || DEFAULT_JSONL_TAIL_BYTES);
+  const headLimit = Math.max(0, Number(headBytes) || 0);
 
   let st = null;
   if (typeof fsApi?.stat === "function") {
@@ -950,24 +1022,24 @@ export async function readBoundedJsonlTail(
   const hasStat = Boolean(st && Number.isFinite(Number(st.size)));
   const stSize = hasStat ? Math.max(0, Number(st.size)) : -1;
   const ttl = Math.max(500, Number(noStatTtlMs) || DEFAULT_JSONL_NOSTAT_TTL_MS);
+  const headTag = headLimit > 0 ? `|h:${headLimit}` : "";
   const sigKey = hasStat
-    ? `${jsonlPath}|${stSize}:${Math.trunc(Number(st.mtimeMs || 0))}`
-    : `${jsonlPath}|nostat:${Math.floor((Number(nowMs) || Date.now()) / ttl)}`;
+    ? `${jsonlPath}|${stSize}:${Math.trunc(Number(st.mtimeMs || 0))}${headTag}`
+    : `${jsonlPath}|nostat:${Math.floor((Number(nowMs) || Date.now()) / ttl)}${headTag}`;
 
   if (cache instanceof Map && cache.has(sigKey)) {
     return { sigKey, rawSlice: "", fromCache: true, cached: cache.get(sigKey) };
   }
 
   let rawSlice = "";
+  let alreadyTrimmed = false;
   const needsTailRead = !hasStat || stSize > limit;
 
   if (needsTailRead) {
     if (hasStat && typeof fsApi?.open === "function") {
       let fh = null;
-      try {
-        fh = await fsApi.open(jsonlPath, "r");
-        const startPos = Math.max(0, stSize - limit);
-        const readLen = stSize - startPos;
+      const readRange = async (startPos, readLen) => {
+        if (readLen <= 0) return "";
         const buf = new Uint8Array(readLen);
         let totalRead = 0;
         while (totalRead < readLen) {
@@ -976,10 +1048,23 @@ export async function readBoundedJsonlTail(
           if (bytesRead <= 0) break;
           totalRead += bytesRead;
         }
-        if (totalRead > 0) {
-          const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
-          if (typeof TextDecoder === "function") rawSlice = new TextDecoder("utf-8").decode(slice);
-          else if (typeof Buffer !== "undefined") rawSlice = Buffer.from(slice).toString("utf8");
+        if (totalRead <= 0) return "";
+        const slice = totalRead === buf.length ? buf : buf.subarray(0, totalRead);
+        return decodeUtf8Bytes(slice);
+      };
+      try {
+        fh = await fsApi.open(jsonlPath, "r");
+        if (headLimit > 0 && stSize <= limit + headLimit) {
+          rawSlice = await readRange(0, stSize);
+          alreadyTrimmed = true;
+        } else if (headLimit > 0) {
+          const headText = trimPartialHeadChunk(await readRange(0, headLimit));
+          const tailText = trimPartialTailChunk(await readRange(Math.max(0, stSize - limit), limit));
+          rawSlice = headText && tailText ? `${headText}\n${tailText}` : (headText || tailText);
+          alreadyTrimmed = true;
+        } else {
+          const startPos = Math.max(0, stSize - limit);
+          rawSlice = await readRange(startPos, stSize - startPos);
         }
       } catch {
         rawSlice = "";
@@ -991,17 +1076,65 @@ export async function readBoundedJsonlTail(
     if (!rawSlice && typeof execFn === "function") {
       if (!isWindows) {
         try {
-          const tailRes = await execFn("tail", ["-c", String(limit), jsonlPath], { timeout: 2500 });
-          rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+          if (headLimit > 0) {
+            const htRes = await execFn(
+              "sh",
+              [
+                "-c",
+                'head -c "$1" "$3"; printf "\\n__HERDR_JSONL_BOUNDARY__\\n"; tail -c "$2" "$3"',
+                "sh",
+                String(headLimit),
+                String(limit),
+                jsonlPath,
+              ],
+              { timeout: 3000 },
+            );
+            const combined = htRes?.code === 0 ? String(htRes.stdout || "") : "";
+            if (combined) {
+              const bIdx = combined.indexOf(JSONL_HEAD_TAIL_BOUNDARY);
+              if (bIdx >= 0) {
+                const headPart = combined.slice(0, bIdx);
+                const tailPart = combined.slice(bIdx + JSONL_HEAD_TAIL_BOUNDARY.length);
+                if (headPart.length < headLimit) {
+                  rawSlice = headPart;
+                } else {
+                  const headClean = trimPartialHeadChunk(headPart);
+                  const tailClean = tailPart.length >= limit ? trimPartialTailChunk(tailPart) : tailPart;
+                  rawSlice = headClean && tailClean ? `${headClean}\n${tailClean}` : (headClean || tailClean);
+                }
+                alreadyTrimmed = true;
+              } else {
+                rawSlice = combined;
+              }
+            }
+          } else {
+            const tailRes = await execFn("tail", ["-c", String(limit), jsonlPath], { timeout: 2500 });
+            rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+          }
         } catch {
           rawSlice = "";
         }
       } else {
         try {
           const escapedJsonl = String(jsonlPath).replace(/'/g, "''");
-          const psTail = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $s = [Math]::Max([int64]0, $fs.Length - [int64]${limit}); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $n = [int]($fs.Length - $s); if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } finally { $fs.Dispose() }`;
-          const tailRes = await execFn("powershell", ["-NoProfile", "-Command", psTail], { timeout: 3500 });
-          rawSlice = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+          const psScript = headLimit > 0
+            ? `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $head = [int64]${headLimit}; $tail = [int64]${limit}; if ($fs.Length -le ($head + $tail)) { $n = [int]$fs.Length; if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } else { $hn = [int]$head; $hb = New-Object byte[] $hn; $hr = 0; while ($hr -lt $hn) { $k = $fs.Read($hb, $hr, $hn - $hr); if ($k -le 0) { break }; $hr += $k }; if ($hr -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($hb, 0, $hr)) }; [Console]::Out.Write("\`n__HERDR_JSONL_BOUNDARY__\`n"); $s = [Math]::Max([int64]0, $fs.Length - $tail); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $tn = [int]($fs.Length - $s); if ($tn -gt 0) { $tb = New-Object byte[] $tn; $tr = 0; while ($tr -lt $tn) { $k = $fs.Read($tb, $tr, $tn - $tr); if ($k -le 0) { break }; $tr += $k }; if ($tr -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($tb, 0, $tr)) } } } } finally { $fs.Dispose() }`
+            : `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $fs = [System.IO.File]::Open('${escapedJsonl}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite); try { $s = [Math]::Max([int64]0, $fs.Length - [int64]${limit}); $null = $fs.Seek($s, [System.IO.SeekOrigin]::Begin); $n = [int]($fs.Length - $s); if ($n -gt 0) { $b = New-Object byte[] $n; $r = 0; while ($r -lt $n) { $k = $fs.Read($b, $r, $n - $r); if ($k -le 0) { break }; $r += $k }; if ($r -gt 0) { [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($b, 0, $r)) } } } finally { $fs.Dispose() }`;
+          const tailRes = await execFn("powershell", ["-NoProfile", "-Command", psScript], { timeout: 3500 });
+          const combined = tailRes?.code === 0 ? String(tailRes.stdout || "") : "";
+          if (combined && headLimit > 0) {
+            const bIdx = combined.indexOf(JSONL_HEAD_TAIL_BOUNDARY);
+            if (bIdx >= 0) {
+              const headClean = trimPartialHeadChunk(combined.slice(0, bIdx));
+              const tailClean = trimPartialTailChunk(combined.slice(bIdx + JSONL_HEAD_TAIL_BOUNDARY.length));
+              rawSlice = headClean && tailClean ? `${headClean}\n${tailClean}` : (headClean || tailClean);
+            } else {
+              rawSlice = combined;
+            }
+            alreadyTrimmed = true;
+          } else {
+            rawSlice = combined;
+          }
         } catch {
           rawSlice = "";
         }
@@ -1012,13 +1145,23 @@ export async function readBoundedJsonlTail(
   if (!rawSlice && hasStat && stSize > 0 && stSize <= maxFullReadBytes && typeof fsApi?.readFile === "function") {
     try {
       const full = String(await fsApi.readFile(jsonlPath, "utf8") || "");
-      rawSlice = full.length > limit ? full.slice(-limit) : full;
+      if (headLimit > 0 && full.length > limit + headLimit) {
+        const headClean = trimPartialHeadChunk(full.slice(0, headLimit));
+        const tailClean = trimPartialTailChunk(full.slice(-limit));
+        rawSlice = headClean && tailClean ? `${headClean}\n${tailClean}` : (headClean || tailClean);
+        alreadyTrimmed = true;
+      } else if (headLimit > 0) {
+        rawSlice = full;
+        alreadyTrimmed = true;
+      } else {
+        rawSlice = full.length > limit ? full.slice(-limit) : full;
+      }
     } catch {
       rawSlice = "";
     }
   }
 
-  if (rawSlice && ((hasStat && stSize > limit) || rawSlice.length >= limit)) {
+  if (!alreadyTrimmed && rawSlice && ((hasStat && stSize > limit) || rawSlice.length >= limit)) {
     const nlIdx = rawSlice.indexOf("\n");
     if (nlIdx >= 0) rawSlice = rawSlice.slice(nlIdx + 1);
   }
@@ -1243,7 +1386,7 @@ export function resolveSessionWorktreeBindings({
 
   const addTargets = [
     ...(Array.isArray(extraWorktreeAddTargets) ? extraWorktreeAddTargets : []),
-    ...(transcript ? extractWorktreeAddTargetsFromTranscript(transcript) : []),
+    ...(transcript ? extractWorktreeAddTargetsFromTranscript(transcript, { isWindows }) : []),
   ];
   const mapEntries = linkedWorktreesByMain instanceof Map
     ? Array.from(linkedWorktreesByMain.entries())

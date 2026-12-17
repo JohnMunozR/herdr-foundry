@@ -1,6 +1,8 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -93,6 +95,7 @@ import {
   parseNumstatZ,
   inferBranchBaseHintRefs,
   resolveRepoBaseRefWithExec,
+  pruneSquashMergedPaths,
   collectServiceSessionSnapshot,
   resolveReviewMarkdownSourceSpec,
   computeViewerMarkdownFileId,
@@ -3641,5 +3644,94 @@ describe("changes-review review-logic", () => {
       }),
       false,
     );
+  });
+
+  test("regression: squash-merged branch commits identical to origin/master are excluded while active branch edits remain visible (real git)", async () => {
+    const execFileAsync = promisify(execFile);
+    const runRealGit = async (cmd, args, opts = {}) => {
+      try {
+        const { stdout, stderr } = await execFileAsync(cmd, args, { cwd: opts.cwd, maxBuffer: 4 * 1024 * 1024 });
+        return { code: 0, stdout: String(stdout || ""), stderr: String(stderr || "") };
+      } catch (err) {
+        return { code: Number(err?.code) || 1, stdout: String(err?.stdout || ""), stderr: String(err?.stderr || err?.message || "") };
+      }
+    };
+
+    // Unit check on pure helper: preserves working-tree files, drops committed-only identical files
+    const nsMap = new Map([
+      ["PurposeTransactionServiceImpl.java", "M"],
+      ["ActiveFeature.java", "M"],
+      ["LocalDirtyReverted.yml", "M"],
+    ]);
+    const committedSet = new Set(["PurposeTransactionServiceImpl.java", "ActiveFeature.java"]);
+    const workingMap = new Map([["LocalDirtyReverted.yml", { xy: " M", status: "M", fresh: false }]]);
+    const prunedCount = pruneSquashMergedPaths(nsMap, committedSet, workingMap, "ActiveFeature.java\0TeammateFile.java\0");
+    assert.equal(prunedCount, 1);
+    assert.deepEqual(Array.from(nsMap.keys()).sort(), ["ActiveFeature.java", "LocalDirtyReverted.yml"]);
+    assert.deepEqual(Array.from(committedSet), ["ActiveFeature.java"]);
+
+    // End-to-end real Git squash-merge test matching BMB-4483 / BMB-4685 scenario
+    const repoDir = await mkdtemp(join(tmpdir(), "herdr-squash-test-"));
+    try {
+      const git = async (...args) => {
+        const res = await runRealGit("git", args, { cwd: repoDir });
+        assert.equal(res.code, 0, `git ${args.join(" ")} failed: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+      await git("init", "-b", "master");
+      await git("config", "user.email", "test@example.com");
+      await git("config", "user.name", "Test Dev");
+
+      await writeFile(join(repoDir, "PurposeTransactionServiceImpl.java"), "class Purpose { int v = 1; }\n", "utf8");
+      await writeFile(join(repoDir, "Base.java"), "class Base {}\n", "utf8");
+      await git("add", ".");
+      await git("commit", "-m", "initial master");
+      const baseMasterSha = await git("rev-parse", "HEAD");
+      await git("update-ref", "refs/remotes/origin/master", baseMasterSha);
+
+      // Old feature branch BMB-4483 with 2 commits changing PurposeTransactionServiceImpl.java
+      await git("checkout", "-b", "nmunoz/prod/BMB-4483-sync-purpose");
+      await writeFile(join(repoDir, "PurposeTransactionServiceImpl.java"), "class Purpose { int v = 2; }\n", "utf8");
+      await git("commit", "-am", "BMB-4483 part 1");
+      await writeFile(join(repoDir, "PurposeTransactionServiceImpl.java"), "class Purpose { int v = 3; // synced }\n", "utf8");
+      await git("commit", "-am", "BMB-4483 part 2");
+
+      // Squash-merge BMB-4483 into master + land an unrelated teammate commit on origin/master
+      await git("checkout", "master");
+      await writeFile(join(repoDir, "PurposeTransactionServiceImpl.java"), "class Purpose { int v = 3; // synced }\n", "utf8");
+      await git("commit", "-am", "(BMB-4483): squash merge");
+      await writeFile(join(repoDir, "TeammateService.java"), "class Teammate {}\n", "utf8");
+      await git("add", "TeammateService.java");
+      await git("commit", "-m", "teammate unrelated change");
+      const newOriginMasterSha = await git("rev-parse", "HEAD");
+      await git("update-ref", "refs/remotes/origin/master", newOriginMasterSha);
+
+      // Return to old squash-merged branch BMB-4483: Review must report 0 files (not PurposeTransactionServiceImpl, not TeammateService)
+      await git("checkout", "nmunoz/prod/BMB-4483-sync-purpose");
+      const svc = { id: ".", name: "ms-transaction", root: repoDir, relPath: "", isSibling: false };
+      const snapOld = await collectServiceSessionSnapshot(svc, null, {}, { exec: runRealGit });
+      assert.equal(snapOld.baseRef, "origin/master");
+      assert.deepEqual(
+        snapOld.files.map((f) => f.path),
+        [],
+        "already squash-merged files identical to origin/master must be pruned and teammate commits must never leak",
+      );
+
+      // Active branch BMB-4685 off new origin/master: genuine committed + untracked changes MUST appear
+      await git("checkout", "-b", "nmunoz/prod/BMB-4685", "origin/master");
+      await writeFile(join(repoDir, "NewFeature.java"), "class NewFeature {}\n", "utf8");
+      await git("add", "NewFeature.java");
+      await git("commit", "-m", "feat(BMB-4685): add NewFeature");
+      await writeFile(join(repoDir, "application-dev.yml"), "local: true\n", "utf8");
+
+      const snapActive = await collectServiceSessionSnapshot(svc, null, {}, { exec: runRealGit });
+      assert.deepEqual(
+        snapActive.files.map((f) => f.path).sort(),
+        ["NewFeature.java", "application-dev.yml"],
+        "genuine branch commits and uncommitted working-tree files must remain visible",
+      );
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
   });
 });

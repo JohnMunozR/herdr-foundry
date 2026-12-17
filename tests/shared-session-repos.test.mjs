@@ -13,6 +13,9 @@ import {
   resolveNormalizedPath,
   extractWorktreeAddTargetsFromTranscript,
   extractSessionSignalsFromJsonl,
+  DEFAULT_JSONL_HEAD_BYTES,
+  readBoundedJsonlTail,
+  listSubagentJsonlPaths,
   buildWorktreeServiceIdentity,
   normCmpStr,
   MAX_TRANSCRIPT_MATCH_CHARS,
@@ -448,5 +451,156 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     assert.equal(wtRes.activeWorktreeRoots.has(wtNew.toLowerCase()), true, "new session worktree must be active");
     assert.equal(wtRes.activeWorktreeRoots.has(wtOld.toLowerCase()), false, "old untouched worktree must not leak");
     assert.equal(wtRes.shadowedMainRoots.has(mainTx.toLowerCase()), true, "main checkout with old BMB-4483 branch must be shadowed");
+  });
+
+  test("regression: readBoundedJsonlTail head+tail preserves early git worktree add past 384KB and scans delegated subagent JSONLs", async () => {
+    const mainTx = "C:/Dev/Global66/ms-transaction";
+    const mainWal = "C:/Dev/Global66/ms-wallet";
+    const wtTx = "C:/Dev/Global66/worktrees/ms-transaction-dev-4685";
+    const wtWal = "C:/Dev/Global66/worktrees/ms-wallet-dev-4685";
+
+    const earlyLine = JSON.stringify({
+      type: "assistant",
+      cwd: mainTx,
+      message: {
+        content: [
+          {
+            type: "tool_use",
+            name: "Bash",
+            input: {
+              command: "cd /c/Dev/Global66/ms-transaction && git fetch origin && git worktree add ../worktrees/ms-transaction-dev-4685 -b nmunoz/dev/BMB-4685 origin/development",
+            },
+          },
+          {
+            type: "tool_use",
+            name: "Bash",
+            input: {
+              command: "git -C /c/Dev/Global66/ms-wallet worktree add ../worktrees/ms-wallet-dev-4685 -b nmunoz/dev/BMB-4685 origin/development",
+            },
+          },
+        ],
+      },
+    });
+    const middlePad = `${JSON.stringify({ type: "user", text: "x".repeat(4000) })}\n`.repeat(140); // ~560 KB
+    const lateLine = JSON.stringify({
+      type: "assistant",
+      cwd: mainTx,
+      message: {
+        content: [
+          {
+            type: "tool_use",
+            name: "Agent",
+            input: {
+              description: "Implement BMB-4685 in worktrees",
+              prompt: "Read existing reference in C:/Dev/Global66/ms-transaction and implement changes in C:/Dev/Global66/worktrees/ms-transaction-dev-4685/src/Service.java",
+            },
+          },
+        ],
+      },
+    });
+    const fullParentBytes = Buffer.from(`${earlyLine}\n${middlePad}${lateLine}\n`, "utf8");
+    assert.ok(fullParentBytes.length > 500_000, "synthetic transcript must exceed 500 KB");
+
+    // 1. fsApi.open with headBytes > 0 recovers BOTH early worktree adds and late Agent call
+    const fakeFs = {
+      stat: async () => ({ size: fullParentBytes.length, mtimeMs: 12345 }),
+      open: async () => ({
+        read: async (buf, offset, length, position) => {
+          const end = Math.min(fullParentBytes.length, position + length);
+          const slice = fullParentBytes.subarray(position, end);
+          buf.set(slice, offset);
+          return { bytesRead: slice.length };
+        },
+        close: async () => {},
+      }),
+    };
+    const htResult = await readBoundedJsonlTail("C:/Users/dev/.claude/projects/g66/sess-4685.jsonl", {
+      fsApi: fakeFs,
+      tailBytes: 8192,
+      headBytes: DEFAULT_JSONL_HEAD_BYTES,
+    });
+    const parentSignals = extractSessionSignalsFromJsonl(htResult.rawSlice, { isWindows: true, homeDir: "C:/Users/dev" });
+    assert.equal(parentSignals.worktreeAddTargets.length, 2, "early head git worktree add commands must survive past 500KB");
+    // Agent prompt mentioning main repo for read-only context must NOT mark main repo as edited
+    assert.equal(
+      parentSignals.editedPaths.some((p) => p.toLowerCase() === mainTx.toLowerCase() || p.toLowerCase().startsWith(`${mainTx.toLowerCase()}/`)),
+      false,
+      "read-only reference to main checkout in Agent prompt must not un-shadow main checkout",
+    );
+
+    // 2. QuickJS Windows fallback (no stat/open) emits single PowerShell script with head+tail boundary
+    let capturedPs = "";
+    const psResult = await readBoundedJsonlTail("C:/Users/dev/.claude/projects/g66/sess-4685.jsonl", {
+      fsApi: {},
+      isWindows: true,
+      tailBytes: 4096,
+      headBytes: 8192,
+      execFn: async (cmd, args) => {
+        assert.equal(cmd, "powershell");
+        capturedPs = args[2] || "";
+        const headPart = fullParentBytes.subarray(0, 8192).toString("utf8");
+        const tailPart = fullParentBytes.subarray(fullParentBytes.length - 4096).toString("utf8");
+        return { code: 0, stdout: `${headPart}\n__HERDR_JSONL_BOUNDARY__\n${tailPart}`, stderr: "" };
+      },
+    });
+    assert.match(capturedPs, /FileShare\]::ReadWrite/);
+    assert.match(capturedPs, /__HERDR_JSONL_BOUNDARY__/);
+    const psSignals = extractSessionSignalsFromJsonl(psResult.rawSlice, { isWindows: true, homeDir: "C:/Users/dev" });
+    assert.equal(psSignals.worktreeAddTargets.length, 2, "Windows PowerShell head+tail must recover both early worktree adds");
+
+    // 3. Delegated Claude Code subagent JSONLs under <sessionId>/subagents/*.jsonl attribute edits cleanly
+    const subPaths = listSubagentJsonlPaths(
+      "C:/Users/dev/.claude/projects/g66/sess-4685.jsonl",
+      [".hidden.jsonl", "notes.txt", { name: "agent-a.jsonl" }, { name: "agent-b.jsonl" }],
+      8,
+    );
+    assert.deepEqual(subPaths, [
+      "C:/Users/dev/.claude/projects/g66/sess-4685/subagents/agent-a.jsonl",
+      "C:/Users/dev/.claude/projects/g66/sess-4685/subagents/agent-b.jsonl",
+    ]);
+
+    const subJsonl = [
+      JSON.stringify({
+        type: "assistant",
+        cwd: wtTx,
+        message: {
+          content: [
+            { type: "tool_use", name: "Edit", input: { file_path: `${wtTx}/src/main/java/TxService.java` } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        cwd: wtWal,
+        message: {
+          content: [
+            { type: "tool_use", name: "Write", input: { file_path: `${wtWal}/src/main/java/WalletService.java` } },
+          ],
+        },
+      }),
+    ].join("\n");
+    const subSignals = extractSessionSignalsFromJsonl(subJsonl, { isWindows: true, homeDir: "C:/Users/dev" });
+
+    const mergedEdited = Array.from(new Set([...parentSignals.editedPaths, ...subSignals.editedPaths]));
+    const mergedAdds = [...parentSignals.worktreeAddTargets, ...subSignals.worktreeAddTargets];
+    const mergedTranscript = [parentSignals.commandText, subSignals.commandText].filter(Boolean).join("\n");
+
+    const bound = resolveSessionWorktreeBindings({
+      workspaceRoot: mainTx,
+      paneCwds: [mainTx],
+      transcript: mergedTranscript,
+      editedPaths: mergedEdited,
+      extraWorktreeAddTargets: mergedAdds,
+      homeDir: "C:/Users/dev",
+      linkedWorktreesByMain: new Map([
+        [mainTx.toLowerCase(), [{ root: wtTx, name: "ms-transaction-dev-4685", mainRepoRoot: mainTx }]],
+        [mainWal.toLowerCase(), [{ root: wtWal, name: "ms-wallet-dev-4685", mainRepoRoot: mainWal }]],
+      ]),
+      isWindows: true,
+    });
+    assert.equal(bound.activeWorktreeRoots.has(wtTx.toLowerCase()), true, "tx worktree must bind from head + subagent signals");
+    assert.equal(bound.activeWorktreeRoots.has(wtWal.toLowerCase()), true, "wallet worktree must bind from head + subagent signals");
+    assert.equal(bound.shadowedMainRoots.has(mainTx.toLowerCase()), true, "ms-transaction main checkout must be shadowed");
+    assert.equal(bound.shadowedMainRoots.has(mainWal.toLowerCase()), true, "ms-wallet main checkout must be shadowed");
   });
 });

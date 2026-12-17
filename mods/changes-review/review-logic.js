@@ -41,7 +41,9 @@ import {
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
   extractSessionSignalsFromJsonl,
+  DEFAULT_JSONL_HEAD_BYTES,
   readBoundedJsonlTail,
+  listSubagentJsonlPaths,
   buildWorktreeServiceIdentity,
   serviceMentionedInTranscript as sharedServiceMentionedInTranscript,
   normalizeTranscriptForMatching,
@@ -1655,7 +1657,9 @@ export {
   parseGitWorktreeListPorcelain,
   extractWorktreeAddTargetsFromTranscript,
   extractSessionSignalsFromJsonl,
+  DEFAULT_JSONL_HEAD_BYTES,
   readBoundedJsonlTail,
+  listSubagentJsonlPaths,
   buildWorktreeServiceIdentity,
   normalizeTranscriptForMatching,
   includesBoundedToken,
@@ -2047,7 +2051,7 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
   const git = (args) => execFn("git", [...readFlags, ...args], { cwd: root, on, timeout: execTimeout }).catch(() => null);
   const forEachArgs = [
     "for-each-ref",
-    "--format=%(refname:short)",
+    "--format=%(refname:short)%09%(objectname)",
     "refs/remotes/origin/development",
     "refs/remotes/origin/develop",
     "refs/remotes/origin/main",
@@ -2081,12 +2085,23 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
     return { hasHead: true, baseRef: "", baseHash: "", baseSource: "stale", stale: true };
   }
 
-  const avail = new Set(
-    (refsRes?.code === 0 ? String(refsRes.stdout || "") : "")
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean),
-  );
+  const avail = new Set();
+  const availHashes = new Map();
+  for (const rawLine of (refsRes?.code === 0 ? String(refsRes.stdout || "") : "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const tabIdx = trimmed.indexOf("\t");
+    if (tabIdx > 0) {
+      const refName = trimmed.slice(0, tabIdx).trim();
+      const objHash = trimmed.slice(tabIdx + 1).trim();
+      if (refName) {
+        avail.add(refName);
+        if (objHash) availHashes.set(refName, objHash);
+      }
+    } else {
+      avail.add(trimmed);
+    }
+  }
 
   const symShortRef = (() => {
     if (symRes?.code !== 0 || !symRes.stdout) return "";
@@ -2123,7 +2138,14 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
       if (!mbHash) continue;
       if (!matchedCandidateRef) matchedCandidateRef = cand;
       if (mbHash !== cleanHead) {
-        return storeCache({ hasHead: true, baseRef: cand, baseHash: mbHash, baseSource: "base" });
+        const refHash = availHashes.get(cand);
+        return storeCache({
+          hasHead: true,
+          baseRef: cand,
+          baseHash: mbHash,
+          ...(refHash ? { baseRefHash: refHash } : {}),
+          baseSource: "base",
+        });
       }
       break;
     }
@@ -2187,7 +2209,14 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
           matchedCandidateRef = hintedValid[0].cand;
           const hintedAhead = hintedValid.find((r) => r.mbHash !== cleanHead);
           if (hintedAhead) {
-            return storeCache({ hasHead: true, baseRef: hintedAhead.cand, baseHash: hintedAhead.mbHash, baseSource: "base" });
+            const refHash = availHashes.get(hintedAhead.cand);
+            return storeCache({
+              hasHead: true,
+              baseRef: hintedAhead.cand,
+              baseHash: hintedAhead.mbHash,
+              ...(refHash ? { baseRefHash: refHash } : {}),
+              baseSource: "base",
+            });
           }
           // Branch is already at/merged into its own hinted target base -> fall through to startHead/HEAD.
         }
@@ -2208,7 +2237,14 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
           } else {
             const uniqueHashes = Array.from(new Set(valid.map((r) => r.mbHash)));
             if (uniqueHashes.length === 1) {
-              return storeCache({ hasHead: true, baseRef: valid[0].cand, baseHash: valid[0].mbHash, baseSource: "base" });
+              const refHash = availHashes.get(valid[0].cand);
+              return storeCache({
+                hasHead: true,
+                baseRef: valid[0].cand,
+                baseHash: valid[0].mbHash,
+                ...(refHash ? { baseRefHash: refHash } : {}),
+                baseSource: "base",
+              });
             }
             // Multiple distinct merge-bases (e.g. `origin/development` vs `origin/master`):
             // pick the closest ancestor (smallest positive commit count in `<mbHash>..HEAD`).
@@ -2233,7 +2269,14 @@ export async function resolveRepoBaseRefWithExec(root, branch, headHash, on, exe
                 bestDist = d;
               }
             }
-            return storeCache({ hasHead: true, baseRef: best.cand, baseHash: best.mbHash, baseSource: "base" });
+            const refHash = availHashes.get(best.cand);
+            return storeCache({
+              hasHead: true,
+              baseRef: best.cand,
+              baseHash: best.mbHash,
+              ...(refHash ? { baseRefHash: refHash } : {}),
+              baseSource: "base",
+            });
           }
         }
       }
@@ -2286,6 +2329,33 @@ export function selectPathsToStageForCommit(workingFiles) {
     out.push(path);
   }
   return out;
+}
+
+/**
+ * Prune committed-only paths whose current `HEAD` content is byte-for-byte identical
+ * to the resolved `baseRef` tip (e.g. commits that were already squash-merged or
+ * cherry-picked into `origin/master` or `origin/development`), while preserving all
+ * working-tree changes and never introducing unrelated commits from `baseRef`.
+ */
+export function pruneSquashMergedPaths(nameStatusMap, committedPaths, workingMap, baseTipDiffStdout) {
+  if (!(nameStatusMap instanceof Map) || nameStatusMap.size === 0) return 0;
+  const differsFromBaseTip = new Set();
+  for (const raw of String(baseTipDiffStdout || "").split("\0")) {
+    if (!raw) continue;
+    const clean = normBaselineRel(raw.replace(/\/+$/, ""));
+    if (clean) differsFromBaseTip.add(clean);
+  }
+  let pruned = 0;
+  for (const p of Array.from(nameStatusMap.keys())) {
+    if (workingMap?.has(p)) continue;
+    const normP = normBaselineRel(p);
+    if (!differsFromBaseTip.has(normP)) {
+      nameStatusMap.delete(p);
+      committedPaths?.delete(normP);
+      pruned += 1;
+    }
+  }
+  return pruned;
 }
 
 /**
@@ -2489,7 +2559,7 @@ export async function collectServiceSessionSnapshot(service, on, opts = {}, deps
       headHash,
     );
     const cleanCacheKey = canUseCleanCache
-      ? `${normPathStr(service.root)}|${on || ""}|${headHash}|${baseInfo.baseHash}|${needCommittedPaths ? 1 : 0}`
+      ? `${normPathStr(service.root)}|${on || ""}|${headHash}|${baseInfo.baseRef || ""}|${baseInfo.baseRefHash || ""}|${baseInfo.baseHash}|${needCommittedPaths ? 1 : 0}`
       : "";
     if (canUseCleanCache && !opts?.bypassCleanSnapshotCache) {
       const cachedSnap = cleanSnapshotCache.get(cleanCacheKey);
@@ -2557,6 +2627,36 @@ export async function collectServiceSessionSnapshot(service, on, opts = {}, deps
     if (committedNamesRes?.code === 0 && committedNamesRes.stdout) {
       for (const p of committedNamesRes.stdout.split("\0").filter(Boolean)) {
         committedPaths.add(normBaselineRel(p));
+      }
+    }
+
+    // Squash-merge / cherry-pick filter: when `baseRef` has advanced past `merge-base`
+    // (`baseRefHash !== baseHash`), drop committed-only files whose `HEAD` content is already
+    // byte-for-byte identical to `baseInfo.baseRef` (their commits remain ahead of `merge-base`,
+    // but the net change is already integrated in the base branch tip). Zero extra git spawns
+    // when `baseRef` has not moved past `baseHash`.
+    if (
+      baseInfo.hasHead &&
+      baseInfo.baseHash &&
+      baseInfo.baseRef &&
+      baseInfo.baseRefHash &&
+      baseInfo.baseRefHash !== baseInfo.baseHash &&
+      baseInfo.baseSource === "base" &&
+      nameStatusMap.size > 0
+    ) {
+      let hasCommittedOnlyCandidate = false;
+      for (const p of nameStatusMap.keys()) {
+        if (!workingMap.has(p)) {
+          hasCommittedOnlyCandidate = true;
+          break;
+        }
+      }
+      if (hasCommittedOnlyCandidate) {
+        const tipNamesRes = await git(["diff", "--name-only", "-z", "--no-renames", baseInfo.baseRef, "HEAD"]).catch(() => null);
+        if (isStale?.()) return makeStaleResult();
+        if (tipNamesRes?.code === 0) {
+          pruneSquashMergedPaths(nameStatusMap, committedPaths, workingMap, tipNamesRes.stdout);
+        }
       }
     }
 

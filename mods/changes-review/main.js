@@ -27,7 +27,9 @@ import {
   resolveNormalizedPath,
   extractScanDirNames,
   safeReaddirEntries,
+  DEFAULT_JSONL_HEAD_BYTES,
   readBoundedJsonlTail,
+  listSubagentJsonlPaths,
   shouldRunBackgroundPoll,
   hasRelevantWatchChange,
   isRelevantWorktreeGitDirChange,
@@ -131,6 +133,9 @@ const REVIEW_ROW_HEIGHT = 20;
 const REVIEW_HUNK_ROW_HEIGHT = 26;
 const REVIEW_COMPOSER_EST_HEIGHT = 156;
 const AGENT_JSONL_TAIL_BYTES = 393_216;
+const AGENT_JSONL_HEAD_BYTES = DEFAULT_JSONL_HEAD_BYTES;
+const SUBAGENT_JSONL_TAIL_BYTES = 131_072;
+const MAX_SUBAGENT_JSONLS = 8;
 const WORKTREE_CACHE_TTL_MS = 15_000;
 
 function setBoundedCacheEntry(map, keyStr, value, maxEntries = 16) {
@@ -2305,31 +2310,60 @@ export default class ChangesReview extends View {
             if (!jsonlPath || seenJsonl.has(jsonlPath)) continue;
             seenJsonl.add(jsonlPath);
 
-            let signals = null;
-            try {
-              const tailResult = await readBoundedJsonlTail(jsonlPath, {
-                fsApi: fsPromises,
-                execFn: exec,
-                isWindows,
-                tailBytes: AGENT_JSONL_TAIL_BYTES,
-                noStatTtlMs: TRANSCRIPT_THROTTLE_MS,
-                cache: this.agentJsonlSignalsCache,
-              });
-              if (tailResult.fromCache && tailResult.cached) {
-                signals = tailResult.cached;
-              } else {
-                signals = extractSessionSignalsFromJsonl(tailResult.rawSlice, { isWindows, homeDir: userHomeDir });
-                if (tailResult.sigKey) {
-                  setBoundedCacheEntry(this.agentJsonlSignalsCache, tailResult.sigKey, signals, 16);
+            const readSignalsForJsonl = async (jsonlPath, tailBytes, headBytes) => {
+              try {
+                const tailResult = await readBoundedJsonlTail(jsonlPath, {
+                  fsApi: fsPromises,
+                  execFn: exec,
+                  isWindows,
+                  tailBytes,
+                  headBytes,
+                  noStatTtlMs: TRANSCRIPT_THROTTLE_MS,
+                  cache: this.agentJsonlSignalsCache,
+                });
+                if (tailResult.fromCache && tailResult.cached) {
+                  return tailResult.cached;
                 }
+                const extracted = extractSessionSignalsFromJsonl(tailResult.rawSlice, { isWindows, homeDir: userHomeDir });
+                if (tailResult.sigKey) {
+                  setBoundedCacheEntry(this.agentJsonlSignalsCache, tailResult.sigKey, extracted, 48);
+                }
+                return extracted;
+              } catch {
+                return null;
               }
-            } catch {
-              signals = null;
+            };
+
+            const appendSignals = (sig) => {
+              if (!sig) return;
+              for (const p of sig.editedPaths || []) pathSet.add(p);
+              for (const wt of sig.worktreeAddTargets || []) wtAdds.push(wt);
+              if (sig.commandText) cmdChunks.push(sig.commandText);
+            };
+
+            const signals = await readSignalsForJsonl(jsonlPath, AGENT_JSONL_TAIL_BYTES, AGENT_JSONL_HEAD_BYTES);
+            appendSignals(signals);
+
+            // Claude Code stores delegated subagent transcripts under `<sessionId>/subagents/*.jsonl`.
+            // Scan bounded subagent JSONLs so worktree edits written by delegated subagents are
+            // attributed directly to this session and keep the main checkout shadowed.
+            if (/\.jsonl$/i.test(jsonlPath) && !isStale()) {
+              const subagentsDir = `${jsonlPath.slice(0, -6)}/subagents`;
+              const subEntries = await safeReaddir(subagentsDir);
+              if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
+              const subPaths = listSubagentJsonlPaths(jsonlPath, subEntries, MAX_SUBAGENT_JSONLS)
+                .filter((p) => !seenJsonl.has(p));
+              if (subPaths.length > 0) {
+                for (const p of subPaths) seenJsonl.add(p);
+                const subSignals = await runWithConcurrency(
+                  subPaths,
+                  4,
+                  (subPath) => readSignalsForJsonl(subPath, SUBAGENT_JSONL_TAIL_BYTES, 0),
+                );
+                if (isStale()) return { editedPaths: [], worktreeAddTargets: [], commandText: "" };
+                for (const s of subSignals) appendSignals(s);
+              }
             }
-            if (!signals) continue;
-            for (const p of signals.editedPaths || []) pathSet.add(p);
-            for (const wt of signals.worktreeAddTargets || []) wtAdds.push(wt);
-            if (signals.commandText) cmdChunks.push(signals.commandText);
           }
 
           return {
