@@ -3585,3 +3585,89 @@ export function buildModelSwitchCommand(_providerKind, modelId) {
   if (!id) return "";
   return `/model ${id}`;
 }
+
+export const LOADING_INDICATOR_DELAY_MS = 150;
+export const DEFAULT_TRANSCRIPT_CACHE_MAX_ENTRIES = 8;
+
+/**
+ * Bounded LRU cache storing parsed chat transcript state per `chatKey` so
+ * switching back to a recently viewed chat renders immediately on frame 0
+ * without flashing the empty "is ready" state or re-parsing from scratch.
+ */
+export function createChatTranscriptCache({ maxEntries = DEFAULT_TRANSCRIPT_CACHE_MAX_ENTRIES } = {}) {
+  const cap = Math.max(1, Number(maxEntries) || DEFAULT_TRANSCRIPT_CACHE_MAX_ENTRIES);
+  const map = new Map();
+
+  return {
+    get(key) {
+      if (!key || !map.has(key)) return null;
+      const entry = map.get(key);
+      map.delete(key);
+      map.set(key, entry);
+      return entry;
+    },
+    set(key, snapshot) {
+      if (!key || !snapshot || typeof snapshot !== "object") return;
+      if (map.has(key)) map.delete(key);
+      const seenIds = snapshot.seenRowIds instanceof Set
+        ? new Set(snapshot.seenRowIds)
+        : new Set(Array.isArray(snapshot.seenRowIds) ? snapshot.seenRowIds : []);
+      map.set(key, {
+        sessionPath: typeof snapshot.sessionPath === "string" ? snapshot.sessionPath : null,
+        sessionSource: typeof snapshot.sessionSource === "string" ? snapshot.sessionSource : null,
+        lastLocateAt: Number(snapshot.lastLocateAt) || 0,
+        lastTranscriptFileSig: typeof snapshot.lastTranscriptFileSig === "string" ? snapshot.lastTranscriptFileSig : "",
+        lastFallbackRaw: typeof snapshot.lastFallbackRaw === "string" ? snapshot.lastFallbackRaw : "",
+        parserState: snapshot.parserState && typeof snapshot.parserState === "object" ? snapshot.parserState : null,
+        groupedItems: Array.isArray(snapshot.groupedItems) ? snapshot.groupedItems : [],
+        visibleLimit: Number(snapshot.visibleLimit) > 0 ? Number(snapshot.visibleLimit) : DEFAULT_INITIAL_WINDOW,
+        hasLoadedInitialRows: Boolean(snapshot.hasLoadedInitialRows),
+        seenRowIds: seenIds,
+      });
+      while (map.size > cap) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        map.delete(oldest);
+      }
+    },
+    has(key) {
+      return Boolean(key && map.has(key));
+    },
+    delete(key) {
+      if (!key) return false;
+      return map.delete(key);
+    },
+    clear() {
+      map.clear();
+    },
+    size() {
+      return map.size;
+    },
+  };
+}
+
+/**
+ * Decide what the chat viewport should render:
+ * - `"messages"` when rows are available
+ * - `"loading_clean"` during fast cold loads (< `slowLoadingDelayMs`) to avoid any flash
+ * - `"loading_indicator"` when a cold load takes >= `slowLoadingDelayMs`
+ * - `"ready"` only once initial transcript loading has completed and the session is truly empty
+ */
+export function resolveEmptyViewportState({
+  visibleRowCount = 0,
+  loadingTranscript = false,
+  loadingStartedAt = 0,
+  now = Date.now(),
+  slowLoadingDelayMs = LOADING_INDICATOR_DELAY_MS,
+} = {}) {
+  if (Number(visibleRowCount) > 0) return "messages";
+  if (loadingTranscript) {
+    const started = Number(loadingStartedAt) || 0;
+    const delay = Math.max(0, Number(slowLoadingDelayMs) || 0);
+    if (started > 0 && (Number(now) - started) >= delay) {
+      return "loading_indicator";
+    }
+    return "loading_clean";
+  }
+  return "ready";
+}

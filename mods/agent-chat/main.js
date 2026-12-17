@@ -40,6 +40,7 @@ import {
   CHAT_BODY_LINE_HEIGHT_MULT,
   CHAT_VIEW_KEY,
   DEFAULT_INITIAL_WINDOW,
+  LOADING_INDICATOR_DELAY_MS,
   agentDisplayName,
   basenameOf,
   buildChatDraftKey,
@@ -58,6 +59,7 @@ import {
   computeTableColumnLayout,
   computeTextShimmerColors,
   createChatDraftStore,
+  createChatTranscriptCache,
   createOptimisticUserMessage,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
@@ -96,6 +98,7 @@ import {
   reconcileOptimisticMessages,
   removeAttachedPath,
   resolveActiveModelState,
+  resolveEmptyViewportState,
   resolveMainStackTarget,
   segmentChatMarkdown,
   shouldAutoFocusComposer,
@@ -425,6 +428,7 @@ export default class AgentChat extends View {
     this.watchDebounceTask = null;
     this.pendingSwitchTask = null;
     this.composerFocusTask = null;
+    this.loadingRevealTask = null;
     this.resizeTask = null;
     this.scrollFollowUpTask = null;
     this.refreshFollowUpTask = null;
@@ -437,6 +441,9 @@ export default class AgentChat extends View {
     this.pendingSeenKey = null;
     this.pendingUserMessages = new Map();
     this.optimisticMsgSeq = 0;
+    this.transcriptCache = createChatTranscriptCache({ maxEntries: 8 });
+    this.loadingTranscript = false;
+    this.loadingStartedAt = 0;
 
     this.pollTask = cx.timer.every(WORKING_POLL_MS, (cx) => this.onPollTick(cx));
     this.breathTask = cx.timer.every(80, (cx) => this.onBreathTick(cx));
@@ -450,6 +457,7 @@ export default class AgentChat extends View {
     try { this.watchDebounceTask?.cancel(); } catch {}
     try { this.pendingSwitchTask?.cancel(); } catch {}
     try { this.composerFocusTask?.cancel(); } catch {}
+    try { this.loadingRevealTask?.cancel(); } catch {}
     try { this.pendingSeenTask?.cancel(); } catch {}
     try { this.resizeTask?.cancel(); } catch {}
     try { this.scrollCheckTask?.cancel(); } catch {}
@@ -459,6 +467,10 @@ export default class AgentChat extends View {
     try { this.pasteCaretTask?.cancel(); } catch {}
     this.hoveredCheckpointId = null;
     this.composerFocusTask = null;
+    this.loadingRevealTask = null;
+    this.loadingTranscript = false;
+    this.loadingStartedAt = 0;
+    this.transcriptCache?.clear?.();
     this.pasteCaretTask = null;
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
@@ -568,12 +580,17 @@ export default class AgentChat extends View {
         }
       }
     }
+    const isLoadingShimmer =
+      this.loadingTranscript &&
+      (this.visibleRows?.length || 0) === 0 &&
+      this.loadingStartedAt > 0 &&
+      (now - this.loadingStartedAt) >= LOADING_INDICATOR_DELAY_MS;
     const isThinking =
       this.activeAgent?.status === "working" ||
       this.sending ||
       now < this.awaitingReplyUntil;
-    if (!isThinking && !hasEnteringRows) return;
-    if (isThinking) {
+    if (!isThinking && !isLoadingShimmer && !hasEnteringRows) return;
+    if (isThinking || isLoadingShimmer) {
       // Smooth 80ms tick for left-to-right text shimmer wave (zero work when idle)
       this.shimmerNow = now;
       const CYCLE_MS = 1800;
@@ -863,9 +880,40 @@ export default class AgentChat extends View {
     });
   }
 
+  cancelLoadingRevealTask() {
+    try { this.loadingRevealTask?.cancel?.(); } catch {}
+    this.loadingRevealTask = null;
+  }
+
+  saveTranscriptSnapshot(chatKey = this.activeAgentKey) {
+    if (!chatKey || this.loadingTranscript) return;
+    const hasContent = Boolean(
+      this.sessionPath ||
+      this.lastFallbackRaw ||
+      (this.groupedItems && this.groupedItems.length > 0),
+    );
+    if (!hasContent) return;
+    this.transcriptCache?.set?.(chatKey, {
+      sessionPath: this.sessionPath,
+      sessionSource: this.sessionSource,
+      lastLocateAt: this.lastLocateAt,
+      lastTranscriptFileSig: this.lastTranscriptFileSig,
+      lastFallbackRaw: this.lastFallbackRaw,
+      parserState: this.parserState,
+      groupedItems: this.groupedItems,
+      visibleLimit: this.visibleLimit,
+      hasLoadedInitialRows: this.hasLoadedInitialRows,
+      seenRowIds: this.seenRowIds,
+    });
+  }
+
   scheduleAgentSwitch(agent, tabId, spaceFolder, cx, spaceMachine = null) {
     const nextKey = buildChatDraftKey(tabId, agent?.address);
     if (nextKey === this.activeAgentKey) return;
+    const prevKey = this.activeAgentKey;
+    if (prevKey) {
+      this.saveTranscriptSnapshot(prevKey);
+    }
     if (this.composerDraftKey) {
       this.saveCurrentComposerDraft();
     }
@@ -876,42 +924,88 @@ export default class AgentChat extends View {
     this.activeSpaceMachine = spaceMachine || null;
     this.refreshGate.bumpEpoch();
     this.cancelPendingComposerFocus();
+    this.cancelLoadingRevealTask();
     try { this.pendingSwitchTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
     this.scrollFollowUpTask = null;
     this.refreshFollowUpTask = null;
-    this.pendingSwitchTask = cx.timer.after(0, (cx) => {
-      this.pendingSwitchTask = null;
-      this.restoreComposerDraft(this.activeAgentKey);
+
+    // Synchronously swap pure in-memory transcript state so frame 0 either
+    // paints the cached chat immediately (zero flash) or enters clean cold-load
+    // state without showing stale messages from the previous chat or "is ready".
+    const cached = nextKey ? this.transcriptCache?.get?.(nextKey) : null;
+    this.activeSelectionText = "";
+    this.autoScrollUntil = 0;
+    this.lastRowMeasuredH = 0;
+    this.blockedCard = null;
+    this.slashOutputs = [];
+    this.activeQuickMenu = null;
+    this.modelFilterQuery = "";
+    this.recentSessions = [];
+    this.rowEnterTimes = new Map();
+    this.userScrolledUp = false;
+    this.pendingScrollToBottom = true;
+    this.hoveredCheckpointId = null;
+
+    if (cached) {
+      this.sessionPath = cached.sessionPath;
+      this.sessionSource = cached.sessionSource;
+      this.lastLocateAt = cached.lastLocateAt;
+      this.lastTranscriptFileSig = cached.lastTranscriptFileSig;
+      this.lastFallbackRaw = cached.lastFallbackRaw;
+      this.parserState = cached.parserState;
+      this.groupedItems = cached.groupedItems;
+      this.visibleLimit = cached.visibleLimit || DEFAULT_INITIAL_WINDOW;
+      this.hasLoadedInitialRows = cached.hasLoadedInitialRows;
+      this.seenRowIds = new Set(cached.seenRowIds || []);
+      this.loadingTranscript = false;
+      this.loadingStartedAt = 0;
+      this.rebuildVisibleRows();
+    } else {
       this.sessionPath = null;
       this.sessionSource = null;
       this.lastLocateAt = 0;
+      this.lastTranscriptFileSig = "";
+      this.lastFallbackRaw = "";
       this.parserState = null;
       this.groupedItems = [];
       this.visibleRows = [];
-      this.activeSelectionText = "";
-      this.autoScrollUntil = 0;
-      this.lastRowMeasuredH = 0;
-      this.lastFallbackRaw = "";
-      this.lastTranscriptFileSig = "";
-      this.blockedCard = null;
-      this.slashOutputs = [];
-      this.cancelSlashCaptureTasks();
-      this.activeQuickMenu = null;
-      this.modelFilterQuery = "";
-      this.recentSessions = [];
       this.seenRowIds = new Set();
-      this.rowEnterTimes = new Map();
       this.hasLoadedInitialRows = false;
       this.visibleLimit = DEFAULT_INITIAL_WINDOW;
-      this.userScrolledUp = false;
-      this.pendingScrollToBottom = true;
-      this.hoveredCheckpointId = null;
+      this.loadingTranscript = Boolean(agent);
+      this.loadingStartedAt = agent ? Date.now() : 0;
       if (this.getActivePendingUserMessages().length > 0) {
         this.rebuildVisibleRows();
       }
-      this.stopWatcher();
+    }
+
+    const expectedKey = nextKey;
+    const hadCachedSession = Boolean(cached?.sessionPath);
+    this.pendingSwitchTask = cx.timer.after(0, (cx) => {
+      this.pendingSwitchTask = null;
+      if (this.activeAgentKey !== expectedKey) return;
+      this.restoreComposerDraft(this.activeAgentKey);
+      this.cancelSlashCaptureTasks();
+      if (this.sessionPath) {
+        this.ensureWatcher(dirnameOf(this.sessionPath), cx);
+      } else {
+        this.stopWatcher();
+      }
+      if (this.loadingTranscript && this.visibleRows.length === 0 && cx?.timer?.after) {
+        this.cancelLoadingRevealTask();
+        this.loadingRevealTask = cx.timer.after(LOADING_INDICATOR_DELAY_MS + 10, (revealCx) => {
+          this.loadingRevealTask = null;
+          if (this.activeAgentKey === expectedKey && this.loadingTranscript && this.visibleRows.length === 0) {
+            revealCx.notify();
+          }
+        });
+      }
+      if (this.pendingScrollToBottom && !this.userScrolledUp && this.visibleRows.length > 0) {
+        this.pendingScrollToBottom = false;
+        this.scrollToBottom(cx);
+      }
       this.focusComposerOnSwitch(this.activeAgentKey, cx);
       cx.notify();
       if (this.activeAgent) {
@@ -920,7 +1014,7 @@ export default class AgentChat extends View {
             machine: this.activeSpaceMachine,
           }),
         );
-        cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: true }));
+        cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: !hadCachedSession }));
       }
     });
   }
@@ -1028,6 +1122,16 @@ export default class AgentChat extends View {
         }
       }
 
+      if (this.loadingTranscript && this.refreshGate.isCurrentEpoch(epoch)) {
+        this.loadingTranscript = false;
+        this.loadingStartedAt = 0;
+        this.cancelLoadingRevealTask();
+        needsRender = true;
+      }
+      if (chatKey && this.refreshGate.isCurrentEpoch(epoch)) {
+        this.saveTranscriptSnapshot(chatKey);
+      }
+
       if (this.pendingScrollToBottom && !this.userScrolledUp && this.visibleRows.length > 0) {
         this.pendingScrollToBottom = false;
         needsRender = true;
@@ -1045,6 +1149,12 @@ export default class AgentChat extends View {
       }
     } catch (err) {
       this.logger?.error?.("refresh-transcript", err);
+      if (this.loadingTranscript && this.refreshGate.isCurrentEpoch(epoch)) {
+        this.loadingTranscript = false;
+        this.loadingStartedAt = 0;
+        this.cancelLoadingRevealTask();
+        cx.notify();
+      }
     } finally {
       const next = this.refreshGate.finish(epoch);
       if (next.rerun && isMainChatVisible()) {
@@ -5296,16 +5406,54 @@ export default class AgentChat extends View {
                 });
               }
             })
-            .when(this.visibleRows.length === 0, (el) =>
-              el.child(
+            .when(this.visibleRows.length === 0, (el) => {
+              const emptyState = resolveEmptyViewportState({
+                visibleRowCount: this.visibleRows.length,
+                loadingTranscript: this.loadingTranscript,
+                loadingStartedAt: this.loadingStartedAt,
+                now: this.shimmerNow || Date.now(),
+              });
+              if (emptyState === "loading_clean") {
+                return el.child(div().id("agent-chat-loading-clean").size_full());
+              }
+              if (emptyState === "loading_indicator") {
+                const shimmerChars = computeTextShimmerColors("Loading conversation", {
+                  now: this.shimmerNow || Date.now(),
+                  baseColor: p.inkMuted,
+                  highlightColor: p.inkPrimary,
+                });
+                return el.child(
+                  v_flex()
+                    .id("agent-chat-loading-state")
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                      h_flex()
+                        .items_center()
+                        .gap(0)
+                        .children(
+                          shimmerChars.map((ch) =>
+                            div()
+                              .font_family(fonts.sans)
+                              .text_size(12.5)
+                              .font_medium()
+                              .text_color(ch.color)
+                              .child(ch.char),
+                          ),
+                        ),
+                    ),
+                );
+              }
+              return el.child(
                 renderEditorialEmptyState({
                   title: `${agentDisplayName(agent)} is ready`,
                   subtitle: "Ask a follow-up question below or switch to Terminal anytime.",
                   palette: p,
                   sansFont: fonts.sans,
                 })
-              )
-            )
+              );
+            })
             .when(this.visibleRows.length > 0, (el) => {
               const lastIdx = this.visibleRows.length - 1;
               const { trackHeight, checkpoints, hoveredCp } = this.readChatScrollOverlayState(renderCtx);

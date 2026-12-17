@@ -1918,4 +1918,120 @@ describe("AgentChat end-to-end functional flows", () => {
 
     view.close();
   });
+
+  it("caches per-chat transcripts for instant frame-0 switch and suppresses ready flash during cold transcript load", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-chat-cache-"));
+    try {
+      const projSlug = "-repo";
+      const sessDir = path.join(tmpDir, ".claude", "sessions");
+      const projDir = path.join(tmpDir, ".claude", "projects", projSlug);
+      await fs.mkdir(sessDir, { recursive: true });
+      await fs.mkdir(projDir, { recursive: true });
+
+      const jsonlA = path.join(projDir, "sess-a.jsonl");
+      const jsonlB = path.join(projDir, "sess-b.jsonl");
+      await fs.writeFile(path.join(sessDir, "1001.json"), JSON.stringify({ sessionId: "sess-a", cwd: "/repo" }));
+      await fs.writeFile(path.join(sessDir, "1002.json"), JSON.stringify({ sessionId: "sess-b", cwd: "/repo" }));
+      await fs.writeFile(
+        jsonlA,
+        `${JSON.stringify({ type: "user", message: { content: "Mensaje en Chat A" } })}\n${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Respuesta de Chat A" }] } })}\n`,
+      );
+      await fs.writeFile(
+        jsonlB,
+        `${JSON.stringify({ type: "user", message: { content: "Mensaje en Chat B" } })}\n${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Respuesta de Chat B" }] } })}\n`,
+      );
+
+      mockState.home = tmpDir;
+      let releaseChatB = null;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "get" && args[1] === "t1") {
+          return { code: 0, stdout: JSON.stringify({ pid: 1001, cwd: "/repo" }) };
+        }
+        if (args[0] === "get" && args[1] === "t2") {
+          if (releaseChatB) await releaseChatB;
+          return { code: 0, stdout: JSON.stringify({ pid: 1002, cwd: "/repo" }) };
+        }
+        return { code: 0, stdout: "" };
+      };
+
+      const findNode = (node, id) => {
+        if (!node || typeof node !== "object") return null;
+        if (node._id === id) return node;
+        for (const ch of node._children || []) {
+          const hit = findNode(ch, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const collectText = (node, out = []) => {
+        if (typeof node === "string") out.push(node);
+        else if (node && typeof node === "object") {
+          for (const ch of node._children || []) collectText(ch, out);
+        }
+        return out;
+      };
+
+      setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+
+      // 1. Initial cold frame for Chat A: must render clean loading state, NEVER "is ready"
+      const coldTreeA = view.render(cx);
+      assert.equal(view.loadingTranscript, true);
+      assert.ok(findNode(coldTreeA, "agent-chat-loading-clean"), "cold initial frame must stay clean without ready flash");
+      assert.equal(collectText(coldTreeA).join(" ").includes("is ready"), false);
+
+      await cx.flush();
+      assert.equal(view.loadingTranscript, false);
+      assert.ok(view.visibleRows.some((r) => String(r.text || r.markdown || "").includes("Respuesta de Chat A")));
+
+      // 2. Switch to cold Chat B while its locateSession is still in flight:
+      //    must NOT flash "is ready" or keep stale Chat A messages; after >150ms shows subtle shimmer indicator
+      let resolveB;
+      releaseChatB = new Promise((r) => { resolveB = r; });
+      setWorld({ activeTabId: "tb-b", mainStackActive: "main-chat" });
+      const coldTreeB = view.render(cx);
+      assert.equal(view.loadingTranscript, true);
+      assert.equal(view.visibleRows.length, 0);
+      assert.ok(findNode(coldTreeB, "agent-chat-loading-clean"), "cold switch to Chat B must show clean surface on frame 0");
+      assert.equal(collectText(coldTreeB).join(" ").includes("is ready"), false);
+
+      // Simulate slow load (>150ms): shimmer loading state appears instead of "is ready"
+      view.loadingStartedAt = Date.now() - 220;
+      const slowTreeB = view.render(cx);
+      assert.ok(findNode(slowTreeB, "agent-chat-loading-state"), "slow cold load >=150ms must show subtle shimmer loading state");
+      assert.equal(collectText(slowTreeB).join(" ").includes("is ready"), false);
+
+      // Finish loading Chat B
+      resolveB();
+      releaseChatB = null;
+      await cx.flush();
+      assert.equal(view.loadingTranscript, false);
+      assert.ok(view.visibleRows.some((r) => String(r.text || r.markdown || "").includes("Respuesta de Chat B")));
+
+      // 3. Switch BACK to cached Chat A: renders Chat A messages IMMEDIATELY on frame 0 (before cx.flush!)
+      setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat" });
+      const warmTreeA = view.render(cx);
+      assert.equal(view.loadingTranscript, false, "warm cached chat must not enter loading state");
+      assert.ok(view.visibleRows.some((r) => String(r.text || r.markdown || "").includes("Respuesta de Chat A")), "cached Chat A messages must appear on frame 0");
+      assert.equal(findNode(warmTreeA, "agent-chat-loading-clean"), null);
+      assert.equal(collectText(warmTreeA).join(" ").includes("is ready"), false);
+
+      // 4. Switch to truly empty brand-new Chat C (no JSONL yet): shows clean load first, then "is ready" once confirmed empty
+      setWorld({ activeTabId: "tb-c", mainStackActive: "main-chat" });
+      const coldTreeC = view.render(cx);
+      assert.equal(view.loadingTranscript, true);
+      assert.equal(collectText(coldTreeC).join(" ").includes("is ready"), false);
+      await cx.flush();
+      assert.equal(view.loadingTranscript, false);
+      const readyTreeC = view.render(cx);
+      assert.equal(collectText(readyTreeC).join(" ").includes("is ready"), true, "genuinely empty chat must show ready state once initial load confirms empty");
+
+      view.close();
+      assert.equal(view.transcriptCache.size(), 0, "close() must release cached transcripts");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

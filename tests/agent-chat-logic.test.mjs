@@ -24,6 +24,7 @@ import {
   computeTableColumnLayout,
   computeTextShimmerColors,
   createChatDraftStore,
+  createChatTranscriptCache,
   createOptimisticUserMessage,
   createSeenMarkerTracker,
   createTranscriptRefreshGate,
@@ -69,6 +70,7 @@ import {
   reconcileOptimisticMessages,
   removeAttachedPath,
   resolveActiveModelState,
+  resolveEmptyViewportState,
   segmentChatMarkdown,
   shouldAutoFocusComposer,
   shouldMarkAgentSeen,
@@ -2448,5 +2450,51 @@ test("shouldAutoFocusComposer only permits focus when chat is visible, active, h
   assert.equal(
     shouldAutoFocusComposer({ isChatVisible: true, hasAgent: true, windowState: { active: true, visible: false } }),
     false,
+  );
+});
+
+test("createChatTranscriptCache enforces LRU eviction and resolveEmptyViewportState suppresses premature ready flash", () => {
+  const cache = createChatTranscriptCache({ maxEntries: 2 });
+  cache.set("tb-a::t1", {
+    sessionPath: "/tmp/a.jsonl",
+    groupedItems: [{ id: "u-1", kind: "user", text: "A" }],
+    seenRowIds: new Set(["u-1"]),
+    hasLoadedInitialRows: true,
+  });
+  cache.set("tb-b::t2", {
+    sessionPath: "/tmp/b.jsonl",
+    groupedItems: [{ id: "u-2", kind: "user", text: "B" }],
+    seenRowIds: new Set(["u-2"]),
+    hasLoadedInitialRows: true,
+  });
+  assert.equal(cache.size(), 2);
+
+  // Touch tb-a so tb-b becomes LRU
+  const hitA = cache.get("tb-a::t1");
+  assert.equal(hitA?.sessionPath, "/tmp/a.jsonl");
+  assert.equal(hitA?.seenRowIds instanceof Set, true);
+  assert.equal(hitA?.seenRowIds.has("u-1"), true);
+
+  cache.set("tb-c::t3", {
+    sessionPath: "/tmp/c.jsonl",
+    groupedItems: [{ id: "u-3", kind: "user", text: "C" }],
+  });
+  assert.equal(cache.size(), 2);
+  assert.equal(cache.has("tb-b::t2"), false, "least recently used chat must be evicted");
+  assert.equal(cache.has("tb-a::t1"), true);
+  assert.equal(cache.has("tb-c::t3"), true);
+
+  assert.equal(resolveEmptyViewportState({ visibleRowCount: 3, loadingTranscript: true }), "messages");
+  assert.equal(
+    resolveEmptyViewportState({ visibleRowCount: 0, loadingTranscript: true, loadingStartedAt: 1000, now: 1050, slowLoadingDelayMs: 150 }),
+    "loading_clean",
+  );
+  assert.equal(
+    resolveEmptyViewportState({ visibleRowCount: 0, loadingTranscript: true, loadingStartedAt: 1000, now: 1180, slowLoadingDelayMs: 150 }),
+    "loading_indicator",
+  );
+  assert.equal(
+    resolveEmptyViewportState({ visibleRowCount: 0, loadingTranscript: false, loadingStartedAt: 0, now: 1180 }),
+    "ready",
   );
 });
