@@ -215,15 +215,43 @@ export function isSupportedDirentList(entries) {
   return (
     typeof first === "object" &&
     first !== null &&
-    "name" in first &&
-    (typeof first.isDirectory === "function" || typeof first.isDirectory === "boolean")
+    typeof first.name === "string" &&
+    (
+      typeof first.isDirectory === "function" ||
+      typeof first.isDirectory === "boolean" ||
+      typeof first.isDir === "function" ||
+      typeof first.isDir === "boolean" ||
+      typeof first.is_dir === "boolean" ||
+      typeof first.type === "string" ||
+      typeof first.kind === "string" ||
+      typeof first.isFile === "function" ||
+      typeof first.isFile === "boolean" ||
+      typeof first.is_file === "boolean"
+    )
   );
 }
 
 export function direntIsDir(entry) {
-  return typeof entry?.isDirectory === "function"
-    ? Boolean(entry.isDirectory())
-    : Boolean(entry?.isDirectory);
+  if (!entry || typeof entry !== "object") return false;
+  if (typeof entry.isDirectory === "function") return Boolean(entry.isDirectory());
+  if (typeof entry.isDirectory === "boolean") return entry.isDirectory;
+  if (typeof entry.isDir === "function") return Boolean(entry.isDir());
+  if (typeof entry.isDir === "boolean") return entry.isDir;
+  if (typeof entry.is_dir === "boolean") return entry.is_dir;
+  if (typeof entry.type === "string") {
+    const t = entry.type.toLowerCase();
+    if (t === "dir" || t === "directory") return true;
+    if (t === "file" || t === "symlink") return false;
+  }
+  if (typeof entry.kind === "string") {
+    const k = entry.kind.toLowerCase();
+    if (k === "dir" || k === "directory") return true;
+    if (k === "file" || k === "symlink") return false;
+  }
+  if (typeof entry.isFile === "function") return !entry.isFile();
+  if (typeof entry.isFile === "boolean") return !entry.isFile;
+  if (typeof entry.is_file === "boolean") return !entry.is_file;
+  return false;
 }
 
 /**
@@ -1692,8 +1720,8 @@ export function inspectLocalGitWorktreeMeta(repoRoot, fsDeps = fsPromises) {
   return inspectLocalGitWorktreeMetaShared(repoRoot, fsDeps || fsPromises);
 }
 
-export function readLocalLinkedWorktrees(mainRepoRoot, fsDeps = fsPromises) {
-  return readLocalLinkedWorktreesShared(mainRepoRoot, fsDeps || fsPromises);
+export function readLocalLinkedWorktrees(mainRepoRoot, fsDeps = fsPromises, diag = null) {
+  return readLocalLinkedWorktreesShared(mainRepoRoot, fsDeps || fsPromises, diag);
 }
 
 /**

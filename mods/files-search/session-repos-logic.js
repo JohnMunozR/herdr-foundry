@@ -70,9 +70,39 @@ function stripAnsiEscapes(text) {
 }
 
 function direntIsDirectory(entry) {
-  return typeof entry?.isDirectory === "function"
-    ? Boolean(entry.isDirectory())
-    : Boolean(entry?.isDirectory);
+  if (!entry || typeof entry !== "object") return false;
+  if (typeof entry.isDirectory === "function") return Boolean(entry.isDirectory());
+  if (typeof entry.isDirectory === "boolean") return entry.isDirectory;
+  if (typeof entry.isDir === "function") return Boolean(entry.isDir());
+  if (typeof entry.isDir === "boolean") return entry.isDir;
+  if (typeof entry.is_dir === "boolean") return entry.is_dir;
+  if (typeof entry.type === "string") {
+    const t = entry.type.toLowerCase();
+    if (t === "dir" || t === "directory") return true;
+    if (t === "file" || t === "symlink") return false;
+  }
+  if (typeof entry.kind === "string") {
+    const k = entry.kind.toLowerCase();
+    if (k === "dir" || k === "directory") return true;
+    if (k === "file" || k === "symlink") return false;
+  }
+  if (typeof entry.isFile === "function") return !entry.isFile();
+  if (typeof entry.isFile === "boolean") return !entry.isFile;
+  if (typeof entry.is_file === "boolean") return !entry.is_file;
+  // Unknown Dirent-like object with `.name`: let downstream `.git` / `gitdir` reads validate it.
+  return typeof entry.name === "string" && entry.name.length > 0;
+}
+
+function describeReaddirEntryShape(entries) {
+  if (!Array.isArray(entries)) return "non-array";
+  if (entries.length === 0) return "empty";
+  const first = entries[0];
+  if (typeof first === "string") return "string";
+  if (first && typeof first === "object") {
+    const keys = Object.keys(first).sort().slice(0, 6).join(",");
+    return `object(${keys || "proto"})`;
+  }
+  return typeof first;
 }
 
 /**
@@ -251,7 +281,7 @@ export async function inspectLocalGitWorktreeMeta(repoRoot, fsDeps) {
  * Discover all existing linked Git worktrees registered under `<mainRepoRoot>/.git/worktrees`
  * using direct filesystem reads (zero `git` subprocess spawns).
  */
-export async function readLocalLinkedWorktrees(mainRepoRoot, fsDeps) {
+export async function readLocalLinkedWorktrees(mainRepoRoot, fsDeps, diag = null) {
   const normMain = normPathStr(mainRepoRoot);
   if (!normMain) return [];
   const dirReader = typeof fsDeps?.readdir === "function" ? fsDeps.readdir : null;
@@ -260,29 +290,48 @@ export async function readLocalLinkedWorktrees(mainRepoRoot, fsDeps) {
   const existsFn = typeof fsDeps?.exists === "function" ? fsDeps.exists : null;
   if (!dirReader || !fileReader) return [];
 
+  const isWin = isWindowsDrivePath(normMain);
   const worktreesBase = joinPathSegs(mainRepoRoot, ".git", "worktrees");
-  let entries;
+  let entries = null;
+  // Prefer plain 1-arg `readdir` first: inside `.git/worktrees`, every valid metadata entry
+  // has a `<name>/gitdir` file, and Herdr QuickJS `readdir` may omit `isDirectory` on Dirents.
   try {
-    entries = await dirReader(worktreesBase, { withFileTypes: true });
+    entries = await dirReader(worktreesBase);
   } catch {
     entries = null;
   }
   if (!Array.isArray(entries)) {
     try {
-      entries = await dirReader(worktreesBase);
+      entries = await dirReader(worktreesBase, { withFileTypes: true });
     } catch {
-      return [];
+      entries = null;
     }
+  }
+  if (!Array.isArray(entries) && isWin) {
+    try {
+      entries = await dirReader(worktreesBase.replace(/\//g, "\\"));
+    } catch {
+      entries = null;
+    }
+  }
+  if (diag && typeof diag === "object") {
+    diag.readdirCount = Array.isArray(entries) ? entries.length : 0;
+    diag.entryShape = describeReaddirEntryShape(entries);
+    diag.candidateCount = 0;
+    diag.gitdirReadCount = 0;
+    diag.existsPassedCount = 0;
   }
   if (!Array.isArray(entries) || entries.length === 0) return [];
 
   const results = [];
   const seenRoots = new Set();
-  const isWin = isWindowsDrivePath(normMain);
 
   for (const entry of entries) {
-    const wtName = typeof entry === "string" ? entry : (direntIsDirectory(entry) ? entry.name : "");
+    const wtName = typeof entry === "string"
+      ? entry
+      : (direntIsDirectory(entry) && typeof entry?.name === "string" ? entry.name : "");
     if (!wtName || wtName === "." || wtName === "..") continue;
+    if (diag && typeof diag === "object") diag.candidateCount += 1;
     const wtMetaDir = joinPathSegs(worktreesBase, wtName);
     const gitdirFile = joinPathSegs(wtMetaDir, "gitdir");
     let rawGitdir = "";
@@ -292,6 +341,7 @@ export async function readLocalLinkedWorktrees(mainRepoRoot, fsDeps) {
       continue;
     }
     if (!rawGitdir) continue;
+    if (diag && typeof diag === "object") diag.gitdirReadCount += 1;
     const resolvedGitFile = resolveNormalizedPath(normPathStr(wtMetaDir), rawGitdir);
     const wtRoot = resolvedGitFile.replace(/\/\.git$/i, "");
     const normWtRoot = normPathStr(wtRoot);
@@ -313,10 +363,18 @@ export async function readLocalLinkedWorktrees(mainRepoRoot, fsDeps) {
       } catch {
         existsOnDisk = false;
       }
+      if (!existsOnDisk) {
+        try {
+          existsOnDisk = Boolean(await existsFn(joinPathSegs(normWtRoot, ".git")));
+        } catch {
+          existsOnDisk = false;
+        }
+      }
     } else {
       existsOnDisk = true;
     }
     if (!existsOnDisk) continue;
+    if (diag && typeof diag === "object") diag.existsPassedCount += 1;
 
     let branch = "";
     try {
@@ -497,10 +555,28 @@ function parseCdSegmentDir(seg) {
   return "";
 }
 
+function expandSimpleForLoopLine(rawLine) {
+  if (!rawLine || !/\bfor\s+[A-Za-z_]/i.test(rawLine) || !/\bdone\b/i.test(rawLine)) {
+    return [rawLine];
+  }
+  const m = /\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\r\n]+?)\s*;\s*do\s*(?:;\s*)?([\s\S]+?)\s*;\s*done\b/i.exec(rawLine);
+  if (!m) return [rawLine];
+  const varName = m[1];
+  const items = tokenizeSimpleShellArgs(m[2]).filter((v) => v && !v.includes("$")).slice(0, 16);
+  const body = m[3];
+  if (items.length === 0 || !body) return [rawLine];
+  const prefix = rawLine.slice(0, m.index).trim();
+  const varRe = new RegExp(`\\$\\{${escapeRegexLiteral(varName)}\\}|\\$${escapeRegexLiteral(varName)}(?![A-Za-z0-9_])`, "g");
+  return items.map((val) => {
+    const expandedBody = body.replace(varRe, val);
+    return prefix ? `${prefix} ${expandedBody}` : expandedBody;
+  });
+}
+
 /**
  * Extract target path(s) from `git worktree add [options] <path>` invocations in a session
  * terminal transcript, tracking `cd`/`pushd`/`Set-Location` across chained shell segments (`&&`, `;`),
- * `-C <dir>`, `-b/-B <branch>`, quoted paths, and Windows separators.
+ * `-C <dir>`, `-b/-B <branch>`, quoted paths, simple `for var in ...; do ...; done` loops, and Windows separators.
  * Returns `{ path, gitCwd }[]` in chronological order (oldest -> newest).
  */
 export function extractWorktreeAddTargetsFromTranscript(transcript, { isWindows = false } = {}) {
@@ -509,54 +585,56 @@ export function extractWorktreeAddTargetsFromTranscript(transcript, { isWindows 
   if (!clean) return [];
   const matches = [];
   const cmdRe = /\bgit\s+([^\r\n;|&]*?\bworktree\s+add\b[^\r\n;|&]*)/i;
-  for (const rawLine of clean.split(/\r?\n/)) {
-    if (!rawLine || !rawLine.toLowerCase().includes("worktree")) continue;
-    let lineCwd = "";
-    for (const seg of splitShellChainSegments(rawLine)) {
-      const cdDir = parseCdSegmentDir(seg);
-      if (cdDir) {
-        lineCwd = lineCwd
-          ? resolveNormalizedPath(lineCwd, cdDir, "", isWindows)
-          : (isWindows ? (resolveNormalizedPath("", cdDir, "", true) || cdDir) : cdDir);
-        continue;
-      }
-      const m = cmdRe.exec(seg);
-      if (!m) continue;
-      const tokens = tokenizeSimpleShellArgs(m[1]);
-      let gitCwd = lineCwd;
-      let addIdx = -1;
-      for (let i = 0; i < tokens.length; i += 1) {
-        if (tokens[i] === "-C" && i + 1 < tokens.length) {
-          const cArg = tokens[i + 1];
-          gitCwd = gitCwd
-            ? resolveNormalizedPath(gitCwd, cArg, "", isWindows)
-            : (isWindows ? (resolveNormalizedPath("", cArg, "", true) || cArg) : cArg);
-          i += 1;
+  for (const origLine of clean.split(/\r?\n/)) {
+    if (!origLine || !origLine.toLowerCase().includes("worktree")) continue;
+    for (const rawLine of expandSimpleForLoopLine(origLine)) {
+      let lineCwd = "";
+      for (const seg of splitShellChainSegments(rawLine)) {
+        const cdDir = parseCdSegmentDir(seg);
+        if (cdDir) {
+          lineCwd = lineCwd
+            ? resolveNormalizedPath(lineCwd, cdDir, "", isWindows)
+            : (isWindows ? (resolveNormalizedPath("", cdDir, "", true) || cdDir) : cdDir);
           continue;
         }
-        if (tokens[i].toLowerCase() === "worktree" && tokens[i + 1]?.toLowerCase() === "add") {
-          addIdx = i + 2;
+        const m = cmdRe.exec(seg);
+        if (!m) continue;
+        const tokens = tokenizeSimpleShellArgs(m[1]);
+        let gitCwd = lineCwd;
+        let addIdx = -1;
+        for (let i = 0; i < tokens.length; i += 1) {
+          if (tokens[i] === "-C" && i + 1 < tokens.length) {
+            const cArg = tokens[i + 1];
+            gitCwd = gitCwd
+              ? resolveNormalizedPath(gitCwd, cArg, "", isWindows)
+              : (isWindows ? (resolveNormalizedPath("", cArg, "", true) || cArg) : cArg);
+            i += 1;
+            continue;
+          }
+          if (tokens[i].toLowerCase() === "worktree" && tokens[i + 1]?.toLowerCase() === "add") {
+            addIdx = i + 2;
+            break;
+          }
+        }
+        if (addIdx < 0) continue;
+        let targetPath = "";
+        for (let i = addIdx; i < tokens.length; i += 1) {
+          const t = tokens[i];
+          if (t === "--") {
+            targetPath = tokens[i + 1] || "";
+            break;
+          }
+          if (WORKTREE_ADD_FLAGS_WITH_VALUE.has(t)) {
+            i += 1;
+            continue;
+          }
+          if (t.startsWith("-")) continue;
+          targetPath = t;
           break;
         }
-      }
-      if (addIdx < 0) continue;
-      let targetPath = "";
-      for (let i = addIdx; i < tokens.length; i += 1) {
-        const t = tokens[i];
-        if (t === "--") {
-          targetPath = tokens[i + 1] || "";
-          break;
+        if (targetPath && !targetPath.includes("$")) {
+          matches.push({ path: targetPath, gitCwd });
         }
-        if (WORKTREE_ADD_FLAGS_WITH_VALUE.has(t)) {
-          i += 1;
-          continue;
-        }
-        if (t.startsWith("-")) continue;
-        targetPath = t;
-        break;
-      }
-      if (targetPath) {
-        matches.push({ path: targetPath, gitCwd });
       }
     }
   }

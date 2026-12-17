@@ -728,4 +728,49 @@ describe("shared session-repos-logic & cross-mod sync parity", () => {
     assert.equal(sliced.includes("line1"), true);
     assert.equal(sliced.includes("lineEnd"), true);
   });
+
+  test("regression: readLocalLinkedWorktrees handles QuickJS Dirent shapes (isDir/is_dir/type/kind/bare name), exists(.git) fallback, diag counters, and shell for-loop git worktree add", async () => {
+    const mainTx = "C:/Dev/Global66/ms-transaction";
+    const wt1 = "C:/Dev/Global66/worktrees/ms-transaction-dev-4685";
+    const wt2 = "C:/Dev/Global66/worktrees/ms-transaction-prod-4483";
+
+    // 1. QuickJS readdir returns non-Node Dirent objects WITHOUT isDirectory + exists() only returns true for .git file
+    const weirdQuickJsFs = {
+      readdir: async () => [
+        { name: "ms-transaction-dev-4685", isDir: true },
+        { name: "ms-transaction-prod-4483", kind: "directory" },
+        { name: "stray-file.txt", isFile: true },
+        { name: "not-a-dir", isDir: false },
+      ],
+      readFile: async (p) => {
+        if (p.endsWith("ms-transaction-dev-4685/gitdir")) return `${wt1}/.git\n`;
+        if (p.endsWith("ms-transaction-dev-4685/HEAD")) return "ref: refs/heads/nmunoz/dev/BMB-4685\n";
+        if (p.endsWith("ms-transaction-prod-4483/gitdir")) return `${wt2}/.git\n`;
+        if (p.endsWith("ms-transaction-prod-4483/HEAD")) return "ref: refs/heads/nmunoz/prod/BMB-4483\n";
+        throw new Error("ENOENT");
+      },
+      // Simulate runtime where exists(dir) returns false on Windows dir but exists(dir/.git) returns true
+      exists: async (p) => p === `${wt1}/.git` || p === `${wt2}/.git`,
+    };
+    const diag = {};
+    const linked = await readLocalLinkedWorktrees(mainTx, weirdQuickJsFs, diag);
+    assert.equal(linked.length, 2, "must discover both worktrees despite QuickJS Dirent shape and exists(.git) fallback");
+    assert.deepEqual(linked.map((w) => w.root).sort(), [wt1, wt2].sort());
+    assert.equal(diag.readdirCount, 4);
+    assert.equal(diag.candidateCount, 2);
+    assert.equal(diag.gitdirReadCount, 2);
+    assert.equal(diag.existsPassedCount, 2);
+
+    // 2. Shell `for` loop worktree creation (both single-line and flattened multiline JSONL Bash command)
+    const loopCmd = [
+      'cd /c/Dev/Global66 && for r in ms-transaction ms-wallet; do ; git -C "$r" worktree add -b nmunoz/dev/BMB-4685 "../worktrees/${r}-dev-4685" origin/development ; done',
+      'git -C $unknown worktree add ../worktrees/$unknown-wt origin/development',
+    ].join("\n");
+    const targets = extractWorktreeAddTargetsFromTranscript(loopCmd, { isWindows: true });
+    assert.equal(targets.length, 2, "must expand both literal loop items and skip unresolved $unknown");
+    assert.deepEqual(targets, [
+      { path: "../worktrees/ms-transaction-dev-4685", gitCwd: "C:/Dev/Global66/ms-transaction" },
+      { path: "../worktrees/ms-wallet-dev-4685", gitCwd: "C:/Dev/Global66/ms-wallet" },
+    ]);
+  });
 });

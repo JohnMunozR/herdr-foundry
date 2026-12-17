@@ -589,7 +589,7 @@ async function fsScanRepos(targetRoot, depth2 = true) {
   return found;
 }
 
-async function findLocalGitRoot(startDir, maxDepth = 6) {
+async function findLocalGitRoot(startDir, maxDepth = 16) {
   let cur = normPathStr(startDir);
   for (let i = 0; i < maxDepth && cur; i++) {
     if (await safeExists(join(cur, ".git"))) return cur;
@@ -2594,8 +2594,36 @@ export default class ChangesReview extends View {
           if (cached && (Date.now() - cached.ts) < WORKTREE_CACHE_TTL_MS) {
             return cached.list;
           }
-          const list = await readLocalLinkedWorktrees(normMain, fsPromises).catch(() => []);
-          setBoundedCacheEntry(this.linkedWorktreeCache, cmpMain, { list, ts: Date.now() }, 64);
+          const diag = { readdirCount: 0, candidateCount: 0, gitdirReadCount: 0, existsPassedCount: 0, entryShape: "" };
+          let list = await readLocalLinkedWorktrees(normMain, fsPromises, diag).catch(() => []);
+          let suspiciousEmpty = false;
+          if (list.length === 0) {
+            const hasWorktreesDir = diag.readdirCount > 0 || await safeExists(join(normMain, ".git", "worktrees"));
+            if (hasWorktreesDir) {
+              suspiciousEmpty = true;
+              const wtRes = await boundedExec("git", [...READ, "worktree", "list", "--porcelain"], {
+                cwd: normMain,
+                timeout: Math.min(DEFAULT_GIT_EXEC_TIMEOUT_MS, 4_000),
+              }).catch(() => null);
+              if (wtRes?.code === 0 && wtRes.stdout) {
+                const parsedWt = parseGitWorktreeListPorcelain(wtRes.stdout);
+                if (Array.isArray(parsedWt.worktrees) && parsedWt.worktrees.length > 0) {
+                  list = parsedWt.worktrees;
+                }
+              }
+              this.logger?.warn("review.worktreeLocalFallback", {
+                readdirCount: diag.readdirCount,
+                candidateCount: diag.candidateCount,
+                gitdirReadCount: diag.gitdirReadCount,
+                existsPassedCount: diag.existsPassedCount,
+                entryShape: diag.entryShape || "",
+                gitFallbackCount: list.length,
+              }, cx);
+            }
+          }
+          if (list.length > 0 || !suspiciousEmpty) {
+            setBoundedCacheEntry(this.linkedWorktreeCache, cmpMain, { list, ts: Date.now() }, 128);
+          }
           return list;
         };
 
@@ -2614,15 +2642,6 @@ export default class ChangesReview extends View {
             const target = isDir ? norm : (getParentDir(norm) || norm);
             if (target) seedDirs.add(target);
           };
-          for (const c of tabPaneCwds) addSeedPath(c, true);
-          for (const r of prevSessionReposList) addSeedPath(r, true);
-          for (const [k, v] of Object.entries(persistedWorktreeBindings)) {
-            addSeedPath(k, true);
-            if (v?.root && v.root !== WORKTREE_MAIN_OVERRIDE) addSeedPath(v.root, true);
-            if (Array.isArray(v?.roots)) {
-              for (const r of v.roots) addSeedPath(r, true);
-            }
-          }
           for (const p of sessionEditedPaths) addSeedPath(p, false);
           for (const addEntry of sessionWorktreeAddTargets) {
             const baseCands = [];
@@ -2633,12 +2652,21 @@ export default class ChangesReview extends View {
               if (resolved) addSeedPath(resolved, true);
             }
           }
+          for (const c of tabPaneCwds) addSeedPath(c, true);
+          for (const [k, v] of Object.entries(persistedWorktreeBindings)) {
+            addSeedPath(k, true);
+            if (v?.root && v.root !== WORKTREE_MAIN_OVERRIDE) addSeedPath(v.root, true);
+            if (Array.isArray(v?.roots)) {
+              for (const r of v.roots) addSeedPath(r, true);
+            }
+          }
+          for (const r of prevSessionReposList) addSeedPath(r, true);
 
-          const seedList = Array.from(seedDirs).slice(0, 64);
+          const seedList = Array.from(seedDirs).slice(0, 96);
           const seedGitRoots = await runWithConcurrency(
             seedList,
             12,
-            (dir) => findLocalGitRoot(dir, 6).catch(() => null),
+            (dir) => findLocalGitRoot(dir, 16).catch(() => null),
             isStale,
           );
           if (isStale()) return;
