@@ -192,6 +192,7 @@ moduleApi.registerHooks({
                 if (prop === "when_some") return (val, fn) => { if (val != null && typeof fn === "function") fn(proxy, val); return proxy; };
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
                 if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
+                if (prop === "mode") return (v) => { target._mode = v; return proxy; };
                 return () => proxy;
               },
             });
@@ -213,7 +214,18 @@ moduleApi.registerHooks({
           export const h_flex = () => div();
           export const Textarea = { new: (s) => div() };
           export const Input = { new: (s) => div() };
-          export const Scrollbar = { vertical: () => div(), horizontal: () => div() };
+          export const Scrollbar = {
+            vertical: (id) => {
+              const el = div();
+              el.id("scrollbar:" + id);
+              return el;
+            },
+            horizontal: (id) => {
+              const el = div();
+              el.id("scrollbar-h:" + id);
+              return el;
+            },
+          };
           export const TextView = { markdown: () => div() };
           export const ScrollHandle = {
             new: () => ({
@@ -1795,11 +1807,13 @@ describe("AgentChat end-to-end functional flows", () => {
     ];
     view.rebuildVisibleRows();
 
-    // 1. Always-visible scrollbar rail & thumb + both prompt checkpoints render without hovering
+    // 1. Single native always-visible scrollbar (no duplicate custom thumb) + both prompt checkpoints
     const tree1 = view.render(cx);
-    assert.ok(findNode(tree1, "agent-chat-scrollbar"), "always-visible scrollbar container must exist");
-    assert.ok(findNode(tree1, "agent-chat-scrollbar-track"), "scrollbar track rail must exist");
-    assert.ok(findNode(tree1, "agent-chat-scrollbar-thumb"), "scrollbar thumb must exist");
+    const nativeSb = findNode(tree1, "scrollbar:agent-chat-list");
+    assert.ok(nativeSb, "native Scrollbar.vertical('agent-chat-list') must render");
+    assert.equal(nativeSb._mode, "always", "native scrollbar must use mode('always')");
+    assert.equal(findNode(tree1, "agent-chat-scrollbar"), null, "must not render a duplicate custom scrollbar overlay");
+    assert.equal(findNode(tree1, "agent-chat-scrollbar-thumb"), null, "must not render a duplicate custom thumb");
     const cp0 = findNode(tree1, "chat-checkpoint-0");
     const cp2 = findNode(tree1, "chat-checkpoint-2");
     assert.ok(cp0, "first user prompt checkpoint must render");

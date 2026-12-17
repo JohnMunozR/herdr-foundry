@@ -49,7 +49,6 @@ import {
   buildScopedTextViewId,
   clampSelectionRange,
   computeBreathingDotFrame,
-  computeChatScrollbarMetrics,
   computeCheckpointPopoverTop,
   computeComposerHeight,
   computeEffectiveColumnWidth,
@@ -414,8 +413,6 @@ export default class AgentChat extends View {
     this.autoScrollUntil = 0;
     this.lastRowMeasuredH = 0;
     this.viewportHeight = 0;
-    this.lastRenderedScrollY = 0;
-    this.scrollbarHovered = false;
     this.hoveredCheckpointId = null;
     this.breathTickCounter = 0;
     this.lastFallbackRaw = "";
@@ -428,7 +425,6 @@ export default class AgentChat extends View {
     this.pendingSwitchTask = null;
     this.resizeTask = null;
     this.scrollFollowUpTask = null;
-    this.scrollSyncTask = null;
     this.refreshFollowUpTask = null;
     this.copiedResetTask = null;
     this.pollCounter = 0;
@@ -455,13 +451,10 @@ export default class AgentChat extends View {
     try { this.resizeTask?.cancel(); } catch {}
     try { this.scrollCheckTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
-    try { this.scrollSyncTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
     try { this.copiedResetTask?.cancel(); } catch {}
     try { this.pasteCaretTask?.cancel(); } catch {}
-    this.scrollSyncTask = null;
     this.hoveredCheckpointId = null;
-    this.scrollbarHovered = false;
     this.pasteCaretTask = null;
     this.pendingSeenTask = null;
     this.pendingSeenKey = null;
@@ -575,16 +568,7 @@ export default class AgentChat extends View {
       this.activeAgent?.status === "working" ||
       this.sending ||
       now < this.awaitingReplyUntil;
-    let scrollMoved = false;
-    if (this.scrollbarHovered && this.scrollHandle) {
-      try {
-        const curY = Math.round(Number(this.scrollHandle.offset?.()?.y) || 0);
-        if (curY !== this.lastRenderedScrollY) {
-          scrollMoved = true;
-        }
-      } catch {}
-    }
-    if (!isThinking && !hasEnteringRows && !scrollMoved) return;
+    if (!isThinking && !hasEnteringRows) return;
     if (isThinking) {
       // Smooth 80ms tick for left-to-right text shimmer wave (zero work when idle)
       this.shimmerNow = now;
@@ -878,9 +862,6 @@ export default class AgentChat extends View {
       this.userScrolledUp = false;
       this.pendingScrollToBottom = true;
       this.hoveredCheckpointId = null;
-      this.scrollbarHovered = false;
-      try { this.scrollSyncTask?.cancel(); } catch {}
-      this.scrollSyncTask = null;
       if (this.getActivePendingUserMessages().length > 0) {
         this.rebuildVisibleRows();
       }
@@ -1424,21 +1405,6 @@ export default class AgentChat extends View {
     }
   }
 
-  scheduleScrollMetricsSync(cx) {
-    if (!cx || typeof cx.timer?.after !== "function") return;
-    try { this.scrollSyncTask?.cancel(); } catch {}
-    this.scrollSyncTask = cx.timer.after(16, (c) => {
-      this.scrollSyncTask = null;
-      if (this.closed) return;
-      c.notify();
-      this.scrollSyncTask = c.timer.after(80, (c2) => {
-        this.scrollSyncTask = null;
-        if (this.closed) return;
-        c2.notify();
-      });
-    });
-  }
-
   jumpToCheckpoint(rowIndex, cx) {
     if (!this.scrollHandle || !Array.isArray(this.visibleRows)) return;
     const clampedIdx = Math.max(0, Math.min(this.visibleRows.length - 1, Math.floor(Number(rowIndex) || 0)));
@@ -1447,33 +1413,20 @@ export default class AgentChat extends View {
     try {
       this.scrollHandle.scroll_to_item(clampedIdx);
     } catch {}
-    this.scheduleScrollMetricsSync(cx);
     cx?.notify?.();
   }
 
   readChatScrollOverlayState(renderCtx) {
     const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
-    let off = null;
     let vp = null;
-    let cs = null;
     try {
-      off = this.scrollHandle?.offset?.() || null;
       vp = this.scrollHandle?.viewport_size?.() || null;
-      cs = this.scrollHandle?.content_size?.() || null;
     } catch {}
     const logicalVpH =
       this.viewportHeight > 0
         ? this.viewportHeight
         : Math.max(120, Math.round((Number(vp?.height) || 480) / zoom));
     const trackHeight = Math.max(48, logicalVpH - 16);
-    const metrics = computeChatScrollbarMetrics({
-      offsetY: Number(off?.y) || 0,
-      viewportHeight: Number(vp?.height) || logicalVpH,
-      contentHeight: Number(cs?.height) || logicalVpH,
-      trackHeight,
-      minThumbHeight: 28,
-    });
-    this.lastRenderedScrollY = Math.round(Number(off?.y) || 0);
     const checkpoints = computePromptCheckpoints(this.visibleRows, {
       contentWidth: this.contentWidth,
       trackHeight,
@@ -1485,7 +1438,7 @@ export default class AgentChat extends View {
     const hoveredCp = this.hoveredCheckpointId
       ? checkpoints.find((c) => c.id === this.hoveredCheckpointId) || null
       : null;
-    return { trackHeight, metrics, checkpoints, hoveredCp };
+    return { trackHeight, checkpoints, hoveredCp };
   }
 
   getPreparedRow(item, rowId, scopeKey, widthBucket, fontSize) {
@@ -5256,7 +5209,6 @@ export default class AgentChat extends View {
             .w_full()
             .relative()
             .on_scroll_wheel((e, cx) => {
-              this.scheduleScrollMetricsSync(cx);
               if (e?.delta?.y > 0) {
                 this.lastWheelUpAt = Date.now();
                 if (!this.userScrolledUp) {
@@ -5303,12 +5255,7 @@ export default class AgentChat extends View {
             )
             .when(this.visibleRows.length > 0, (el) => {
               const lastIdx = this.visibleRows.length - 1;
-              const { trackHeight, metrics, checkpoints, hoveredCp } = this.readChatScrollOverlayState(renderCtx);
-              const trackBg = withHexAlpha(p.inkPrimary, p.isDark ? "16" : "12");
-              const thumbBg = withHexAlpha(
-                p.inkSecondary,
-                this.scrollbarHovered ? (p.isDark ? "99" : "80") : (p.isDark ? "5c" : "4d"),
-              );
+              const { trackHeight, checkpoints, hoveredCp } = this.readChatScrollOverlayState(renderCtx);
               const cpRestBg = withHexAlpha(p.signalRed, p.isDark ? "cc" : "b8");
 
               return el
@@ -5323,44 +5270,7 @@ export default class AgentChat extends View {
                     )
                     .child(div().id("agent-chat-bottom-anchor").h(1).w_full().flex_none())
                 )
-                .child(
-                  div()
-                    .id("agent-chat-scrollbar")
-                    .absolute()
-                    .top(8)
-                    .bottom(8)
-                    .right(4)
-                    .w(12)
-                    .on_hover((hovered, hCx) => {
-                      if (this.scrollbarHovered !== hovered) {
-                        this.scrollbarHovered = hovered;
-                        hCx.notify();
-                      }
-                    })
-                    .child(
-                      div()
-                        .id("agent-chat-scrollbar-track")
-                        .absolute()
-                        .top(0)
-                        .bottom(0)
-                        .left(3)
-                        .w(6)
-                        .rounded_full()
-                        .bg(trackBg)
-                    )
-                    .child(
-                      div()
-                        .id("agent-chat-scrollbar-thumb")
-                        .absolute()
-                        .left(3)
-                        .w(6)
-                        .top(metrics.thumbTop)
-                        .h(metrics.thumbHeight)
-                        .rounded_full()
-                        .bg(thumbBg)
-                    )
-                )
-                .child(Scrollbar.vertical("agent-chat-list").absolute().inset_0())
+                .child(Scrollbar.vertical("agent-chat-list").mode("always").absolute().inset_0())
                 .children(
                   checkpoints.map((cp) => {
                     const isHovered = Boolean(hoveredCp && hoveredCp.id === cp.id);
