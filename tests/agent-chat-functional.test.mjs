@@ -2582,6 +2582,72 @@ describe("AgentChat end-to-end functional flows", () => {
     assert.match(agyText, /Claude and GPT models/);
     assert.match(agyText, /10% used/);
 
+    // 5. Regression: when `claude -p "/usage"` returns empty, Claude falls back to live idle terminal probe
+    //    using valid `hc send --force --json`, `cx.sleep`, bordered TUI parsing, and `hc keys ... esc`,
+    //    and clicking `/usage` button dispatches `runCommandInTerminal` cleanly.
+    let sentUsageToTerm = false;
+    let dismissedEsc = false;
+    let sleepCalls = 0;
+    const prevExecImpl = mockState.execImpl;
+    const prevHcImpl = mockState.hcImpl;
+    mockState.execImpl = async (cmd, args) => {
+      if (cmd === "claude" && Array.isArray(args) && args.includes("/usage")) {
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return prevExecImpl(cmd, args);
+    };
+    mockState.hcImpl = async (args) => {
+      if (args[0] === "send" && args[1] === "--force" && args[2] === "--json" && args[4] === "/usage") {
+        sentUsageToTerm = true;
+        return { code: 0, stdout: "{}" };
+      }
+      if (args[0] === "read" && sentUsageToTerm) {
+        return {
+          code: 0,
+          stdout: [
+            "╭──────────────────────────────────────────╮",
+            "│ Current session                          │",
+            "│ ████████▌░░░░░░░░░░ 42% used             │",
+            "│ Resets 7pm (America/Bogota)              │",
+            "│ Current week (Fable)                     │",
+            "│ ████░░░░░░░░░░░░░░░ 19% used             │",
+            "│ Resets Dec 22 at 10am (America/Bogota)   │",
+            "╰──────────────────────────────────────────╯",
+          ].join("\n"),
+        };
+      }
+      if (args[0] === "keys" && args[2] === "esc") {
+        dismissedEsc = true;
+        return { code: 0, stdout: "" };
+      }
+      return prevHcImpl ? prevHcImpl(args) : { code: 0, stdout: "" };
+    };
+    cx.sleep = async () => { sleepCalls += 1; };
+
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat", agentsList: mixedAgents });
+    view.accountQuotaCache.clear();
+    const treeFallbackClosed = view.render(cx);
+    await cx.flush();
+    findById(treeFallbackClosed, "agent-quick-usage")._handlers.click({ stop_propagation() {} }, cx);
+    await cx.flush();
+
+    assert.equal(sentUsageToTerm, true, "fallback must send /usage using valid `hc send --force --json`");
+    assert.ok(sleepCalls >= 1, "fallback must wait using QuickJS-compatible `cx.sleep`");
+    assert.equal(dismissedEsc, true, "fallback must dismiss Claude /usage modal via `hc keys <addr> esc`");
+
+    const treeTermParsed = view.render(cx);
+    const termPopover = findById(treeTermParsed, "agent-chat-usage-popover");
+    const termText = collectText(termPopover).join(" ");
+    assert.match(termText, /42% used/);
+    assert.match(termText, /Current week \(Fable\)/);
+    assert.match(termText, /19% used/);
+
+    // Clicking `/usage` button in header must invoke runCommandInTerminal (no nonexistent executeSlashCommand)
+    const runCallsBefore = mockState.runCalls.length;
+    findById(termPopover, "agent-usage-terminal-cmd")._handlers.click({ stop_propagation() {} }, cx);
+    await cx.flush();
+    assert.ok(mockState.runCalls.length > runCallsBefore, "clicking /usage button must switch to terminal cleanly");
+
     view.close();
   });
 });

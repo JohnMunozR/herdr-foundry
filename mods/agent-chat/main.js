@@ -1607,7 +1607,12 @@ export default class AgentChat extends View {
     if (!address) return [];
     try {
       if (typeof terminalRows === "function") {
-        const snap = terminalRows(address, 0, 120);
+        // `terminalRows` indexes from row 0 (oldest scrollback) through the active screen at `total - 1`.
+        // Probe `total` first so long sessions always read the trailing active screen, not stale row 0.
+        const probe = terminalRows(address, 0, 1);
+        const total = Number(probe?.total) || 0;
+        const from = Math.max(0, total - 120);
+        const snap = from > 0 ? terminalRows(address, from, 120) : terminalRows(address, 0, 120);
         if (snap && Array.isArray(snap.rows) && snap.rows.length > 0) {
           return snap.rows.map((r) => (r.cells || []).map((c) => c.text || "").join(""));
         }
@@ -4766,8 +4771,16 @@ export default class AgentChat extends View {
     return this.accountQuotaCache?.get(key) || null;
   }
 
-  async probeTerminalQuota(agent, providerKind, { cmd = "/usage", dismissKey = "Escape" } = {}) {
+  async probeTerminalQuota(agent, providerKind, cx, { cmd = "/usage", dismissKey = "esc" } = {}) {
     if (!agent?.address || this.closed) return null;
+    const sleepMs = async (ms) => {
+      if (typeof cx?.sleep === "function") {
+        await cx.sleep(ms);
+      } else if (typeof setTimeout === "function") {
+        await new Promise((r) => setTimeout(r, ms));
+      }
+    };
+    let sentCommand = false;
     try {
       const beforeLines = await this.readTerminalScreenLines(agent.address);
       const alreadyOnScreen = parseProviderQuotaOutput(providerKind, beforeLines.join("\n"));
@@ -4777,27 +4790,45 @@ export default class AgentChat extends View {
       if (agent.status === "working" || agent.status === "blocked" || this.sending) {
         return null;
       }
-      await hc(["send", "--wait", "0", "--enter", agent.address, cmd]);
+      await hc(["send", "--force", "--json", agent.address, cmd]);
+      sentCommand = true;
       let parsed = null;
-      const deadline = Date.now() + 2600;
+      let nudgedEnter = false;
+      const startedAt = Date.now();
+      const deadline = startedAt + 5500;
       while (Date.now() < deadline && !this.closed) {
-        await new Promise((r) => setTimeout(r, 350));
+        await sleepMs(350);
         if (this.closed) break;
         const lines = await this.readTerminalScreenLines(agent.address);
-        const candidate = parseProviderQuotaOutput(providerKind, lines.join("\n"));
+        const joined = lines.join("\n");
+        const candidate = parseProviderQuotaOutput(providerKind, joined);
         if (candidate.buckets.length > 0 || candidate.isApiBilling) {
           parsed = { ...candidate, source: "terminal", fetchedAt: Date.now() };
           break;
         }
+        // If slash autocomplete intercepted the initial Enter (leaving `/usage` in input without opening the Usage panel), nudge Enter once.
+        if (
+          !nudgedEnter &&
+          Date.now() - startedAt >= 1000 &&
+          !/loading\s+usage|settings:\s+.*usage|esc\s+to\s+cancel/i.test(joined) &&
+          joined.includes(cmd)
+        ) {
+          nudgedEnter = true;
+          try {
+            await hc(["keys", agent.address, "enter"]);
+          } catch {}
+        }
       }
-      if (dismissKey && !this.closed) {
+      return parsed;
+    } catch (err) {
+      this.logger?.error?.("probe-terminal-quota", err);
+      return null;
+    } finally {
+      if (sentCommand && dismissKey && !this.closed) {
         try {
           await hc(["keys", agent.address, dismissKey]);
         } catch {}
       }
-      return parsed;
-    } catch {
-      return null;
     }
   }
 
@@ -4844,7 +4875,7 @@ export default class AgentChat extends View {
         let parsed = parseClaudeUsageOutput(combined);
         let source = "cli";
         if (parsed.buckets.length === 0 && allowTerminalProbe && agent?.address) {
-          const termQuota = await this.probeTerminalQuota(agent, "claude", { cmd: "/usage", dismissKey: "Escape" });
+          const termQuota = await this.probeTerminalQuota(agent, "claude", cx, { cmd: "/usage", dismissKey: "esc" });
           if (termQuota && (termQuota.buckets.length > 0 || termQuota.isApiBilling)) {
             parsed = termQuota;
             source = "terminal";
@@ -4866,7 +4897,7 @@ export default class AgentChat extends View {
           }
         }
         if (!parsed && allowTerminalProbe && agent?.address) {
-          parsed = await this.probeTerminalQuota(agent, "codex", { cmd: "/status", dismissKey: "" });
+          parsed = await this.probeTerminalQuota(agent, "codex", cx, { cmd: "/status", dismissKey: "" });
         }
         result = parsed || {
           provider: "codex",
@@ -5368,9 +5399,7 @@ export default class AgentChat extends View {
                         .tooltip(`Run ${usageCmd} in agent terminal`)
                         .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                         .on_click((_e, clickCx) => {
-                          this.activeQuickMenu = null;
-                          clickCx.spawn((sCx) => this.executeSlashCommand(usageCmd, agent, sCx));
-                          clickCx.notify();
+                          clickCx.spawn((sCx) => this.runCommandInTerminal(usageCmd, sCx, { switchView: true }));
                         })
                         .child(
                           div()

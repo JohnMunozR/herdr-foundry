@@ -2406,19 +2406,31 @@ export function parseAgyUsageJson(raw, nowMs = Date.now()) {
 }
 
 const CLAUDE_QUOTA_STOP_RE = /^what(?:'s| is)\s+contributing\s+to\s+your\s+usage/i;
-const CLAUDE_QUOTA_HEADER_RE = /^(?:current\s+(?:session|week(?:\s*\([^)]+\))?|month(?:\s*\([^)]+\))?)|extra\s+usage|session\s+limit|weekly\s+limit(?:\s*\([^)]+\))?|(?:5|five)[- ]?hour\s+(?:limit|window)|opus|sonnet|haiku|fable)\b/i;
+const TUI_BOX_EDGE_RE = /^[│┃║┌┐└┘├┤┬┴┼╭╮╰╯─━═\s]+|[│┃║┌┐└┘├┤┬┴┼╭╮╰╯─━═\s]+$/g;
+const CLAUDE_NON_HEADER_LINE_RE = /^(?:resets?\b|esc\b|tab\b|enter\b|settings?:|status\b|config\b|loading\b|fetching\b|you are\b|press\b|ctrl\+|tip:|note:|error:|warning:|extra usage not enabled|\/\w+)/i;
+const QUOTA_BAR_PCT_RE = /(?:^|[\s█▓▒░▌▐▀▄▉▊▋▍▎▏━─╸╺■□▪▫▬=])(\d{1,3})%\s*(used|consumed|spent|remaining|left)\b(.*)$/i;
+
+function stripTuiBoxBorders(rawLine) {
+  const afterCr = rawLine.includes("\r") ? rawLine.slice(rawLine.lastIndexOf("\r") + 1) : rawLine;
+  return afterCr.replace(TUI_BOX_EDGE_RE, "").trim();
+}
+
+function looksLikeQuotaHeaderLine(line) {
+  if (!line || line.length < 3 || line.length > 72) return false;
+  if (/%/.test(line) || /\$\d/.test(line)) return false;
+  if (CLAUDE_NON_HEADER_LINE_RE.test(line)) return false;
+  if (/^[█▓▒░▌▐▀▄▉▊▋▍▎▏━─╸╺■□▪▫▬=.:\-•·]+$/.test(line)) return false;
+  return /[a-zA-Z]/.test(line);
+}
 
 /**
  * Parse Claude Code `/usage` output (both single-line `claude -p "/usage"` and interactive
- * multi-line TUI `/usage` panel with `███░░░` bars) into the unified quota schema.
+ * bordered/unbordered multi-line TUI `/usage` panel with `███░░░` bars) into the unified quota schema.
  * Dynamically captures any model-specific quota tier (e.g. Fable, Sonnet, Opus, Extra usage).
  */
 export function parseClaudeUsageOutput(raw, nowMs = Date.now()) {
   const clean = String(raw || "").replace(ANSI_ESCAPE_RE, "");
-  const lines = clean.split("\n").map((rawLine) => {
-    const afterCr = rawLine.includes("\r") ? rawLine.slice(rawLine.lastIndexOf("\r") + 1) : rawLine;
-    return afterCr.trim();
-  });
+  const lines = clean.split("\n").map(stripTuiBoxBorders);
 
   const buckets = [];
   const seenLabels = new Set();
@@ -2458,7 +2470,7 @@ export function parseClaudeUsageOutput(raw, nowMs = Date.now()) {
     }
 
     // Format 1a: Single-line "<Label>: 23% used [· resets ...]" or "<Label>: 77% remaining [· resets ...]"
-    const singlePct = /^([^:]{2,64}):\s*(?:[█▓▒░━─╸■□▪▫▬=.\-]+\s*)?(\d{1,3})%\s*(used|consumed|spent|remaining|left)\b(.*)$/i.exec(line);
+    const singlePct = /^([^:]{2,64}):\s*(?:[█▓▒░▌▐▀▄▉▊▋▍▎▏━─╸╺■□▪▫▬=.\-]+\s*)?(\d{1,3})%\s*(used|consumed|spent|remaining|left)\b(.*)$/i.exec(line);
     if (singlePct) {
       const label = singlePct[1].trim();
       const pct = Number(singlePct[2]);
@@ -2483,11 +2495,11 @@ export function parseClaudeUsageOutput(raw, nowMs = Date.now()) {
       continue;
     }
 
-    // Format 2: Multi-line interactive TUI `/usage` block:
+    // Format 2: Multi-line interactive TUI `/usage` block (with or without `│` borders):
     //   Current week (Fable)
     //   ██░░░░░░░░░░░░░░░░░░ 12% used
     //   Resets Dec 22, 10am (America/Bogota)
-    if (CLAUDE_QUOTA_HEADER_RE.test(line) && !/%/.test(line)) {
+    if (looksLikeQuotaHeaderLine(line)) {
       let pctFound = null;
       let spentText = "";
       let resetRaw = "";
@@ -2495,9 +2507,8 @@ export function parseClaudeUsageOutput(raw, nowMs = Date.now()) {
       for (let j = i + 1; j <= Math.min(lines.length - 1, i + 3); j += 1) {
         const sub = lines[j];
         if (!sub) continue;
-        if (CLAUDE_QUOTA_HEADER_RE.test(sub) && !/%/.test(sub) && !/^resets?\b/i.test(sub)) break;
         if (pctFound === null) {
-          const barPct = /(?:^|\s)(\d{1,3})%\s*(used|consumed|spent|remaining|left)\b(.*)$/i.exec(sub);
+          const barPct = QUOTA_BAR_PCT_RE.exec(sub);
           if (barPct) {
             const pVal = Number(barPct[1]);
             const dir = barPct[2].toLowerCase();
@@ -2518,11 +2529,15 @@ export function parseClaudeUsageOutput(raw, nowMs = Date.now()) {
             consumed = j - i;
             continue;
           }
+          // Stop if the immediate next non-empty line is neither a bar nor a spend line
+          break;
         }
         const resetLine = /^resets?\s+(.+)$/i.exec(sub);
         if (resetLine && !resetRaw) {
           resetRaw = resetLine[1];
           consumed = j - i;
+        } else {
+          break;
         }
       }
       if (pctFound !== null) {
@@ -2548,7 +2563,7 @@ export function parseClaudeUsageOutput(raw, nowMs = Date.now()) {
  */
 export function parseCodexUsageOutput(raw, nowMs = Date.now()) {
   const clean = String(raw || "").replace(ANSI_ESCAPE_RE, "");
-  const lines = clean.split("\n").map((l) => l.trim());
+  const lines = clean.split("\n").map(stripTuiBoxBorders);
   let planLabel = "";
   const buckets = [];
   const seen = new Set();

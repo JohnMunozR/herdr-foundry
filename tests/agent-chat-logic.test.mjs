@@ -2694,18 +2694,27 @@ test("multi-provider subscription quota parsers adapt transparently to Claude (i
   assert.equal(claudeParsed.buckets[3].usedPct, 8);
   assert.deepEqual(computeQuotaSeverity(claudeParsed.buckets), { maxUsedPct: 88, tone: "critical" });
 
-  // 3. Claude Code interactive multi-line TUI `/usage` panel with block bars
+  // 3. Claude Code interactive multi-line TUI `/usage` panel with box borders and half-block bars
   const claudeTui = [
-    "Current session",
-    "██████████░░░░░░░░░░ 52% used",
-    "Resets 5pm (America/Bogota)",
-    "",
-    "Current week (Fable)",
-    "██░░░░░░░░░░░░░░░░░░ 12% used",
-    "Resets Dec 22, 10am (America/Bogota)",
+    "╭──────────────────────────────────────────────────────╮",
+    "│ Settings:  Status   Config   Usage   (tab to cycle)  │",
+    "│                                                      │",
+    "│ Current session                                      │",
+    "│ ██████████▌░░░░░░░░░ 52% used                        │",
+    "│ Resets 5pm (America/Bogota)                          │",
+    "│                                                      │",
+    "│ Current week (Fable)                                 │",
+    "│ ██░░░░░░░░░░░░░░░░░░ 12% used                        │",
+    "│ Resets Dec 22, 10am (America/Bogota)                 │",
+    "│                                                      │",
+    "│ Extra usage                                          │",
+    "│ Extra usage not enabled • /extra-usage to enable     │",
+    "│ Esc to cancel                                        │",
+    "╰──────────────────────────────────────────────────────╯",
   ].join("\n");
   const claudeTuiParsed = parseClaudeUsageOutput(claudeTui, nowMs);
   assert.equal(claudeTuiParsed.buckets.length, 2);
+  assert.equal(claudeTuiParsed.buckets[0].label, "Current session");
   assert.equal(claudeTuiParsed.buckets[0].usedPct, 52);
   assert.equal(claudeTuiParsed.buckets[0].resetLabel, "5pm (America/Bogota)");
   assert.equal(claudeTuiParsed.buckets[1].label, "Current week (Fable)");
