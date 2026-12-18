@@ -89,6 +89,8 @@ import {
   segmentChatMarkdown,
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
+  shouldDeferQueueAutoFlush,
+  shouldFollowDispatchedReply,
   shouldIgnoreTransientEmptyTranscriptRead,
   shouldMarkAgentSeen,
   shouldQueueComposerMessage,
@@ -2819,4 +2821,55 @@ test("regression: transient empty transcript guard and unexpected jump-to-top de
   assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, prevOffsetY: 40 }), false);
   assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, contentSize: { height: 620 } }), false);
   assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, lastSettleActivityAt: 1000 }), false);
+});
+
+test("regression: queue auto-flush deferral and dispatched-reply follow helpers guard multi-item queues and live replies", () => {
+  // 1. Defer 2nd queued item while 1st auto-flushed item is waiting for agent to enter `working`
+  assert.equal(
+    shouldDeferQueueAutoFlush({
+      now: 2000,
+      queueFlushAwaitingWorkUntil: 5000,
+      agentStatus: "done",
+      awaitingReplyUntil: 9000,
+    }),
+    true,
+  );
+  // Once flush hold expires (or is cleared when agent enters `working`), done/idle allows next flush
+  assert.equal(
+    shouldDeferQueueAutoFlush({
+      now: 6000,
+      queueFlushAwaitingWorkUntil: 5000,
+      agentStatus: "done",
+      awaitingReplyUntil: 9000,
+    }),
+    false,
+  );
+  // Non-done/idle status still defers while awaitingReplyUntil is active
+  assert.equal(
+    shouldDeferQueueAutoFlush({
+      now: 2000,
+      queueFlushAwaitingWorkUntil: 0,
+      agentStatus: "unknown",
+      awaitingReplyUntil: 5000,
+    }),
+    true,
+  );
+
+  // 2. Dispatched-reply follow activates only for the matching chat when user hasn't scrolled up
+  assert.equal(
+    shouldFollowDispatchedReply({ followChatKey: "tb-a::t1", activeChatKey: "tb-a::t1", userScrolledUp: false }),
+    true,
+  );
+  assert.equal(
+    shouldFollowDispatchedReply({ followChatKey: "tb-a::t1", activeChatKey: "tb-a::t1", userScrolledUp: true }),
+    false,
+  );
+  assert.equal(
+    shouldFollowDispatchedReply({ followChatKey: "tb-a::t1", activeChatKey: "tb-b::t2", userScrolledUp: false }),
+    false,
+  );
+  assert.equal(
+    shouldFollowDispatchedReply({ followChatKey: null, activeChatKey: "tb-a::t1", userScrolledUp: false }),
+    false,
+  );
 });

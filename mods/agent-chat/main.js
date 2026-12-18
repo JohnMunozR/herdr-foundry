@@ -117,6 +117,8 @@ import {
   segmentChatMarkdown,
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
+  shouldDeferQueueAutoFlush,
+  shouldFollowDispatchedReply,
   shouldIgnoreTransientEmptyTranscriptRead,
   shouldMarkAgentSeen,
   shouldQueueComposerMessage,
@@ -475,12 +477,16 @@ export default class AgentChat extends View {
     this.lastKnownNearBottom = false;
     this.lastSettleActivityAt = 0;
     this.lastUserScrollInputAt = 0;
+    this.queueFlushAwaitingWorkUntil = 0;
+    this.followNextReplyChatKey = null;
+    this.cancelDispatchRefreshTasks();
     this.breathTickCounter = 0;
     this.lastFallbackRaw = "";
     this.lastTranscriptFileSig = "";
 
     this.refreshGate = createTranscriptRefreshGate();
     this.watcher = null;
+    this.watchToken = null;
     this.watchedDir = null;
     this.watchDebounceTask = null;
     this.pendingSwitchTask = null;
@@ -489,6 +495,7 @@ export default class AgentChat extends View {
     this.resizeTask = null;
     this.scrollFollowUpTask = null;
     this.refreshFollowUpTask = null;
+    this.dispatchRefreshTasks = [];
     this.copiedResetTask = null;
     this.pollCounter = 0;
     this.wasVisible = false;
@@ -499,6 +506,8 @@ export default class AgentChat extends View {
     this.pendingUserMessages = new Map();
     this.messageQueue = createMessageQueueStore({ maxChats: 24, maxPerChat: 12 });
     this.flushingQueue = false;
+    this.queueFlushAwaitingWorkUntil = 0;
+    this.followNextReplyChatKey = null;
     this.optimisticMsgSeq = 0;
     this.transcriptCache = createChatTranscriptCache({ maxEntries: 8 });
     this.loadingTranscript = false;
@@ -561,6 +570,9 @@ export default class AgentChat extends View {
     this.pendingUserMessages?.clear?.();
     this.messageQueue?.clearAll?.();
     this.flushingQueue = false;
+    this.queueFlushAwaitingWorkUntil = 0;
+    this.followNextReplyChatKey = null;
+    this.cancelDispatchRefreshTasks();
     this.draftStore?.clear?.();
     this.composerDraftKey = null;
     this.restoringComposer = false;
@@ -579,34 +591,72 @@ export default class AgentChat extends View {
     try { this.scrollHandle?.release(); } catch {}
   }
 
+  cancelDispatchRefreshTasks() {
+    for (const task of this.dispatchRefreshTasks || []) {
+      try { task?.cancel?.(); } catch {}
+    }
+    this.dispatchRefreshTasks = [];
+  }
+
   stopWatcher() {
+    this.watchToken = null;
     if (this.watcher) {
+      try { this.watcher.cancel?.(); } catch {}
       try { this.watcher.stop?.(); } catch {}
       try { this.watcher.close?.(); } catch {}
       this.watcher = null;
     }
+    try { this.watchDebounceTask?.cancel(); } catch {}
+    this.watchDebounceTask = null;
     this.watchedDir = null;
   }
 
   ensureWatcher(dirPath, cx) {
-    if (!dirPath || this.watchedDir === dirPath) return;
+    if (!dirPath || this.closed || safeIsChecking()) return;
+    if (this.watchedDir === dirPath && this.watchToken) return;
     this.stopWatcher();
+    if (typeof watchFolder !== "function" || !cx || typeof cx.spawn !== "function") return;
     this.watchedDir = dirPath;
-    try {
-      this.watcher = watchFolder(dirPath, () => {
-        if (!isMainChatVisible()) return;
-        try { this.watchDebounceTask?.cancel(); } catch {}
+    const token = Symbol(dirPath);
+    this.watchToken = token;
+    cx.spawn(async (watchCx) => {
+      while (!this.closed && this.watchToken === token) {
+        let handle = null;
         try {
-          this.watchDebounceTask = cx.timer.after(WATCH_DEBOUNCE_MS, (c) => {
+          handle = watchFolder(dirPath);
+          if (!handle || typeof handle.then !== "function") {
+            this.watcher = handle || null;
+            break;
+          }
+          this.watcher = handle;
+          const changed = await handle;
+          if (this.watcher === handle) this.watcher = null;
+          if (this.closed || this.watchToken !== token) break;
+          if (!isMainChatVisible()) continue;
+          if (Array.isArray(changed) && changed.length === 0) continue;
+          try { this.watchDebounceTask?.cancel(); } catch {}
+          this.watchDebounceTask = watchCx.timer.after(WATCH_DEBOUNCE_MS, (c) => {
             this.watchDebounceTask = null;
-            c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: false }));
+            if (!this.closed && isMainChatVisible()) {
+              c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: false }));
+            }
           });
-        } catch {}
-      });
-    } catch {
-      this.watcher = null;
-      this.watchedDir = null;
-    }
+        } catch {
+          if (this.watcher === handle) this.watcher = null;
+          if (this.closed || this.watchToken !== token) break;
+          try {
+            if (typeof watchCx.sleep === "function") await watchCx.sleep(1000);
+            else break;
+          } catch {
+            break;
+          }
+        }
+      }
+      if (this.watchToken === token) {
+        this.watchToken = null;
+        this.watchedDir = null;
+      }
+    });
   }
 
   syncSlashState() {
@@ -700,18 +750,32 @@ export default class AgentChat extends View {
     this.pollCounter += 1;
     const now = Date.now();
     if (agent.status === "working") {
+      this.queueFlushAwaitingWorkUntil = 0;
       if (!this.workingStartedAt) {
         this.workingStartedAt = Number(agent.since || activeTab?.working_since || now);
       }
     } else if (!this.sending && now >= this.awaitingReplyUntil) {
       this.workingStartedAt = 0;
     }
+    if (this.sessionPath && !this.watchToken && !safeIsChecking()) {
+      this.ensureWatcher(dirnameOf(this.sessionPath), cx);
+    }
+    const activeChatKey = buildChatDraftKey(activeTab?.id, agent.address);
+    const awaitingDispatchedReply = Boolean(
+      shouldFollowDispatchedReply({
+        followChatKey: this.followNextReplyChatKey,
+        activeChatKey,
+        userScrolledUp: this.userScrolledUp,
+      }) &&
+      (now < (this.awaitingReplyUntil || 0) || this.getActivePendingUserMessages(activeChatKey).length > 0),
+    );
     const isActive =
       agent.status === "working" ||
       agent.status === "blocked" ||
       this.sending ||
       now < this.awaitingReplyUntil ||
-      this.getActivePendingUserMessages().length > 0;
+      this.getActivePendingUserMessages().length > 0 ||
+      this.messageQueue.count(activeChatKey) > 0;
     if (isActive) {
       this.workingPulse = (this.workingPulse + 1) % 3;
     }
@@ -719,6 +783,7 @@ export default class AgentChat extends View {
     const nearBottom = scrollMetrics.nearBottom;
     const isAutoScrolling = Boolean(
       this.pendingScrollToBottom ||
+      awaitingDispatchedReply ||
       (this.scrollFollowUpTask && now < (this.autoScrollUntil || 0)),
     );
     if (nearBottom === true) {
@@ -1064,6 +1129,9 @@ export default class AgentChat extends View {
     this.lastKnownNearBottom = false;
     this.lastSettleActivityAt = 0;
     this.lastUserScrollInputAt = 0;
+    this.queueFlushAwaitingWorkUntil = 0;
+    this.followNextReplyChatKey = null;
+    this.cancelDispatchRefreshTasks();
 
     if (cached) {
       this.sessionPath = cached.sessionPath;
@@ -1149,6 +1217,7 @@ export default class AgentChat extends View {
       const finishedWorking = prevStatus === "working" && agent.status !== "working";
       this.activeAgent = agent;
       if (agent.status === "working") {
+        this.queueFlushAwaitingWorkUntil = 0;
         if (!this.workingStartedAt) {
           this.workingStartedAt = Number(agent.since || activeTab?.working_since || Date.now());
         }
@@ -1157,6 +1226,9 @@ export default class AgentChat extends View {
       }
       if (finishedWorking) {
         this.lastSettleActivityAt = Date.now();
+        if (this.getActivePendingUserMessages(buildChatDraftKey(activeTab?.id, agent.address)).length === 0) {
+          this.awaitingReplyUntil = 0;
+        }
       }
       const kind = detectAgentKind(agent);
       const cwd = pane?.cwd || space?.folder || "";
@@ -1209,9 +1281,17 @@ export default class AgentChat extends View {
       // 3. Incrementally read transcript file if located
       if (this.sessionPath) {
         publishAgentSessionPath(agent.address, this.sessionPath, "", cwd);
-        const changed = await this.readIncrementalTranscript(this.sessionPath, kind, epoch);
+        const changed = await this.readIncrementalTranscript(this.sessionPath, kind, epoch, chatKey);
         if (!this.refreshGate.isCurrentEpoch(epoch)) return;
         const reconciledChanged = this.reconcileActivePendingMessages(chatKey);
+        const hasRemainingPending = this.getActivePendingUserMessages(chatKey).length > 0;
+        const latestItem = this.groupedItems?.[this.groupedItems.length - 1] || null;
+        if (changed && !hasRemainingPending && latestItem?.kind === "assistant") {
+          this.awaitingReplyUntil = 0;
+          if (this.followNextReplyChatKey === chatKey) {
+            this.followNextReplyChatKey = null;
+          }
+        }
         const needsSync = this.refreshGate.needsVisibleSync();
         if (changed || needsSync || reconciledChanged || this.groupedItems.length === 0) {
           this.rebuildVisibleRows();
@@ -1469,7 +1549,7 @@ export default class AgentChat extends View {
     return null;
   }
 
-  async readIncrementalTranscript(filePath, kind, epoch) {
+  async readIncrementalTranscript(filePath, kind, epoch, chatKey = null) {
     const st = typeof fs.stat === "function"
       ? await fs.stat(filePath).catch(() => null)
       : null;
@@ -1650,7 +1730,9 @@ export default class AgentChat extends View {
       ? `${nextLast.id || ""}:${String(nextLast.markdown || "").length}:${String(nextLast.text || "").length}`
       : "";
     if (nextCount > prevCount || nextLastSig !== prevLastSig || didResetParser) {
-      if (nextLast?.kind === "assistant") {
+      const resolvedChatKey = chatKey || this.activeAgentKey || this.composerDraftKey;
+      const hasPendingUser = this.getActivePendingUserMessages(resolvedChatKey).length > 0;
+      if (nextLast?.kind === "assistant" && !hasPendingUser) {
         this.awaitingReplyUntil = 0;
       }
       const nowTs = Date.now();
@@ -1661,6 +1743,11 @@ export default class AgentChat extends View {
         this.pendingScrollToBottom ||
         (this.scrollFollowUpTask && nowTs < (this.autoScrollUntil || 0)),
       );
+      const followDispatchedReply = shouldFollowDispatchedReply({
+        followChatKey: this.followNextReplyChatKey,
+        activeChatKey: resolvedChatKey,
+        userScrolledUp: this.userScrolledUp,
+      });
       const wasAtBottomBeforeReset = Boolean(
         didResetParser &&
         !this.userScrolledUp &&
@@ -1673,6 +1760,7 @@ export default class AgentChat extends View {
       if (
         wasAtBottomBeforeReset ||
         unexpectedTopReset ||
+        followDispatchedReply ||
         shouldAutoScrollOnTranscriptUpdate({
           hasCompletedInitialScroll: this.hasCompletedInitialScroll,
           userScrolledUp: this.userScrolledUp,
@@ -1898,6 +1986,7 @@ export default class AgentChat extends View {
     if (!this.scrollHandle || !Array.isArray(this.visibleRows)) return;
     const clampedIdx = Math.max(0, Math.min(this.visibleRows.length - 1, Math.floor(Number(rowIndex) || 0)));
     this.lastUserScrollInputAt = Date.now();
+    this.followNextReplyChatKey = null;
     this.autoScrollUntil = 0;
     this.pendingScrollToBottom = false;
     try { this.scrollFollowUpTask?.cancel(); } catch {}
@@ -2491,11 +2580,13 @@ export default class AgentChat extends View {
 
     this.sending = true;
     this.workingStartedAt = Date.now();
-    this.awaitingReplyUntil = isSlash ? this.workingStartedAt + 2200 : this.workingStartedAt + 8000;
+    this.awaitingReplyUntil = isSlash ? this.workingStartedAt + 2200 : this.workingStartedAt + 12000;
     this.userScrolledUp = false;
     this.hasUnreadBelow = false;
     this.lastSliceStart = null;
     this.pendingScrollToBottom = true;
+    this.followNextReplyChatKey = !isSlash && chatKey ? chatKey : null;
+    let sendSucceeded = false;
 
     let optimisticMsg = null;
     if (isSlash) {
@@ -2540,9 +2631,12 @@ export default class AgentChat extends View {
 
     try {
       await hc(["send", "--force", "--json", agentAddress, text]);
+      sendSucceeded = true;
     } catch (err) {
       this.logger?.error?.("send-message", err);
       this.awaitingReplyUntil = 0;
+      this.followNextReplyChatKey = null;
+      this.queueFlushAwaitingWorkUntil = 0;
       if (optimisticMsg && chatKey) {
         this.removePendingUserMessage(chatKey, optimisticMsg.id);
         this.rebuildVisibleRows();
@@ -2584,12 +2678,22 @@ export default class AgentChat extends View {
       } catch {}
     } finally {
       this.sending = false;
+      if (sendSucceeded && !isSlash) {
+        this.awaitingReplyUntil = Math.max(this.awaitingReplyUntil || 0, Date.now() + 12000);
+        if (!this.userScrolledUp && this.visibleRows.length > 0) {
+          this.scrollToBottom(cx);
+        }
+      }
       const forceLocateSession =
         !this.sessionPath || /^\/(?:clear|new|resume)(?:\s|$)/i.test(text);
-      cx.timer.after(150, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
-      cx.timer.after(600, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession })));
-      if (forceLocateSession) {
-        cx.timer.after(1400, (c) => c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: true })));
+      this.cancelDispatchRefreshTasks();
+      const refreshDelays = forceLocateSession ? [150, 600, 1400, 2600] : [150, 600, 1500];
+      for (const delay of refreshDelays) {
+        const task = cx.timer.after(delay, (c) => {
+          if (this.closed) return;
+          c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession || !this.sessionPath }));
+        });
+        this.dispatchRefreshTasks.push(task);
       }
       if (isSlash && slashEntryId) {
         this.cancelSlashCaptureTasks();
@@ -2670,12 +2774,21 @@ export default class AgentChat extends View {
       hasQueued,
     });
     if (!canFlush) return;
-    const agentDoneOrIdle = agent.status === "done" || agent.status === "idle" || agent.status === "ready";
-    if (!agentDoneOrIdle && Date.now() < (this.awaitingReplyUntil || 0)) return;
+    if (
+      shouldDeferQueueAutoFlush({
+        now: Date.now(),
+        queueFlushAwaitingWorkUntil: this.queueFlushAwaitingWorkUntil,
+        agentStatus: agent.status,
+        awaitingReplyUntil: this.awaitingReplyUntil,
+      })
+    ) {
+      return;
+    }
 
     const nextItem = this.messageQueue.shift(chatKey);
     if (!nextItem) return;
     this.flushingQueue = true;
+    this.queueFlushAwaitingWorkUntil = Date.now() + 4000;
     cx.spawn(async (sCx) => {
       try {
         await this.dispatchMessageToAgent({
@@ -6451,6 +6564,9 @@ export default class AgentChat extends View {
         this.pendingSwitchTask = cx.timer.after(0, (cx) => {
           this.pendingSwitchTask = null;
           this.activeAgent = agent;
+          if (this.sessionPath && !this.watchToken) {
+            this.ensureWatcher(dirnameOf(this.sessionPath), cx);
+          }
           this.focusComposerOnSwitch(targetKey, cx);
           cx.notify();
           cx.spawn((sCx) =>
@@ -6531,6 +6647,7 @@ export default class AgentChat extends View {
                   .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                   .on_click((_e, cx) => {
                     this.lastUserScrollInputAt = Date.now();
+                    this.followNextReplyChatKey = null;
                     this.visibleLimit += DEFAULT_INITIAL_WINDOW;
                     this.lastSliceStart = null;
                     this.rebuildVisibleRows();
@@ -6569,6 +6686,7 @@ export default class AgentChat extends View {
               if (dy > 0) {
                 this.lastWheelUpAt = Date.now();
                 this.lastKnownNearBottom = false;
+                this.followNextReplyChatKey = null;
                 if (!this.userScrolledUp) {
                   this.userScrolledUp = true;
                   cx.notify();

@@ -4252,6 +4252,39 @@ export function canAutoFlushQueuedMessage({
 }
 
 /**
+ * Decide whether an auto-flush of the NEXT queued message must pause while waiting
+ * for the agent terminal to transition into `working` after a prior auto-flushed
+ * queued message was just dispatched on `done`/`idle`.
+ */
+export function shouldDeferQueueAutoFlush({
+  now = 0,
+  queueFlushAwaitingWorkUntil = 0,
+  agentStatus = "",
+  awaitingReplyUntil = 0,
+} = {}) {
+  const tNow = Number(now) || 0;
+  const flushHoldUntil = Number(queueFlushAwaitingWorkUntil) || 0;
+  if (flushHoldUntil > 0 && tNow < flushHoldUntil) return true;
+  const st = String(agentStatus || "").toLowerCase();
+  const agentDoneOrIdle = st === "done" || st === "idle" || st === "ready";
+  if (!agentDoneOrIdle && tNow < (Number(awaitingReplyUntil) || 0)) return true;
+  return false;
+}
+
+/**
+ * Decide whether incoming transcript chunks belong to a freshly dispatched user/queued
+ * prompt whose first reply should stay scrolled into view unless the user scrolled up.
+ */
+export function shouldFollowDispatchedReply({
+  followChatKey = null,
+  activeChatKey = null,
+  userScrolledUp = false,
+} = {}) {
+  if (!followChatKey || !activeChatKey || userScrolledUp) return false;
+  return followChatKey === activeChatKey;
+}
+
+/**
  * Format a compact single-line preview for a queued message card.
  */
 export function formatQueuedMessagePreview(rawText, attachments = [], maxChars = 140) {

@@ -126,6 +126,8 @@ const mockState = {
   notifyCalls: [],
   runCalls: [],
   watchHandles: [],
+  enableWatchFolder: false,
+  watchWaiters: [],
 };
 
 globalThis.__AGENT_CHAT_FUNC_MOCK__ = mockState;
@@ -314,12 +316,19 @@ moduleApi.registerHooks({
             }
             return { code: 0, stdout: "", stderr: "" };
           };
-          export const watchFolder = () => {
+          export const watchFolder = (dir) => {
+            if (!st().enableWatchFolder) {
+              const stub = { cancelled: false, cancel() { this.cancelled = true; }, close() { this.cancelled = true; } };
+              st().watchHandles.push(stub);
+              return stub;
+            }
             let resolveFn;
-            const p = new Promise((r) => { resolveFn = r; });
-            p.cancel = () => resolveFn([]);
-            p.close = () => resolveFn([]);
+            const entry = { dir, cancelled: false, resolve: null };
+            const p = new Promise((r) => { resolveFn = r; entry.resolve = r; });
+            p.cancel = () => { entry.cancelled = true; resolveFn([]); };
+            p.close = () => { entry.cancelled = true; resolveFn([]); };
             st().watchHandles.push(p);
+            st().watchWaiters.push(entry);
             return p;
           };
         `,
@@ -477,6 +486,8 @@ describe("AgentChat end-to-end functional flows", () => {
     mockState.notifyCalls = [];
     mockState.runCalls = [];
     mockState.watchHandles = [];
+    mockState.enableWatchFolder = false;
+    mockState.watchWaiters = [];
     mockState.enableNextCommand = false;
     mockState.commandQueue = [];
     mockState.commandWaiters = [];
@@ -2829,6 +2840,160 @@ describe("AgentChat end-to-end functional flows", () => {
       assert.equal(view.userScrolledUp, true);
 
       view.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("delivers live Claude responses to queued messages in Chat mode via async watchFolder loop and reply follow without toggling Terminal", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-chat-queued-reply-"));
+    try {
+      const pid = 99442;
+      const sessionId = "sess-queued-reply";
+      const cwd = "/work/queued-demo";
+      const slug = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
+      const sessionsDir = path.join(tmpDir, ".claude", "sessions");
+      const projectsDir = path.join(tmpDir, ".claude", "projects", slug);
+      await fs.mkdir(sessionsDir, { recursive: true });
+      await fs.mkdir(projectsDir, { recursive: true });
+      await fs.writeFile(path.join(sessionsDir, `${pid}.json`), JSON.stringify({ pid, sessionId, cwd }));
+
+      const mkUser = (id, text) => JSON.stringify({
+        type: "user",
+        uuid: id,
+        message: { role: "user", content: text },
+      });
+      const mkAssistant = (id, text) => JSON.stringify({
+        type: "assistant",
+        uuid: id,
+        message: { role: "assistant", model: "claude-sonnet-4-6", content: [{ type: "text", text }] },
+      });
+
+      const sessionPath = path.join(projectsDir, `${sessionId}.jsonl`);
+      const turn1Lines = [
+        mkUser("u-1", "Primera pregunta"),
+        mkAssistant("a-1", "Primera respuesta inicial."),
+      ];
+      await fs.writeFile(sessionPath, turn1Lines.join("\n") + "\n");
+
+      const sentPayloads = [];
+      mockState.home = tmpDir;
+      mockState.enableWatchFolder = true;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "get") {
+          return { code: 0, stdout: JSON.stringify({ pid, cwd, foreground: { pid, cwd } }) };
+        }
+        if (args[0] === "send") {
+          sentPayloads.push(args[4]);
+          return { code: 0, stdout: "{}" };
+        }
+        return { code: 0, stdout: "{}" };
+      };
+
+      let agentStatus = "working";
+      const syncWorld = () => setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [
+          {
+            address: "t1",
+            tab: "tb-a",
+            pane: "p1",
+            app: "claude",
+            focused: true,
+            status: agentStatus,
+            since: Date.now() - 4000,
+          },
+        ],
+      });
+      syncWorld();
+
+      const settleIo = async (maxAfterMs = 0) => {
+        for (let i = 0; i < 4; i += 1) {
+          await new Promise((r) => setTimeout(r, 8));
+          await cx.flush({ awaitSpawned: false, maxAfterMs });
+        }
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      // Do not await long-lived watchFolder spawn promise; let real fs I/O + 0ms timers settle
+      await settleIo(0);
+
+      assert.equal(view.sessionPath, sessionPath, "sessionPath must be located");
+      assert.equal(mockState.watchWaiters.length, 1, "ensureWatcher must start an active Promise-based watchFolder loop");
+
+      // Queue TWO messages while Claude is working
+      view.composer.set_value("Mensaje encolado 1");
+      await view.sendComposerMessage(cx);
+      view.composer.set_value("Mensaje encolado 2");
+      await view.sendComposerMessage(cx);
+      assert.equal(view.messageQueue.count("tb-a::t1"), 2);
+
+      // Claude finishes turn 1 -> onPollTick auto-flushes ONLY message 1 (message 2 waits!)
+      agentStatus = "done";
+      syncWorld();
+      view.onPollTick(cx);
+      await settleIo(0);
+      assert.deepEqual(sentPayloads, ["Mensaje encolado 1"]);
+      assert.equal(view.messageQueue.count("tb-a::t1"), 1, "second queued message must remain queued while waiting for message 1 turn");
+
+      // Next poll while status is still transiently `done` must NOT prematurely fire message 2
+      view.onPollTick(cx);
+      await settleIo(0);
+      assert.deepEqual(sentPayloads, ["Mensaje encolado 1"], "2nd queued message must not fire while 1st auto-flush awaits working");
+
+      // Simulate transient layout drift (nearBottom === false) while waiting for Claude's reply to queued msg 1
+      let fakeOffY = -1200;
+      let fakeContentH = 2200;
+      view.scrollHandle.offset = () => ({ x: 0, y: fakeOffY });
+      view.scrollHandle.viewport_size = () => ({ width: 800, height: 600 });
+      view.scrollHandle.content_size = () => ({ width: 800, height: fakeContentH });
+      view.onPollTick(cx);
+      assert.equal(view.userScrolledUp, false, "waiting for dispatched queued reply must not falsely set userScrolledUp=true");
+
+      // Late trailing assistant chunk from turn 1 arrives BEFORE queued msg 1 is written to JSONL:
+      // must NOT wipe awaitingReplyUntil while optimistic queued user message is still pending!
+      const lateTurn1Lines = [
+        ...turn1Lines,
+        mkAssistant("a-1b", "Cierre tardío del turno 1."),
+      ];
+      await fs.writeFile(sessionPath, lateTurn1Lines.join("\n") + "\n");
+      const w1 = mockState.watchWaiters.shift();
+      w1.resolve([sessionPath]);
+      await settleIo(150);
+      assert.ok(view.awaitingReplyUntil > Date.now(), "late turn-1 chunk must not cancel awaitingReplyUntil for pending queued message");
+
+      // Claude now writes the queued user prompt + its assistant response to JSONL;
+      // watchFolder wakes up and loads + scrolls to the response in Chat mode WITHOUT toggling Terminal!
+      const scrollsBeforeReply = view.scrollHandle._scrolledTo.length;
+      const turn2Lines = [
+        ...lateTurn1Lines,
+        mkUser("u-2", "Mensaje encolado 1"),
+        mkAssistant("a-2", "Respuesta directa al mensaje encolado 1."),
+      ];
+      await fs.writeFile(sessionPath, turn2Lines.join("\n") + "\n");
+      const w2 = mockState.watchWaiters.shift();
+      assert.ok(w2, "watchFolder loop must re-arm automatically after each event");
+      w2.resolve([sessionPath]);
+      await settleIo(150);
+
+      assert.ok(
+        view.visibleRows.some((r) => r.kind === "assistant" && r.markdown?.includes("Respuesta directa al mensaje encolado 1")),
+        "queued message response must appear live in Chat mode via watchFolder without toggling Terminal",
+      );
+      assert.ok(
+        view.scrollHandle._scrolledTo.length > scrollsBeforeReply,
+        "queued message response must scroll cleanly into view even after transient layout drift",
+      );
+      assert.equal(view.followNextReplyChatKey, null, "followNextReplyChatKey must clear once assistant reply arrives");
+
+      // Closing view must cancel the active watchFolder handle cleanly
+      const activeWaiter = mockState.watchWaiters[mockState.watchWaiters.length - 1];
+      view.close();
+      assert.equal(activeWaiter?.cancelled, true, "close() must cancel the active FolderWatch handle");
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
