@@ -127,6 +127,10 @@ import {
   selectPathsToStageForCommit,
   extractScanDirNames,
   shouldRunBackgroundPoll,
+  buildAgentActivitySignature,
+  hasAgentActivityChanged,
+  shouldRefreshReviewOnContextSwitch,
+  shouldRefreshReviewOnShow,
 } from "../mods/changes-review/review-logic.js";
 import {
   statFileEntry as filesSearchStatFileEntry,
@@ -3751,5 +3755,135 @@ describe("changes-review review-logic", () => {
     } finally {
       await rm(repoDir, { recursive: true, force: true });
     }
+  });
+
+  test("lazy per-context review refresh skips reloads on clean agent switches and refreshes only on actual changes", () => {
+    assert.equal(buildAgentActivitySignature({ address: "t1", status: "working", turn: 3 }), "t1|working|3");
+    assert.equal(buildAgentActivitySignature({ address: "t1", status: "idle" }, { turn: 5 }), "t1|idle|5");
+    assert.equal(buildAgentActivitySignature(null), "");
+
+    assert.equal(hasAgentActivityChanged("t1|idle|3", "t1|idle|3"), false);
+    assert.equal(hasAgentActivityChanged("t1|idle|3", "t1|working|3"), false);
+    assert.equal(hasAgentActivityChanged("t1|working|3", "t1|idle|3"), true);
+    assert.equal(hasAgentActivityChanged("t1|idle|3", "t1|idle|4"), true);
+
+    // 1. Cold agent context never loaded yet -> must load once
+    assert.deepEqual(
+      shouldRefreshReviewOnContextSwitch({ hasCachedSnapshot: false }),
+      { shouldRefresh: true, refreshSignals: false, reason: "cold" },
+    );
+
+    // 2. Switching back to a cached clean agent with no changes -> zero refresh!
+    assert.deepEqual(
+      shouldRefreshReviewOnContextSwitch({
+        hasCachedSnapshot: true,
+        cachedDirty: false,
+        prevAgentSig: "t1|idle|3",
+        nextAgentSig: "t1|idle|3",
+        busMatchesContext: true,
+        prevBusSig: "sig-A",
+        nextBusSig: "sig-A",
+      }),
+      { shouldRefresh: false, refreshSignals: false, reason: "cached-clean" },
+    );
+
+    // 3. Another tab's bus signature must NOT trigger refresh on a clean cached agent
+    assert.deepEqual(
+      shouldRefreshReviewOnContextSwitch({
+        hasCachedSnapshot: true,
+        cachedDirty: false,
+        prevAgentSig: "t1|idle|3",
+        nextAgentSig: "t1|idle|3",
+        busMatchesContext: false,
+        prevBusSig: "sig-A",
+        nextBusSig: "sig-B-other-tab",
+      }),
+      { shouldRefresh: false, refreshSignals: false, reason: "cached-clean" },
+    );
+
+    // 4. Watcher marked cached context dirty -> refresh lazily with signals
+    assert.deepEqual(
+      shouldRefreshReviewOnContextSwitch({
+        hasCachedSnapshot: true,
+        cachedDirty: true,
+        prevAgentSig: "t1|idle|3",
+        nextAgentSig: "t1|idle|3",
+      }),
+      { shouldRefresh: true, refreshSignals: true, reason: "dirty" },
+    );
+
+    // 5. Agent finished working or advanced turn while user was on another agent tab -> refresh!
+    assert.deepEqual(
+      shouldRefreshReviewOnContextSwitch({
+        hasCachedSnapshot: true,
+        cachedDirty: false,
+        prevAgentSig: "t1|working|3",
+        nextAgentSig: "t1|idle|4",
+      }),
+      { shouldRefresh: true, refreshSignals: true, reason: "agent-activity" },
+    );
+
+    // 6. Matching tab bus signature changed -> refresh!
+    assert.deepEqual(
+      shouldRefreshReviewOnContextSwitch({
+        hasCachedSnapshot: true,
+        cachedDirty: false,
+        prevAgentSig: "t1|idle|3",
+        nextAgentSig: "t1|idle|3",
+        busMatchesContext: true,
+        prevBusSig: "sig-A-1",
+        nextBusSig: "sig-A-2",
+      }),
+      { shouldRefresh: true, refreshSignals: false, reason: "bus-changed" },
+    );
+
+    // 7. Manual Reload (force: true) always refreshes
+    assert.deepEqual(
+      shouldRefreshReviewOnContextSwitch({
+        hasCachedSnapshot: true,
+        cachedDirty: false,
+        force: true,
+      }),
+      { shouldRefresh: true, refreshSignals: true, reason: "force" },
+    );
+
+    // 8. Re-showing Review panel when already loaded & clean skips reload; dirty/error/turn triggers reload
+    assert.deepEqual(
+      shouldRefreshReviewOnShow({
+        hasLoadedOnce: true,
+        hasError: false,
+        needsRefreshOnShow: false,
+        prevAgentSig: "t1|idle|3",
+        nextAgentSig: "t1|idle|3",
+        busMatchesContext: true,
+        prevBusSig: "sig-A",
+        nextBusSig: "sig-A",
+      }),
+      { shouldRefresh: false, refreshSignals: false, reason: "clean" },
+    );
+    assert.equal(
+      shouldRefreshReviewOnShow({ hasLoadedOnce: true, needsRefreshOnShow: true }).shouldRefresh,
+      true,
+    );
+    assert.equal(
+      shouldRefreshReviewOnShow({ hasLoadedOnce: true, hasError: true }).shouldRefresh,
+      true,
+    );
+    assert.equal(
+      shouldRefreshReviewOnShow({
+        hasLoadedOnce: true,
+        prevAgentSig: "t1|working|2",
+        nextAgentSig: "t1|done|3",
+      }).shouldRefresh,
+      true,
+    );
+
+    // 9. Source wiring guard in mods/changes-review/main.js
+    const mainSrc = readFileSync(join(fileURLToPath(import.meta.url), "../../mods/changes-review/main.js"), "utf8");
+    assert.match(mainSrc, /this\.contextStateCache = new Map\(\)/);
+    assert.match(mainSrc, /saveContextStateSnapshot\(/);
+    assert.match(mainSrc, /restoreContextStateSnapshot\(/);
+    assert.match(mainSrc, /shouldRefreshReviewOnContextSwitch\(/);
+    assert.match(mainSrc, /shouldRefreshReviewOnShow\(/);
   });
 });

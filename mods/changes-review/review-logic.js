@@ -3797,3 +3797,98 @@ export function shouldRunBackgroundPoll({
   const tick = Number.isFinite(Number(tickCount)) ? Math.max(0, Math.trunc(Number(tickCount))) : 0;
   return tick % 4 === 0;
 }
+
+/**
+ * Build a stable agent activity signature (`<address>|<status>|<turn>`) for lazy review refresh checks.
+ */
+export function buildAgentActivitySignature(agent, terminal = null) {
+  const addr = String(agent?.address || "").trim();
+  if (!addr) return "";
+  const state = String(agent?.status || terminal?.status || "idle").trim().toLowerCase();
+  const rawTurn = terminal?.turn ?? agent?.turn ?? 0;
+  const turn = Number.isFinite(Number(rawTurn)) ? Math.max(0, Math.trunc(Number(rawTurn))) : 0;
+  return `${addr}|${state}|${turn}`;
+}
+
+/**
+ * Return true when an agent finished working (`working -> non-working`) or advanced its turn counter
+ * since the cached review snapshot was captured.
+ */
+export function hasAgentActivityChanged(prevSig, nextSig) {
+  const prev = String(prevSig || "").trim();
+  const next = String(nextSig || "").trim();
+  if (!prev || !next || prev === next) return false;
+  const [prevAddr, prevState, prevTurnStr] = prev.split("|");
+  const [nextAddr, nextState, nextTurnStr] = next.split("|");
+  if (!prevAddr || !nextAddr) return false;
+  const prevTurn = Number(prevTurnStr || 0);
+  const nextTurn = Number(nextTurnStr || 0);
+  if (prevAddr !== nextAddr) {
+    return nextTurn > 0 || nextState === "done";
+  }
+  return (prevState === "working" && nextState !== "working") || nextTurn > prevTurn;
+}
+
+/**
+ * Decide whether switching to an agent/tab context requires a background review refresh
+ * or can hydrate instantaneously from the cached context snapshot with zero git spawns.
+ */
+export function shouldRefreshReviewOnContextSwitch({
+  hasCachedSnapshot = false,
+  cachedDirty = false,
+  prevAgentSig = "",
+  nextAgentSig = "",
+  busMatchesContext = false,
+  prevBusSig = "",
+  nextBusSig = "",
+  force = false,
+} = {}) {
+  if (force) {
+    return { shouldRefresh: true, refreshSignals: true, reason: "force" };
+  }
+  if (!hasCachedSnapshot) {
+    return { shouldRefresh: true, refreshSignals: false, reason: "cold" };
+  }
+  if (cachedDirty) {
+    return { shouldRefresh: true, refreshSignals: true, reason: "dirty" };
+  }
+  if (hasAgentActivityChanged(prevAgentSig, nextAgentSig)) {
+    return { shouldRefresh: true, refreshSignals: true, reason: "agent-activity" };
+  }
+  if (busMatchesContext && nextBusSig && prevBusSig && nextBusSig !== prevBusSig) {
+    return { shouldRefresh: true, refreshSignals: false, reason: "bus-changed" };
+  }
+  return { shouldRefresh: false, refreshSignals: false, reason: "cached-clean" };
+}
+
+/**
+ * Decide whether showing the Review panel (or receiving a render tick on the active context)
+ * requires refreshing, or whether the already-loaded snapshot can be displayed immediately.
+ */
+export function shouldRefreshReviewOnShow({
+  hasLoadedOnce = false,
+  hasError = false,
+  needsRefreshOnShow = false,
+  prevAgentSig = "",
+  nextAgentSig = "",
+  busMatchesContext = false,
+  prevBusSig = "",
+  nextBusSig = "",
+} = {}) {
+  if (!hasLoadedOnce) {
+    return { shouldRefresh: true, refreshSignals: false, reason: "initial" };
+  }
+  if (hasError) {
+    return { shouldRefresh: true, refreshSignals: true, reason: "error-recovery" };
+  }
+  if (needsRefreshOnShow) {
+    return { shouldRefresh: true, refreshSignals: true, reason: "dirty-while-hidden" };
+  }
+  if (hasAgentActivityChanged(prevAgentSig, nextAgentSig)) {
+    return { shouldRefresh: true, refreshSignals: true, reason: "agent-activity" };
+  }
+  if (busMatchesContext && nextBusSig && prevBusSig && nextBusSig !== prevBusSig) {
+    return { shouldRefresh: true, refreshSignals: false, reason: "bus-changed" };
+  }
+  return { shouldRefresh: false, refreshSignals: false, reason: "clean" };
+}

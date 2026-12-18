@@ -1148,4 +1148,112 @@ describe("ChangesReview end-to-end functional flows", () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it("caches review state per agent tab for instant zero-reload switching and lazily refreshes only when changes occur", async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-review-lazy-"));
+    let view = null;
+    try {
+      const homeDir = path.join(tmpRoot, "home");
+      const appHomeDir = path.join(tmpRoot, "appHome");
+      const reposDir = path.join(tmpRoot, "repos");
+      await fs.mkdir(homeDir, { recursive: true });
+      await fs.mkdir(appHomeDir, { recursive: true });
+      await fs.mkdir(reposDir, { recursive: true });
+
+      const svcA = await createRepoWithOrigin(reposDir, "svc-a", "main");
+      const svcB = await createRepoWithOrigin(reposDir, "svc-b", "main");
+
+      await fs.writeFile(path.join(svcA.repoDir, "a-edit.js"), "export const aEdit = true;\n", "utf8");
+      await fs.writeFile(path.join(svcB.repoDir, "b-edit.js"), "export const bEdit = true;\n", "utf8");
+
+      const tabA = uniqueTabId("tb-lazy-a");
+      const tabB = uniqueTabId("tb-lazy-b");
+      resetHarness({
+        homeDir,
+        appHomeDir,
+        spaceFolder: svcA.repoDir,
+        paneCwd: svcA.repoDir,
+        tabId: tabA,
+      });
+      mockState.spaces = [
+        {
+          id: "sp-1",
+          name: "space",
+          folder: svcA.repoDir,
+          active: true,
+          tabs: [
+            { id: tabA, name: "Agent A", active: true },
+            { id: tabB, name: "Agent B", active: false },
+          ],
+        },
+      ];
+      mockState.panes = [
+        { pane: "p-a", tab: tabA, terminal: "t-a", cwd: svcA.repoDir, labels: {} },
+        { pane: "p-b", tab: tabB, terminal: "t-b", cwd: svcB.repoDir, labels: {} },
+      ];
+      mockState.terminals = [
+        { address: "t-a", cwd: svcA.repoDir, status: "idle", turn: 1 },
+        { address: "t-b", cwd: svcB.repoDir, status: "working", turn: 1 },
+      ];
+      mockState.agents = [
+        { address: "t-a", app: "claude", status: "idle", turn: 1, title: "Claude A" },
+        { address: "t-b", app: "claude", status: "working", turn: 1, title: "Claude B" },
+      ];
+      mockState.sharedData["foundry.flows"] = {
+        [tabA]: { createdAt: Date.now() - 10_000 },
+        [tabB]: { createdAt: Date.now() - 10_000 },
+      };
+
+      const switchTo = (targetTabId) => {
+        for (const tab of mockState.spaces[0].tabs) {
+          tab.active = tab.id === targetTabId;
+        }
+        mockState.focused = targetTabId === tabA ? { pane: "p-a", tab: tabA } : { pane: "p-b", tab: tabB };
+      };
+
+      const cx = createFakeCx();
+      view = new ChangesReview();
+      view.init(null, cx);
+      await waitForRefreshIdle(view, cx);
+      assert.deepEqual(view.files.map((f) => f.path), ["a-edit.js"]);
+
+      // Switch to Agent B (cold -> loads once)
+      switchTo(tabB);
+      view.render(cx);
+      await cx.flush({ maxAfterMs: 50 });
+      await waitForRefreshIdle(view, cx);
+      assert.deepEqual(view.files.map((f) => f.path), ["b-edit.js"]);
+
+      // Switch back to Agent A with NO changes -> instant restore, ZERO refresh, ZERO git execs!
+      const genBeforeCleanSwitch = view.refreshGen;
+      const execBeforeCleanSwitch = mockState.execCalls.length;
+      switchTo(tabA);
+      const treeAInstant = view.render(cx);
+      assert.equal(view.loading, false, "clean switch to cached Agent A must not show loading state");
+      assert.deepEqual(view.files.map((f) => f.path), ["a-edit.js"], "cached Agent A files must appear on frame 0");
+      assert.match(collectTreeText(treeAInstant).join(" "), /a-edit\.js/);
+      await cx.flush({ maxAfterMs: 100 });
+      assert.equal(view.refreshGen, genBeforeCleanSwitch, "clean switch back to Agent A must NOT run refresh()");
+      assert.equal(mockState.execCalls.length, execBeforeCleanSwitch, "clean switch back to Agent A must spawn ZERO git commands");
+
+      // While on Agent A, Agent B writes a new file AND finishes its turn (working -> done, turn 2)
+      await fs.writeFile(path.join(svcB.repoDir, "b-second.js"), "export const bSecond = true;\n", "utf8");
+      mockState.agents[1].status = "done";
+      mockState.agents[1].turn = 2;
+      mockState.terminals[1].status = "done";
+      mockState.terminals[1].turn = 2;
+
+      // Switch back to Agent B -> restores cached b-edit.js on frame 0 AND lazily refreshes to pick up b-second.js
+      const genBeforeDirtySwitch = view.refreshGen;
+      switchTo(tabB);
+      view.render(cx);
+      assert.deepEqual(view.files.map((f) => f.path), ["b-edit.js"], "cached Agent B files remain visible during lazy refresh (no blank flash)");
+      await cx.flush({ maxAfterMs: 100 });
+      await waitForRefreshIdle(view, cx, { minGen: genBeforeDirtySwitch + 1 });
+      assert.deepEqual(view.files.map((f) => f.path).sort(), ["b-edit.js", "b-second.js"]);
+    } finally {
+      view?.close?.();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

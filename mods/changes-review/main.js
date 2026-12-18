@@ -116,6 +116,10 @@ import {
   computeReviewCommentWrapCols,
   extractHcReadText,
   selectPathsToStageForCommit,
+  buildAgentActivitySignature,
+  hasAgentActivityChanged,
+  shouldRefreshReviewOnContextSwitch,
+  shouldRefreshReviewOnShow,
 } from "./review-logic.js";
 import { computeWrapColumns, countWrappedLines, wrapPlainText, wrapStyledSpans } from "./code-wrap.js";
 import { isMarkdownFile, resolveRelativeMarkdownPath } from "./markdown-view-logic.js";
@@ -972,10 +976,15 @@ export default class ChangesReview extends View {
     this.agentJsonlPathCache = new Map();
     this.agentJsonlSignalsCache = new Map();
     this.linkedWorktreeCache = new Map();
+    this.contextStateCache = new Map();
+    this.lastWatchTargets = [];
+    this.contextSwitchTask = null;
+    this.needsContextActivation = false;
     this.lastObservedAgentSig = "";
     this.lastConsumedBusTs = 0;
     this.lastConsumedBusSig = "";
     this.renderRefreshTask = null;
+    this.renderRefreshSignals = false;
     this.agentTabSyncTask = null;
     this.sharedSyncTask = null;
     this.viewerLoadTask = null;
@@ -1076,6 +1085,9 @@ export default class ChangesReview extends View {
     this.resetViewerMarkdownState(true);
     try { this.renderRefreshTask?.cancel?.(); } catch {}
     this.renderRefreshTask = null;
+    this.renderRefreshSignals = false;
+    try { this.contextSwitchTask?.cancel?.(); } catch {}
+    this.contextSwitchTask = null;
     try { this.refreshWatchdogTask?.cancel?.(); } catch {}
     this.refreshWatchdogTask = null;
     try { this.watchDebounceTask?.cancel?.(); } catch {}
@@ -1103,6 +1115,8 @@ export default class ChangesReview extends View {
     this.agentJsonlPathCache?.clear?.();
     this.agentJsonlSignalsCache?.clear?.();
     this.linkedWorktreeCache?.clear?.();
+    this.contextStateCache?.clear?.();
+    this.lastWatchTargets = [];
     this.activeSessionWorktrees = [];
     this.lastObservedAgentSig = "";
     try { this.input?.release(); } catch {}
@@ -1294,12 +1308,153 @@ export default class ChangesReview extends View {
     return payload;
   }
 
-  scheduleRenderRefresh(cx) {
-    if (this.isViewerMode() || this.renderRefreshTask || !cx?.timer) return;
+  getLiveAgentActivitySig() {
+    const agent = this.findActiveAgent();
+    if (!agent?.address) return "";
+    const termEntry = (terminals() || []).find((tm) => tm.address === agent.address) || null;
+    return buildAgentActivitySignature(agent, termEntry);
+  }
+
+  getMatchingBusInfo(bus, workspaceRoot, sessionTabId) {
+    if (!bus || typeof bus !== "object") return { matches: false, sig: "" };
+    const cmpWs = normCmpStr(workspaceRoot, this.isWindows);
+    const busWs = normCmpStr(bus.workspaceRoot, this.isWindows);
+    if (!cmpWs || !busWs || cmpWs !== busWs) return { matches: false, sig: "" };
+    if (bus.tabId && sessionTabId && bus.tabId !== sessionTabId) return { matches: false, sig: "" };
+    const sig = typeof bus.sig === "string" && bus.sig ? bus.sig : "";
+    return { matches: true, sig };
+  }
+
+  saveContextStateSnapshot(ctxKey = this.context) {
+    if (!ctxKey || !this.hasLoadedOnce || this.error) return;
+    const watchTargets = Array.isArray(this.lastWatchTargets) ? [...this.lastWatchTargets] : [];
+    const watchedRootSet = new Set();
+    for (const s of watchTargets) {
+      const cmp = normCmpStr(s?.root, this.isWindows);
+      if (cmp) watchedRootSet.add(cmp);
+      const cmpGit = normCmpStr(s?.worktreeGitDir, this.isWindows);
+      if (cmpGit) watchedRootSet.add(cmpGit);
+    }
+    const existing = this.contextStateCache?.get(ctxKey);
+    const liveSig = this.lastObservedAgentSig || this.getLiveAgentActivitySig();
+    setBoundedCacheEntry(this.contextStateCache, ctxKey, {
+      context: ctxKey,
+      workspaceRoot: this.workspaceRoot || "",
+      root: this.root || "",
+      on: this.on || null,
+      services: Array.isArray(this.services) ? [...this.services] : [],
+      allSessionFiles: Array.isArray(this.allSessionFiles) ? [...this.allSessionFiles] : [],
+      files: Array.isArray(this.files) ? [...this.files] : [],
+      open: this.open || null,
+      message: this.message || "",
+      panelNote: this.panelNote || null,
+      limited: Boolean(this.limited),
+      closed: Boolean(this.closed),
+      workspaceWorktreeMainRoot: this.workspaceWorktreeMainRoot || "",
+      workspaceWorktrees: Array.isArray(this.workspaceWorktrees) ? [...this.workspaceWorktrees] : [],
+      activeWorkspaceWorktree: this.activeWorkspaceWorktree ? { ...this.activeWorkspaceWorktree } : null,
+      activeSessionWorktrees: Array.isArray(this.activeSessionWorktrees) ? [...this.activeSessionWorktrees] : [],
+      workspaceIsDirectWorktree: Boolean(this.workspaceIsDirectWorktree),
+      localReviewedFiles: new Set(this.localReviewedFiles || []),
+      localReviewedMeta: { ...(this.localReviewedMeta || {}) },
+      showAllWorkingChanges: Boolean(this.showAllWorkingChanges),
+      hiddenPreExistingCount: Number(this.hiddenPreExistingCount) || 0,
+      lastCandidateRoots: Array.isArray(this.lastCandidateRoots) ? [...this.lastCandidateRoots] : [],
+      lastPrimaryBranch: this.lastPrimaryBranch || "",
+      lastRefreshSummarySig: this.lastRefreshSummarySig || "",
+      lastTranscriptScan: this.lastTranscriptScan
+        ? { ...this.lastTranscriptScan }
+        : { ts: 0, sig: "", text: "", editedPaths: [], worktreeAddTargets: [] },
+      lastObservedAgentSig: liveSig,
+      lastConsumedBusSig: this.lastConsumedBusSig || "",
+      watchTargets,
+      watchedRootSet,
+      dirty: Boolean(existing?.dirty && ctxKey !== this.context),
+      savedAt: Date.now(),
+    }, 16);
+  }
+
+  restoreContextStateSnapshot(cached) {
+    if (!cached || !cached.context) return false;
+    this.context = cached.context;
+    this.workspaceRoot = cached.workspaceRoot || "";
+    this.root = cached.root || cached.workspaceRoot || "";
+    this.on = cached.on || null;
+    this.isWindows = !this.on && this.hostIsWindows;
+    this.services = Array.isArray(cached.services) ? [...cached.services] : [];
+    this.allSessionFiles = Array.isArray(cached.allSessionFiles) ? [...cached.allSessionFiles] : [];
+    this.files = Array.isArray(cached.files) ? [...cached.files] : [];
+    this.open = cached.open || null;
+    this.message = cached.message || "";
+    this.panelNote = cached.panelNote || null;
+    this.error = null;
+    this.limited = Boolean(cached.limited);
+    this.closed = Boolean(cached.closed);
+    this.workspaceWorktreeMainRoot = cached.workspaceWorktreeMainRoot || "";
+    this.workspaceWorktrees = Array.isArray(cached.workspaceWorktrees) ? [...cached.workspaceWorktrees] : [];
+    this.activeWorkspaceWorktree = cached.activeWorkspaceWorktree ? { ...cached.activeWorkspaceWorktree } : null;
+    this.activeSessionWorktrees = Array.isArray(cached.activeSessionWorktrees) ? [...cached.activeSessionWorktrees] : [];
+    this.workspaceIsDirectWorktree = Boolean(cached.workspaceIsDirectWorktree);
+    this.worktreePickerOpen = false;
+    this.localReviewedFiles = new Set(cached.localReviewedFiles || []);
+    this.localReviewedMeta = { ...(cached.localReviewedMeta || {}) };
+    this.showAllWorkingChanges = Boolean(cached.showAllWorkingChanges);
+    this.hiddenPreExistingCount = Number(cached.hiddenPreExistingCount) || 0;
+    this.lastCandidateRoots = Array.isArray(cached.lastCandidateRoots) ? [...cached.lastCandidateRoots] : [];
+    this.lastPrimaryBranch = cached.lastPrimaryBranch || "";
+    this.lastRefreshSummarySig = cached.lastRefreshSummarySig || "";
+    this.lastTranscriptScan = cached.lastTranscriptScan
+      ? { ...cached.lastTranscriptScan }
+      : { ts: 0, sig: "", text: "", editedPaths: [], worktreeAddTargets: [] };
+    this.lastObservedAgentSig = cached.lastObservedAgentSig || "";
+    this.lastConsumedBusSig = cached.lastConsumedBusSig || "";
+    this.lastWatchTargets = Array.isArray(cached.watchTargets) ? [...cached.watchTargets] : [];
+    this.hasLoadedOnce = true;
+    this.needsRefreshOnShow = false;
+    this.loading = false;
+    this.refreshPhase = "";
+    this.pendingRefresh = false;
+    this.pendingRefreshForce = false;
+    this.pendingRefreshSignals = false;
+    this.watchDebounceRefreshSignals = false;
+    this.lastTimeoutAt = 0;
+    this.consecutiveTimeouts = 0;
+    return true;
+  }
+
+  scheduleContextActivated(cx, { targetContext, watchTargets = [], message = "", shouldRefresh = false, refreshSignals = false } = {}) {
+    if (this.isViewerMode() || !cx?.timer) return;
+    if (this.contextSwitchTask) {
+      try { this.contextSwitchTask.cancel(); } catch {}
+      this.contextSwitchTask = null;
+    }
+    this.contextSwitchTask = cx.timer.after(0, (timerCx) => {
+      this.contextSwitchTask = null;
+      if (this._viewerClosed || key() !== targetContext) return;
+      if (this.input && this.input.value() !== message) {
+        this.input.set_value(message);
+      }
+      if (Array.isArray(watchTargets) && watchTargets.length > 0) {
+        this.watch(watchTargets, timerCx);
+      } else {
+        this.stopAllWatchers();
+      }
+      if (shouldRefresh && isChangesVisible()) {
+        this.refresh(timerCx, { refreshSignals });
+      }
+    });
+  }
+
+  scheduleRenderRefresh(cx, opts = null) {
+    if (this.isViewerMode() || !cx?.timer) return;
+    if (opts?.refreshSignals) this.renderRefreshSignals = true;
+    if (this.renderRefreshTask) return;
     this.renderRefreshTask = cx.timer.after(0, (cx) => {
       this.renderRefreshTask = null;
+      const refreshSignals = Boolean(this.renderRefreshSignals);
+      this.renderRefreshSignals = false;
       if (isChangesVisible()) {
-        this.refresh(cx);
+        this.refresh(cx, refreshSignals ? { refreshSignals: true } : {});
       }
     });
   }
@@ -1972,6 +2127,14 @@ export default class ChangesReview extends View {
               ? isRelevantWorktreeGitDirChange(changed, rawRoot)
               : hasRelevantWatchChange(changed, rawRoot);
             if (!relevant) continue;
+            const cmpChangedRoot = normCmpStr(normRoot, this.isWindows);
+            if (cmpChangedRoot && this.contextStateCache?.size > 0) {
+              for (const cachedEntry of this.contextStateCache.values()) {
+                if (cachedEntry?.watchedRootSet?.has(cmpChangedRoot)) {
+                  cachedEntry.dirty = true;
+                }
+              }
+            }
             if (!isChangesVisible()) {
               this.needsRefreshOnShow = true;
               continue;
@@ -2068,67 +2231,103 @@ export default class ChangesReview extends View {
 
   refresh(cx, opts = {}) {
     if (this.isViewerMode() || this.busy) return;
-    if (this.loading) {
+    const loc = location(), context = key();
+    const contextChanged = context !== this.context;
+    if (this.loading && !contextChanged) {
       this.pendingRefresh = true;
       if (opts?.force) this.pendingRefreshForce = true;
       if (opts?.refreshSignals) this.pendingRefreshSignals = true;
       return;
+    }
+    if (this.loading && contextChanged) {
+      // Cancel stale in-flight refresh from the previous agent tab immediately.
+      this.refreshGen += 1;
+      this.loading = false;
+      this.refreshPhase = "";
     }
     this.pendingRefresh = false;
     this.pendingRefreshForce = false;
     const queuedRefreshSignals = Boolean(this.pendingRefreshSignals);
     this.pendingRefreshSignals = false;
     this.recordActiveTerminalTabNow();
-    const loc = location(), context = key();
     const workspaceRoot = loc.cwd;
     const on = loc.on;
     const force = Boolean(opts?.force);
     const refreshSignals = Boolean(force || opts?.refreshSignals || queuedRefreshSignals);
 
-    const contextChanged = context !== this.context;
     if (contextChanged) {
-      this.context = context;
-      this.workspaceRoot = workspaceRoot;
-      this.root = workspaceRoot;
-      this.on = on;
-      this.services = [];
-      this.allSessionFiles = [];
-      this.files = [];
-      this.open = null;
-      this.message = "";
-      this.input.set_value("");
-      this.error = null;
-      this.panelNote = null;
-      this.stopAllWatchers();
-      this.baseRefCache.clear();
-      this.cleanSnapshotCache.clear();
-      this.workspaceWorktreeMainRoot = "";
-      this.workspaceWorktrees = [];
-      this.activeWorkspaceWorktree = null;
-      this.activeSessionWorktrees = [];
-      this.workspaceIsDirectWorktree = false;
-      this.worktreePickerOpen = false;
-      this.lastTimeoutAt = 0;
-      this.consecutiveTimeouts = 0;
-      this.lastTranscriptScan = { ts: 0, sig: "", text: "", editedPaths: [], worktreeAddTargets: [] };
-      this.lastObservedAgentSig = "";
-      this.lastConsumedBusTs = 0;
-      this.lastConsumedBusSig = "";
-      this.hasLoadedOnce = false;
-      this.needsRefreshOnShow = false;
-      this.pendingRefresh = false;
-      this.pendingRefreshForce = false;
-      this.pendingRefreshSignals = false;
-      this.watchDebounceRefreshSignals = false;
-      this.closed = false;
-      this.limited = false;
-      this.localReviewedFiles.clear();
-      this.localReviewedMeta = {};
-      this.showAllWorkingChanges = false;
-      this.hiddenPreExistingCount = 0;
-      this.lastCandidateRoots = [];
-      this.lastPrimaryBranch = "";
-      this.lastRefreshSummarySig = "";
+      if (this.context && this.hasLoadedOnce && !this.error) {
+        this.saveContextStateSnapshot(this.context);
+      }
+      const cachedNext = !force ? this.contextStateCache?.get(context) : null;
+      if (cachedNext) {
+        this.restoreContextStateSnapshot(cachedNext);
+        if (this.input && this.input.value() !== this.message) {
+          this.input.set_value(this.message);
+        }
+        const liveAgentSig = this.getLiveAgentActivitySig();
+        const { sessionTabId: nextTabId } = getActiveSpaceAndTab();
+        const busNow = safeShared("foundry.services", null);
+        const busInfo = this.getMatchingBusInfo(busNow, workspaceRoot, nextTabId);
+        const decision = shouldRefreshReviewOnContextSwitch({
+          hasCachedSnapshot: true,
+          cachedDirty: Boolean(cachedNext.dirty),
+          prevAgentSig: cachedNext.lastObservedAgentSig,
+          nextAgentSig: liveAgentSig,
+          busMatchesContext: busInfo.matches,
+          prevBusSig: cachedNext.lastConsumedBusSig,
+          nextBusSig: busInfo.sig,
+          force,
+        });
+        if (!decision.shouldRefresh) {
+          this.watch(this.lastWatchTargets, cx);
+          cx?.notify();
+          return;
+        }
+        cachedNext.dirty = false;
+      } else {
+        this.context = context;
+        this.workspaceRoot = workspaceRoot;
+        this.root = workspaceRoot;
+        this.on = on;
+        this.services = [];
+        this.allSessionFiles = [];
+        this.files = [];
+        this.open = null;
+        this.message = "";
+        this.input.set_value("");
+        this.error = null;
+        this.panelNote = null;
+        this.stopAllWatchers();
+        this.lastWatchTargets = [];
+        this.workspaceWorktreeMainRoot = "";
+        this.workspaceWorktrees = [];
+        this.activeWorkspaceWorktree = null;
+        this.activeSessionWorktrees = [];
+        this.workspaceIsDirectWorktree = false;
+        this.worktreePickerOpen = false;
+        this.lastTimeoutAt = 0;
+        this.consecutiveTimeouts = 0;
+        this.lastTranscriptScan = { ts: 0, sig: "", text: "", editedPaths: [], worktreeAddTargets: [] };
+        this.lastObservedAgentSig = "";
+        this.lastConsumedBusTs = 0;
+        this.lastConsumedBusSig = "";
+        this.hasLoadedOnce = false;
+        this.needsRefreshOnShow = false;
+        this.pendingRefresh = false;
+        this.pendingRefreshForce = false;
+        this.pendingRefreshSignals = false;
+        this.watchDebounceRefreshSignals = false;
+        this.closed = false;
+        this.limited = false;
+        this.localReviewedFiles.clear();
+        this.localReviewedMeta = {};
+        this.showAllWorkingChanges = false;
+        this.hiddenPreExistingCount = 0;
+        this.lastCandidateRoots = [];
+        this.lastPrimaryBranch = "";
+        this.lastRefreshSummarySig = "";
+      }
     }
 
     this.isWindows = !on && this.hostIsWindows;
@@ -2143,11 +2342,10 @@ export default class ChangesReview extends View {
     const normWs = normPathStr(workspaceRoot);
     const cmpWs = normCmpStr(workspaceRoot, this.isWindows);
     const bus = !force ? safeShared("foundry.services", null) : null;
-    if (typeof bus?.ts === "number") {
-      this.lastConsumedBusTs = bus.ts;
-      this.lastConsumedBusSig = bus.sig || String(bus.ts);
-    } else if (bus?.sig) {
-      this.lastConsumedBusSig = bus.sig;
+    const matchingBus = this.getMatchingBusInfo(bus, workspaceRoot, sessionTabId);
+    if (matchingBus.matches) {
+      if (typeof bus?.ts === "number") this.lastConsumedBusTs = bus.ts;
+      if (matchingBus.sig) this.lastConsumedBusSig = matchingBus.sig;
     }
 
     // Prevent zombie refresh pile-up on automatic triggers while a prior timed-out refresh is
@@ -3575,6 +3773,7 @@ export default class ChangesReview extends View {
           }
         }
         if (isStale()) return;
+        this.lastWatchTargets = watchTargets;
         this.watch(watchTargets, cx);
 
         this.limited = this.files.length > 1000;
@@ -3653,6 +3852,13 @@ export default class ChangesReview extends View {
               run("tab.rename", { id: revTab.tabId, name: formatReviewTabTitle(openFile) });
             }
           }
+        }
+        const liveSigAfterRefresh = this.getLiveAgentActivitySig();
+        if (liveSigAfterRefresh) this.lastObservedAgentSig = liveSigAfterRefresh;
+        if (!this.error && key() === context) {
+          this.saveContextStateSnapshot(context);
+          const savedEntry = this.contextStateCache?.get(context);
+          if (savedEntry) savedEntry.dirty = false;
         }
       } catch (e) {
         if (gen !== this.refreshGen) return;
@@ -5486,18 +5692,98 @@ export default class ChangesReview extends View {
 
   renderPanel(cx) {
     const visible = isChangesVisible();
+    const nextContext = key();
+    const loc = location();
+    const { sessionTabId: curSessionTabId } = getActiveSpaceAndTab();
     const bus = safeShared("foundry.services", null);
-    const busTs = typeof bus?.ts === "number" ? bus.ts : 0;
-    const busSig = bus?.sig || (busTs > 0 ? String(busTs) : "");
-    const busChanged = Boolean(busSig && busSig !== this.lastConsumedBusSig);
-    if (busTs > 0) this.lastConsumedBusTs = busTs;
+    const busInfo = this.getMatchingBusInfo(bus, loc.cwd, curSessionTabId);
+    const liveAgentSig = this.getLiveAgentActivitySig();
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
-    if (visible && (key() !== this.context || becameVisible || this.needsRefreshOnShow || !this.hasLoadedOnce || busChanged)) {
-      this.needsRefreshOnShow = false;
-      this.scheduleRenderRefresh(cx);
-    } else if (!visible && busChanged) {
+
+    if (nextContext !== this.context) {
+      if (this.context && this.hasLoadedOnce && !this.error) {
+        this.saveContextStateSnapshot(this.context);
+      }
+      if (this.loading) {
+        this.refreshGen += 1;
+        this.loading = false;
+        this.refreshPhase = "";
+      }
+      const cached = this.contextStateCache?.get(nextContext) || null;
+      if (cached) {
+        this.restoreContextStateSnapshot(cached);
+        const switchDecision = shouldRefreshReviewOnContextSwitch({
+          hasCachedSnapshot: true,
+          cachedDirty: Boolean(cached.dirty),
+          prevAgentSig: cached.lastObservedAgentSig,
+          nextAgentSig: liveAgentSig,
+          busMatchesContext: busInfo.matches,
+          prevBusSig: cached.lastConsumedBusSig,
+          nextBusSig: busInfo.sig,
+          force: false,
+        });
+        if (liveAgentSig) this.lastObservedAgentSig = liveAgentSig;
+        if (switchDecision.shouldRefresh) {
+          cached.dirty = false;
+        }
+        if (visible) {
+          this.needsContextActivation = false;
+          this.scheduleContextActivated(cx, {
+            targetContext: nextContext,
+            watchTargets: this.lastWatchTargets,
+            message: this.message,
+            shouldRefresh: switchDecision.shouldRefresh,
+            refreshSignals: switchDecision.refreshSignals,
+          });
+        } else {
+          this.needsContextActivation = true;
+          if (switchDecision.shouldRefresh) {
+            this.needsRefreshOnShow = true;
+          }
+        }
+      } else if (visible) {
+        this.needsContextActivation = false;
+        this.needsRefreshOnShow = false;
+        this.scheduleRenderRefresh(cx);
+      } else {
+        this.needsContextActivation = false;
+        this.needsRefreshOnShow = true;
+      }
+    } else if (visible) {
+      const showDecision = shouldRefreshReviewOnShow({
+        hasLoadedOnce: this.hasLoadedOnce,
+        hasError: Boolean(this.error),
+        needsRefreshOnShow: this.needsRefreshOnShow,
+        prevAgentSig: this.lastObservedAgentSig,
+        nextAgentSig: liveAgentSig,
+        busMatchesContext: busInfo.matches,
+        prevBusSig: this.lastConsumedBusSig,
+        nextBusSig: busInfo.sig,
+      });
+      if (liveAgentSig) this.lastObservedAgentSig = liveAgentSig;
+      if (this.needsContextActivation) {
+        this.needsContextActivation = false;
+        this.needsRefreshOnShow = false;
+        this.scheduleContextActivated(cx, {
+          targetContext: nextContext,
+          watchTargets: this.lastWatchTargets,
+          message: this.message,
+          shouldRefresh: showDecision.shouldRefresh,
+          refreshSignals: showDecision.refreshSignals,
+        });
+      } else if (showDecision.shouldRefresh) {
+        this.needsRefreshOnShow = false;
+        if (showDecision.reason === "agent-activity") {
+          this.scheduleRefresh(cx, 300, { refreshSignals: true });
+        } else {
+          this.scheduleRenderRefresh(cx, { refreshSignals: showDecision.refreshSignals });
+        }
+      }
+    } else if (busInfo.matches && busInfo.sig && this.lastConsumedBusSig && busInfo.sig !== this.lastConsumedBusSig) {
       this.needsRefreshOnShow = true;
+      const curCached = this.contextStateCache?.get(this.context);
+      if (curCached) curCached.dirty = true;
     }
 
     // Zero per-frame allocations when the Changes sidebar panel is hidden.
@@ -5546,23 +5832,6 @@ export default class ChangesReview extends View {
     const sendEnabled = Boolean(sessionReviews.length > 0 && !this.sendingReview);
     const agent = this.findActiveAgent();
     const agentName = agent ? (agent.title || agent.app || agent.address) : null;
-    if (agent?.address) {
-      const termEntry = (terminals() || []).find((tm) => tm.address === agent.address);
-      const agentState = String(agent.status || termEntry?.status || "idle");
-      const agentTurn = Number(termEntry?.turn ?? agent.turn ?? 0);
-      const nextAgentSig = `${agent.address}|${agentState}|${agentTurn}`;
-      if (this.lastObservedAgentSig && this.lastObservedAgentSig !== nextAgentSig) {
-        const [prevAddr, prevState, prevTurnStr] = this.lastObservedAgentSig.split("|");
-        const prevTurn = Number(prevTurnStr || 0);
-        if (
-          prevAddr === agent.address &&
-          ((prevState === "working" && agentState !== "working") || agentTurn > prevTurn)
-        ) {
-          this.scheduleRefresh(cx, 300, { refreshSignals: true });
-        }
-      }
-      this.lastObservedAgentSig = nextAgentSig;
-    }
     const highlightedOpenKey = (revTab && activeDiff && activeDiff.sourceTabId === ctx.sourceTabId)
       ? activeDiff.openFileKey
       : this.open;
