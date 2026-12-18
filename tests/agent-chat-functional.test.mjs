@@ -2236,12 +2236,13 @@ describe("AgentChat end-to-end functional flows", () => {
       view.onPollTick(cx);
       assert.equal(view.userScrolledUp, true, "zero layout metrics must never reset userScrolledUp");
 
-      // 6. Clicking `Latest` explicitly scrolls to bottom once, clears unread state, and re-centers window
+      // 6. Clicking `Latest` explicitly scrolls to bottom once, clears unread state, and re-engages bottom-follow
       view.scrollHandle.viewport_size = () => ({ width: 800, height: 600 });
       view.scrollHandle.content_size = () => ({ width: 800, height: 2400 });
       fakeOffY = -1800; // now at bottom edge
       latestBtn._handlers.click({ stop_propagation() {} }, cx);
-      assert.ok(view.scrollHandle._scrolledTo.length > scrolledBeforeStream, "clicking Latest must scroll to bottom");
+      const afterLatestClicks = view.scrollHandle._scrolledTo.length;
+      assert.ok(afterLatestClicks > scrolledBeforeStream, "clicking Latest must scroll to bottom");
       assert.equal(view.userScrolledUp, false);
       assert.equal(view.hasUnreadBelow, false);
       const treeAtBottom = view.render(cx);
@@ -2250,6 +2251,41 @@ describe("AgentChat end-to-end functional flows", () => {
         null,
         "Latest button must hide once user is at the bottom",
       );
+
+      // 7. While user IS at the very bottom, new streamed text MUST auto-scroll (push old text upward)
+      view.autoScrollUntil = 0; // expire initial Latest window so decision relies purely on nearBottom === true
+      const moreLinesAtBottom = [
+        ...extraLines,
+        mkAssistant("a-6", "Párrafo 6 generado mientras el usuario está totalmente abajo."),
+      ];
+      await fs.writeFile(sessionPath, moreLinesAtBottom.join("\n") + "\n");
+      await view.refreshTranscript(cx);
+      await cx.flush();
+      assert.ok(
+        view.scrollHandle._scrolledTo.length > afterLatestClicks,
+        "streaming output while at the very bottom MUST auto-scroll to push older text upward",
+      );
+      assert.equal(view.hasUnreadBelow, false);
+
+      // 8. As soon as user scrolls up slightly off bottom, next streamed output stays anchored (0 auto-scrolls)
+      view.autoScrollUntil = 0;
+      view.scrollFollowUpTask = null;
+      fakeOffY = -1500; // 300px above bottom
+      const scrolledBeforeDetach = view.scrollHandle._scrolledTo.length;
+      const moreLinesAfterScrollUp = [
+        ...moreLinesAtBottom,
+        mkAssistant("a-7", "Párrafo 7 no debe mover la vista si el usuario subió."),
+      ];
+      await fs.writeFile(sessionPath, moreLinesAfterScrollUp.join("\n") + "\n");
+      await view.refreshTranscript(cx);
+      await cx.flush();
+      assert.equal(
+        view.scrollHandle._scrolledTo.length,
+        scrolledBeforeDetach,
+        "streaming after scrolling above bottom must NOT auto-scroll",
+      );
+      assert.equal(view.userScrolledUp, true);
+      assert.equal(view.hasUnreadBelow, true);
 
       view.close();
     } finally {

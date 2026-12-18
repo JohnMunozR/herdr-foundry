@@ -699,11 +699,12 @@ export default class AgentChat extends View {
       this.workingPulse = (this.workingPulse + 1) % 3;
     }
     const nearBottom = this.checkNearBottom();
+    const isAutoScrolling = Boolean(this.pendingScrollToBottom || this.scrollFollowUpTask);
     if (nearBottom === true && (this.userScrolledUp || this.hasUnreadBelow) && Date.now() - (this.lastWheelUpAt || 0) > 250) {
       this.userScrolledUp = false;
       this.hasUnreadBelow = false;
       cx.notify();
-    } else if (nearBottom === false && !this.userScrolledUp) {
+    } else if (nearBottom === false && !this.userScrolledUp && !isAutoScrolling) {
       this.autoScrollUntil = 0;
       this.pendingScrollToBottom = false;
       this.userScrolledUp = true;
@@ -1201,13 +1202,25 @@ export default class AgentChat extends View {
         }
         const reconciledChanged = this.reconcileActivePendingMessages(chatKey, raw);
         if (rawChanged || reconciledChanged) {
+          const nearBottom = this.checkNearBottom();
+          const isAutoScrollActive = Boolean(this.pendingScrollToBottom || this.scrollFollowUpTask);
           this.rebuildVisibleRows();
           this.refreshGate.markVisibleSynced();
-          if (shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: this.hasCompletedInitialScroll }) && !this.userScrolledUp) {
+          if (
+            shouldAutoScrollOnTranscriptUpdate({
+              hasCompletedInitialScroll: this.hasCompletedInitialScroll,
+              userScrolledUp: this.userScrolledUp,
+              nearBottom,
+            })
+          ) {
             this.pendingScrollToBottom = true;
-          } else if (rawChanged && this.checkNearBottom() !== true) {
-            this.autoScrollUntil = 0;
-            this.hasUnreadBelow = true;
+            this.hasUnreadBelow = false;
+          } else if (rawChanged) {
+            if (!isAutoScrollActive) {
+              this.autoScrollUntil = 0;
+              if (nearBottom === false) this.userScrolledUp = true;
+            }
+            if (nearBottom !== true) this.hasUnreadBelow = true;
           }
           needsRender = true;
         }
@@ -1525,12 +1538,26 @@ export default class AgentChat extends View {
       if (nextLast?.kind === "assistant") {
         this.awaitingReplyUntil = 0;
       }
-      if (shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: this.hasCompletedInitialScroll }) && !this.userScrolledUp) {
+      const nearBottom = this.checkNearBottom();
+      const isAutoScrollActive = Boolean(this.pendingScrollToBottom || this.scrollFollowUpTask);
+      if (
+        shouldAutoScrollOnTranscriptUpdate({
+          hasCompletedInitialScroll: this.hasCompletedInitialScroll,
+          userScrolledUp: this.userScrolledUp,
+          nearBottom,
+        })
+      ) {
         this.pendingScrollToBottom = true;
+        this.hasUnreadBelow = false;
       } else {
-        // Keep the user's reading viewport anchored while the agent streams new output.
-        this.autoScrollUntil = 0;
-        if (this.checkNearBottom() !== true) {
+        // Keep the user's reading viewport anchored when they are not at the bottom.
+        if (!isAutoScrollActive) {
+          this.autoScrollUntil = 0;
+          if (nearBottom === false) {
+            this.userScrolledUp = true;
+          }
+        }
+        if (nearBottom !== true) {
           this.hasUnreadBelow = true;
         }
       }
@@ -1660,6 +1687,7 @@ export default class AgentChat extends View {
           } catch {}
           c.notify();
         }
+        this.autoScrollUntil = 0;
       });
     }
   }
@@ -1879,9 +1907,13 @@ export default class AgentChat extends View {
       pending.length > 0 || extras.length > 0
         ? [...allBase, ...pending, ...extras]
         : allBase;
+    const preserveTopAnchor = Boolean(
+      this.hasCompletedInitialScroll &&
+      (this.userScrolledUp || this.checkNearBottom() === false),
+    );
     const sliceStart = computeStableVisibleWindowStart(all.length, this.visibleLimit, {
       prevSliceStart: this.lastSliceStart,
-      preserveTopAnchor: this.hasCompletedInitialScroll,
+      preserveTopAnchor,
     });
     this.lastSliceStart = all.length > 0 ? sliceStart : null;
     this.visibleRows = sliceStart > 0 ? all.slice(sliceStart) : all;

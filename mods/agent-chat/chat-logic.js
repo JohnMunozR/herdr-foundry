@@ -3732,15 +3732,23 @@ export function computeStableVisibleWindowStart(
 }
 
 /**
- * Decide whether an incoming transcript update should force-scroll to bottom.
- * Only initial chat load or explicit user actions (chat switch, send message, clicking
- * `Latest`) auto-scroll; ongoing streaming updates keep the user's current reading view anchored.
+ * Decide whether an incoming transcript update should scroll to the bottom.
+ * - Initial chat load and explicit requests (send message, clicking `Latest`) always scroll.
+ * - During ongoing streaming: follows the bottom ONLY when the user is at the very bottom
+ *   (`!userScrolledUp && nearBottom === true`), so new text pushes older text upward naturally.
+ * - Whenever the user is scrolled up reading (`userScrolledUp` or `nearBottom !== true`),
+ *   returns false so their reading viewport stays strictly anchored.
  */
 export function shouldAutoScrollOnTranscriptUpdate({
   hasCompletedInitialScroll = false,
   isExplicitScrollRequest = false,
+  userScrolledUp = false,
+  nearBottom = null,
 } = {}) {
-  return Boolean(isExplicitScrollRequest || !hasCompletedInitialScroll);
+  if (isExplicitScrollRequest) return true;
+  if (!hasCompletedInitialScroll) return !userScrolledUp;
+  if (userScrolledUp) return false;
+  return nearBottom === true;
 }
 
 /**

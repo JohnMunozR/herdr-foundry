@@ -2549,10 +2549,14 @@ test("reading-first scroll anchoring helpers handle GPUI negative offsets, zero 
   assert.equal(computeStableVisibleWindowStart(75, 60, { prevSliceStart: 10, preserveTopAnchor: false }), 15);
   assert.equal(computeStableVisibleWindowStart(50, 60, { prevSliceStart: 10, preserveTopAnchor: true }), 0);
 
-  // 3. Ongoing streaming updates must NOT force auto-scroll once initial load completed
+  // 3. Streaming auto-scroll follows ONLY when at the very bottom; stays anchored whenever scrolled up
   assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: false }), true);
-  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true }), false);
-  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true, isExplicitScrollRequest: true }), true);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: false, userScrolledUp: true }), false);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true, nearBottom: true, userScrolledUp: false }), true);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true, nearBottom: false, userScrolledUp: false }), false);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true, nearBottom: true, userScrolledUp: true }), false);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true, nearBottom: null, userScrolledUp: false }), false);
+  assert.equal(shouldAutoScrollOnTranscriptUpdate({ hasCompletedInitialScroll: true, isExplicitScrollRequest: true, userScrolledUp: true }), true);
 
   // 4. Floating Latest pill visibility
   assert.equal(shouldShowJumpToLatest({ visibleRowCount: 0, userScrolledUp: true }), false);
