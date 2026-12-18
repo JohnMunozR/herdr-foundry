@@ -61,18 +61,25 @@ import {
   mergeModelCatalog,
   normalizeAttachedPaths,
   parseAgyModelsOutput,
+  parseAgyUsageJson,
   parseAgyUsageOutput,
   parseChatMarkdownBlocks,
   parseClaudeAdditionalModels,
   parseClaudeModelCatalog,
+  parseClaudeUsageOutput,
   parseInlineMarkdown,
   parseClipboardFileUris,
   parseCodexModelsCache,
+  parseCodexUsageOutput,
   parseNonNegativeInt,
   parseOpenCodeModelsOutput,
   parseModCommandName,
   parsePiModelsOutput,
+  parseProviderQuotaOutput,
   parseTomlStringValue,
+  formatQuotaResetLabel,
+  computeQuotaSeverity,
+  groupQuotaBuckets,
   planSeenLabelUpdate,
   reconcileOptimisticMessages,
   removeAttachedPath,
@@ -2611,4 +2618,126 @@ test("queued message store and helpers isolate per chat, enforce FIFO/caps, and 
   assert.equal(store.count("tb-c::t3"), 1);
   store.clearAll();
   assert.equal(store.chatKeys().length, 0);
+});
+
+test("multi-provider subscription quota parsers adapt transparently to Claude (including Fable), Antigravity, and Codex", () => {
+  const nowMs = Date.parse("2026-12-18T15:10:00Z");
+
+  // 1. Antigravity `agy usage --json` (grouped models + fractional remaining + ISO reset times)
+  const agyJson = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+            buckets: [
+              { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.335, reset_time: "2026-12-21T14:56:41Z" },
+              { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.904, reset_time: "2026-12-18T19:17:49Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+            buckets: [
+              { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1 },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const agyParsed = parseAgyUsageJson(agyJson, nowMs);
+  assert.equal(agyParsed.provider, "agy");
+  assert.equal(agyParsed.buckets.length, 3);
+  assert.equal(agyParsed.buckets[0].group, "Gemini Models");
+  assert.equal(agyParsed.buckets[0].groupHint, "Gemini 4 Neon, Gemini 4 Carbon");
+  assert.equal(agyParsed.buckets[0].label, "Weekly limit");
+  assert.equal(agyParsed.buckets[0].remainingPct, 34);
+  assert.equal(agyParsed.buckets[0].usedPct, 66);
+  assert.equal(agyParsed.buckets[0].resetLabel, "in 2d 23h");
+  assert.equal(agyParsed.buckets[1].label, "5-hour limit");
+  assert.equal(agyParsed.buckets[1].usedPct, 10);
+  assert.equal(agyParsed.buckets[1].resetLabel, "in 4h 8m");
+  assert.equal(agyParsed.buckets[2].group, "Claude and GPT models");
+  assert.equal(agyParsed.buckets[2].usedPct, 0);
+  const agyGrouped = groupQuotaBuckets(agyParsed.buckets);
+  assert.equal(agyGrouped.length, 2);
+  assert.equal(agyGrouped[0].buckets.length, 2);
+
+  // 2. Claude Code single-line `-p "/usage"` including Fable & Extra usage (must ignore diagnostic section below)
+  const claudeSingle = [
+    "You are currently using your Claude Max subscription to power your Claude Code usage",
+    "Current session: 23% used · resets Dec 18 at 5pm (America/Bogota)",
+    "Current week (all models): 45% used · resets Dec 22 at 10am (America/Bogota)",
+    "Current week (Fable): 88% used · resets Dec 22 at 10am (America/Bogota)",
+    "Extra usage: $4.20 / $50.00 spent · resets Jan 1",
+    "",
+    "What's contributing to your usage?",
+    "92% Code review skill",
+  ].join("\n");
+  const claudeParsed = parseClaudeUsageOutput(claudeSingle, nowMs);
+  assert.equal(claudeParsed.provider, "claude");
+  assert.equal(claudeParsed.planLabel, "Max");
+  assert.equal(claudeParsed.isApiBilling, false);
+  assert.equal(claudeParsed.buckets.length, 4, "must capture all 4 quota buckets and stop before local contributors");
+  assert.equal(claudeParsed.buckets[0].label, "Current session");
+  assert.equal(claudeParsed.buckets[0].usedPct, 23);
+  assert.equal(claudeParsed.buckets[0].remainingPct, 77);
+  assert.equal(claudeParsed.buckets[0].resetLabel, "Dec 18 at 5pm (America/Bogota)");
+  assert.equal(claudeParsed.buckets[2].label, "Current week (Fable)");
+  assert.equal(claudeParsed.buckets[2].usedPct, 88);
+  assert.equal(claudeParsed.buckets[3].label, "Extra usage");
+  assert.equal(claudeParsed.buckets[3].spentText, "$4.20 / $50.00");
+  assert.equal(claudeParsed.buckets[3].usedPct, 8);
+  assert.deepEqual(computeQuotaSeverity(claudeParsed.buckets), { maxUsedPct: 88, tone: "critical" });
+
+  // 3. Claude Code interactive multi-line TUI `/usage` panel with block bars
+  const claudeTui = [
+    "Current session",
+    "██████████░░░░░░░░░░ 52% used",
+    "Resets 5pm (America/Bogota)",
+    "",
+    "Current week (Fable)",
+    "██░░░░░░░░░░░░░░░░░░ 12% used",
+    "Resets Dec 22, 10am (America/Bogota)",
+  ].join("\n");
+  const claudeTuiParsed = parseClaudeUsageOutput(claudeTui, nowMs);
+  assert.equal(claudeTuiParsed.buckets.length, 2);
+  assert.equal(claudeTuiParsed.buckets[0].usedPct, 52);
+  assert.equal(claudeTuiParsed.buckets[0].resetLabel, "5pm (America/Bogota)");
+  assert.equal(claudeTuiParsed.buckets[1].label, "Current week (Fable)");
+  assert.equal(claudeTuiParsed.buckets[1].usedPct, 12);
+
+  // 4. Claude API pay-as-you-go fallback output
+  const claudeApi = "Estimated cost:        $0.0000\nTotal duration (API):  0s\nUsage: 0 input, 0 output";
+  const claudeApiParsed = parseClaudeUsageOutput(claudeApi, nowMs);
+  assert.equal(claudeApiParsed.isApiBilling, true);
+  assert.equal(claudeApiParsed.planLabel, "API");
+  assert.equal(claudeApiParsed.buckets.length, 0);
+
+  // 5. Codex `/status` output
+  const codexStatus = [
+    "Codex Status (Plan: Plus)",
+    "5-Hour Window:",
+    "  Remaining: 45% (Tokens consumed: 55%)",
+    "  Resets in: 2h 14m (at 17:30 UTC)",
+    "Weekly Limit:",
+    "  Remaining: 82% (Tokens consumed: 18%)",
+    "  Resets in: 3 days, 14 hours",
+  ].join("\n");
+  const codexParsed = parseCodexUsageOutput(codexStatus, nowMs);
+  assert.equal(codexParsed.planLabel, "Plus");
+  assert.equal(codexParsed.buckets.length, 2);
+  assert.equal(codexParsed.buckets[0].label, "5-hour window");
+  assert.equal(codexParsed.buckets[0].usedPct, 55);
+  assert.equal(codexParsed.buckets[1].label, "Weekly limit");
+  assert.equal(codexParsed.buckets[1].usedPct, 18);
+
+  // 6. Dispatcher and reset formatting edge cases
+  assert.equal(parseProviderQuotaOutput("agy", agyJson, nowMs).buckets.length, 3);
+  assert.equal(parseProviderQuotaOutput("claude", claudeSingle, nowMs).buckets.length, 4);
+  assert.equal(formatQuotaResetLabel("1970-01-01T00:00:00Z", nowMs), "");
 });

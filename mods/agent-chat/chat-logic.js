@@ -2288,6 +2288,381 @@ export function parseAgyUsageOutput(raw) {
   return out;
 }
 
+/**
+ * Format an ISO timestamp or human reset string into a compact relative/readable reset label.
+ */
+export function formatQuotaResetLabel(rawReset, nowMs = Date.now()) {
+  const clean = String(rawReset || "")
+    .replace(ANSI_ESCAPE_RE, "")
+    .trim()
+    .replace(/^resets?\s*(?:in\s+)?/i, "")
+    .replace(/^[·•\-–—\s]+/, "")
+    .trim();
+  if (!clean) return "";
+  if (clean.startsWith("1969-") || clean.startsWith("1970-01-01")) return "";
+
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(clean)) {
+    const targetMs = Date.parse(clean);
+    if (!Number.isFinite(targetMs)) return clean;
+    const diffMs = targetMs - Number(nowMs || Date.now());
+    if (diffMs <= 60_000) return "soon";
+    const totalMins = Math.round(diffMs / 60_000);
+    const days = Math.floor(totalMins / (60 * 24));
+    const hours = Math.floor((totalMins % (60 * 24)) / 60);
+    const mins = totalMins % 60;
+    if (days > 0) return hours > 0 ? `in ${days}d ${hours}h` : `in ${days}d`;
+    if (hours > 0) return mins > 0 ? `in ${hours}h ${mins}m` : `in ${hours}h`;
+    return `in ${mins}m`;
+  }
+  return clean;
+}
+
+function normalizeAgyWindowLabel(windowKey, bucketName) {
+  const key = String(windowKey || "").trim().toLowerCase();
+  if (key === "5h" || /five\s*hour|5\s*-?\s*hour/i.test(String(bucketName || ""))) return "5-hour limit";
+  if (key === "weekly" || /weekly/i.test(String(bucketName || ""))) return "Weekly limit";
+  const cleaned = String(bucketName || "")
+    .replace(/\bremaining\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned || "Quota";
+}
+
+function extractAgyGroupModelsHint(desc) {
+  const text = String(desc || "").trim();
+  if (!text) return "";
+  const m = /models\s+within\s+this\s+group:\s*(.+)$/i.exec(text);
+  return (m ? m[1] : text).trim();
+}
+
+/**
+ * Parse `agy usage --json` (or fallback plain-text `agy usage`) into the unified quota schema.
+ */
+export function parseAgyUsageJson(raw, nowMs = Date.now()) {
+  const text = String(raw || "").trim();
+  const base = {
+    provider: "agy",
+    providerLabel: "Antigravity",
+    planLabel: "Subscription",
+    isApiBilling: false,
+    note: "",
+    buckets: [],
+  };
+  if (!text) return base;
+
+  const jsonStart = text.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(text.slice(jsonStart));
+      const groups = parsed?.command?.data?.groups;
+      if (Array.isArray(groups) && groups.length > 0) {
+        const buckets = [];
+        for (const grp of groups) {
+          const groupName = String(grp?.name || "").trim();
+          const groupHint = extractAgyGroupModelsHint(grp?.description || "");
+          for (const b of Array.isArray(grp?.buckets) ? grp.buckets : []) {
+            const rawFrac = Number(b?.remaining_fraction);
+            if (!Number.isFinite(rawFrac)) continue;
+            const remainingPct = Math.max(0, Math.min(100, Math.round(rawFrac * 100)));
+            const usedPct = Math.max(0, Math.min(100, 100 - remainingPct));
+            buckets.push({
+              id: String(b?.id || `${groupName}:${b?.window || b?.name || buckets.length}`),
+              group: groupName,
+              groupHint,
+              label: normalizeAgyWindowLabel(b?.window, b?.name),
+              usedPct,
+              remainingPct,
+              resetLabel: formatQuotaResetLabel(b?.reset_time || "", nowMs),
+              spentText: "",
+            });
+          }
+        }
+        if (buckets.length > 0) {
+          return { ...base, buckets };
+        }
+      }
+    } catch {
+      // fall through to plain-text parser
+    }
+  }
+
+  const plainRows = parseAgyUsageOutput(text);
+  if (plainRows.length > 0) {
+    return {
+      ...base,
+      buckets: plainRows.map((r, idx) => ({
+        id: `agy-${idx}-${r.group}-${r.window}`,
+        group: r.group,
+        groupHint: "",
+        label: normalizeAgyWindowLabel("", r.window),
+        usedPct: Math.max(0, Math.min(100, 100 - r.remainingPct)),
+        remainingPct: r.remainingPct,
+        resetLabel: formatQuotaResetLabel(r.resetAt, nowMs),
+        spentText: "",
+      })),
+    };
+  }
+  return base;
+}
+
+const CLAUDE_QUOTA_STOP_RE = /^what(?:'s| is)\s+contributing\s+to\s+your\s+usage/i;
+const CLAUDE_QUOTA_HEADER_RE = /^(?:current\s+(?:session|week(?:\s*\([^)]+\))?|month(?:\s*\([^)]+\))?)|extra\s+usage|session\s+limit|weekly\s+limit(?:\s*\([^)]+\))?|(?:5|five)[- ]?hour\s+(?:limit|window)|opus|sonnet|haiku|fable)\b/i;
+
+/**
+ * Parse Claude Code `/usage` output (both single-line `claude -p "/usage"` and interactive
+ * multi-line TUI `/usage` panel with `███░░░` bars) into the unified quota schema.
+ * Dynamically captures any model-specific quota tier (e.g. Fable, Sonnet, Opus, Extra usage).
+ */
+export function parseClaudeUsageOutput(raw, nowMs = Date.now()) {
+  const clean = String(raw || "").replace(ANSI_ESCAPE_RE, "");
+  const lines = clean.split("\n").map((rawLine) => {
+    const afterCr = rawLine.includes("\r") ? rawLine.slice(rawLine.lastIndexOf("\r") + 1) : rawLine;
+    return afterCr.trim();
+  });
+
+  const buckets = [];
+  const seenLabels = new Set();
+  let planLabel = "";
+  let hasApiCostCue = false;
+
+  const pushBucket = (label, usedPct, resetRaw = "", spentText = "") => {
+    const normLabel = String(label || "").replace(/[:·]+$/, "").trim();
+    if (!normLabel) return;
+    const key = normLabel.toLowerCase();
+    if (seenLabels.has(key)) return;
+    seenLabels.add(key);
+    const clampedUsed = Math.max(0, Math.min(100, Math.round(Number(usedPct) || 0)));
+    buckets.push({
+      id: `claude-${buckets.length}-${key.replace(/[^a-z0-9]+/g, "-")}`,
+      group: "",
+      groupHint: "",
+      label: normLabel,
+      usedPct: clampedUsed,
+      remainingPct: Math.max(0, 100 - clampedUsed),
+      resetLabel: formatQuotaResetLabel(resetRaw, nowMs),
+      spentText: String(spentText || "").trim(),
+    });
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line) continue;
+    if (CLAUDE_QUOTA_STOP_RE.test(line)) break;
+
+    if (/^estimated\s+cost:/i.test(line) || /^total\s+duration\s*\(api\):/i.test(line)) {
+      hasApiCostCue = true;
+    }
+    const planMatch = /\bclaude\s+(max|pro|ultra|team|enterprise)\b/i.exec(line);
+    if (planMatch && !planLabel) {
+      planLabel = planMatch[1][0].toUpperCase() + planMatch[1].slice(1).toLowerCase();
+    }
+
+    // Format 1a: Single-line "<Label>: 23% used [· resets ...]" or "<Label>: 77% remaining [· resets ...]"
+    const singlePct = /^([^:]{2,64}):\s*(?:[█▓▒░━─╸■□▪▫▬=.\-]+\s*)?(\d{1,3})%\s*(used|consumed|spent|remaining|left)\b(.*)$/i.exec(line);
+    if (singlePct) {
+      const label = singlePct[1].trim();
+      const pct = Number(singlePct[2]);
+      const dir = singlePct[3].toLowerCase();
+      const tail = singlePct[4] || "";
+      const resetMatch = /resets?\s+(.+)$/i.exec(tail);
+      const usedPct = dir === "remaining" || dir === "left" ? 100 - pct : pct;
+      pushBucket(label, usedPct, resetMatch ? resetMatch[1] : "");
+      continue;
+    }
+
+    // Format 1b: Single-line spend quota "Extra usage: $4.20 / $50.00 spent [· resets Jan 1]"
+    const singleSpend = /^([^:]{2,64}):\s*\$(\d+(?:\.\d+)?)\s*\/\s*\$(\d+(?:\.\d+)?)(.*)$/i.exec(line);
+    if (singleSpend) {
+      const label = singleSpend[1].trim();
+      const spent = Number(singleSpend[2]);
+      const limit = Number(singleSpend[3]);
+      const tail = singleSpend[4] || "";
+      const resetMatch = /resets?\s+(.+)$/i.exec(tail);
+      const usedPct = limit > 0 ? Math.min(100, (spent / limit) * 100) : 0;
+      pushBucket(label, usedPct, resetMatch ? resetMatch[1] : "", `$${singleSpend[2]} / $${singleSpend[3]}`);
+      continue;
+    }
+
+    // Format 2: Multi-line interactive TUI `/usage` block:
+    //   Current week (Fable)
+    //   ██░░░░░░░░░░░░░░░░░░ 12% used
+    //   Resets Dec 22, 10am (America/Bogota)
+    if (CLAUDE_QUOTA_HEADER_RE.test(line) && !/%/.test(line)) {
+      let pctFound = null;
+      let spentText = "";
+      let resetRaw = "";
+      let consumed = 0;
+      for (let j = i + 1; j <= Math.min(lines.length - 1, i + 3); j += 1) {
+        const sub = lines[j];
+        if (!sub) continue;
+        if (CLAUDE_QUOTA_HEADER_RE.test(sub) && !/%/.test(sub) && !/^resets?\b/i.test(sub)) break;
+        if (pctFound === null) {
+          const barPct = /(?:^|\s)(\d{1,3})%\s*(used|consumed|spent|remaining|left)\b(.*)$/i.exec(sub);
+          if (barPct) {
+            const pVal = Number(barPct[1]);
+            const dir = barPct[2].toLowerCase();
+            pctFound = dir === "remaining" || dir === "left" ? 100 - pVal : pVal;
+            const inlineReset = /resets?\s+(.+)$/i.exec(barPct[3] || "");
+            if (inlineReset) resetRaw = inlineReset[1];
+            consumed = j - i;
+            continue;
+          }
+          const spendBar = /\$(\d+(?:\.\d+)?)\s*\/\s*\$(\d+(?:\.\d+)?)(.*)$/i.exec(sub);
+          if (spendBar) {
+            const spent = Number(spendBar[1]);
+            const limit = Number(spendBar[2]);
+            pctFound = limit > 0 ? Math.min(100, (spent / limit) * 100) : 0;
+            spentText = `$${spendBar[1]} / $${spendBar[2]}`;
+            const inlineReset = /resets?\s+(.+)$/i.exec(spendBar[3] || "");
+            if (inlineReset) resetRaw = inlineReset[1];
+            consumed = j - i;
+            continue;
+          }
+        }
+        const resetLine = /^resets?\s+(.+)$/i.exec(sub);
+        if (resetLine && !resetRaw) {
+          resetRaw = resetLine[1];
+          consumed = j - i;
+        }
+      }
+      if (pctFound !== null) {
+        pushBucket(line, pctFound, resetRaw, spentText);
+        i += consumed;
+      }
+    }
+  }
+
+  const isApiBilling = buckets.length === 0 && hasApiCostCue;
+  return {
+    provider: "claude",
+    providerLabel: "Claude",
+    planLabel: planLabel || (isApiBilling ? "API" : "Subscription"),
+    isApiBilling,
+    note: isApiBilling ? "API pay-as-you-go billing — no fixed subscription quota limits." : "",
+    buckets,
+  };
+}
+
+/**
+ * Parse Codex `/status` quota blocks (5-hour window, weekly limit, plan tier) into the unified quota schema.
+ */
+export function parseCodexUsageOutput(raw, nowMs = Date.now()) {
+  const clean = String(raw || "").replace(ANSI_ESCAPE_RE, "");
+  const lines = clean.split("\n").map((l) => l.trim());
+  let planLabel = "";
+  const buckets = [];
+  const seen = new Set();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line) continue;
+    const planM = /\bplan:\s*([a-zA-Z0-9 +_-]+)/i.exec(line);
+    if (planM && !planLabel) planLabel = planM[1].replace(/[)\]]+$/, "").trim();
+
+    const headerM = /^(?:[^a-zA-Z0-9]*)((?:5|five)[- ]?hour\s*(?:window|limit)|weekly\s*(?:window|limit))(?:\s*:)?\s*(.*)$/i.exec(line);
+    if (!headerM) continue;
+    const label = /weekly/i.test(headerM[1]) ? "Weekly limit" : "5-hour window";
+    if (seen.has(label)) continue;
+    let usedPct = null;
+    let resetRaw = "";
+
+    const scanText = [headerM[2] || "", lines[i + 1] || "", lines[i + 2] || ""].join("\n");
+    const remM = /remaining:\s*(\d{1,3})%/i.exec(scanText) || /(\d{1,3})%\s*(?:remaining|left)\b/i.exec(scanText);
+    const usedM = /(?:consumed|used):\s*(\d{1,3})%/i.exec(scanText) || /(\d{1,3})%\s*(?:used|consumed)\b/i.exec(scanText);
+    if (remM) usedPct = Math.max(0, Math.min(100, 100 - Number(remM[1])));
+    else if (usedM) usedPct = Math.max(0, Math.min(100, Number(usedM[1])));
+
+    const resetM = /resets?\s+(?:in\s+)?([^\r\n]+)/i.exec(scanText);
+    if (resetM) resetRaw = resetM[1].trim();
+
+    if (usedPct !== null) {
+      seen.add(label);
+      buckets.push({
+        id: `codex-${buckets.length}-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+        group: "",
+        groupHint: "",
+        label,
+        usedPct,
+        remainingPct: Math.max(0, 100 - usedPct),
+        resetLabel: formatQuotaResetLabel(resetRaw, nowMs),
+        spentText: "",
+      });
+    }
+  }
+
+  return {
+    provider: "codex",
+    providerLabel: "Codex",
+    planLabel: planLabel || "Subscription",
+    isApiBilling: false,
+    note: "",
+    buckets,
+  };
+}
+
+/**
+ * Unified provider-agnostic quota parser that adapts transparently to Claude, Antigravity,
+ * Codex, Gemini, and generic agents.
+ */
+export function parseProviderQuotaOutput(providerKind, raw, nowMs = Date.now()) {
+  const kind = String(providerKind || "generic").toLowerCase();
+  if (kind === "agy") return parseAgyUsageJson(raw, nowMs);
+  if (kind === "claude") return parseClaudeUsageOutput(raw, nowMs);
+  if (kind === "codex") {
+    const codex = parseCodexUsageOutput(raw, nowMs);
+    if (codex.buckets.length > 0) return codex;
+    const fallback = parseClaudeUsageOutput(raw, nowMs);
+    return { ...fallback, provider: "codex", providerLabel: "Codex", planLabel: codex.planLabel };
+  }
+  const generic = parseClaudeUsageOutput(raw, nowMs);
+  const labelMap = { gemini: "Gemini", opencode: "OpenCode", generic: "Agent" };
+  return {
+    ...generic,
+    provider: kind,
+    providerLabel: labelMap[kind] || "Agent",
+    planLabel: generic.buckets.length > 0 ? generic.planLabel : "",
+  };
+}
+
+/**
+ * Compute peak utilization severity across quota buckets for icon & progress bar tinting.
+ */
+export function computeQuotaSeverity(buckets) {
+  if (!Array.isArray(buckets) || buckets.length === 0) {
+    return { maxUsedPct: null, tone: "normal" };
+  }
+  let maxUsed = 0;
+  for (const b of buckets) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(b?.usedPct) || 0)));
+    if (pct > maxUsed) maxUsed = pct;
+  }
+  const tone = maxUsed >= 85 ? "critical" : maxUsed >= 65 ? "warn" : "normal";
+  return { maxUsedPct: maxUsed, tone };
+}
+
+/**
+ * Group normalized quota buckets by `group` preserving provider order.
+ */
+export function groupQuotaBuckets(buckets) {
+  if (!Array.isArray(buckets) || buckets.length === 0) return [];
+  const groups = [];
+  const byKey = new Map();
+  for (const b of buckets) {
+    if (!b) continue;
+    const key = String(b.group || "");
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { name: key, hint: String(b.groupHint || ""), buckets: [] };
+      byKey.set(key, entry);
+      groups.push(entry);
+    } else if (!entry.hint && b.groupHint) {
+      entry.hint = String(b.groupHint);
+    }
+    entry.buckets.push(b);
+  }
+  return groups;
+}
+
 // ---------------------------------------------------------------------------
 // Agent Seen-Acknowledgment Helpers (Chat mode)
 // ---------------------------------------------------------------------------

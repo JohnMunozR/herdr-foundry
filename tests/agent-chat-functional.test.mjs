@@ -2448,4 +2448,140 @@ describe("AgentChat end-to-end functional flows", () => {
 
     view.close();
   });
+
+  it("renders icon-only quota button next to model selector and adapts progress popover transparently for Claude and Antigravity", async () => {
+    let claudeCalls = 0;
+    let agyCalls = 0;
+    mockState.execImpl = async (cmd, args) => {
+      if (cmd === "claude" && Array.isArray(args) && args.includes("/usage")) {
+        claudeCalls += 1;
+        return {
+          code: 0,
+          stdout: [
+            "You are currently using your Claude Max subscription to power your Claude Code usage",
+            "Current session: 35% used · resets Dec 18 at 6pm (America/Bogota)",
+            "Current week (all models): 50% used · resets Dec 22 at 10am (America/Bogota)",
+            "Current week (Fable): 88% used · resets Dec 22 at 10am (America/Bogota)",
+          ].join("\n"),
+          stderr: "",
+        };
+      }
+      if (cmd === "agy" && Array.isArray(args) && args[0] === "usage") {
+        agyCalls += 1;
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            command: {
+              name: "usage",
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                    buckets: [
+                      { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.72, reset_time: "2099-01-01T00:00:00Z" },
+                      { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.34, reset_time: "2099-01-04T00:00:00Z" },
+                    ],
+                  },
+                  {
+                    name: "Claude and GPT models",
+                    description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                    buckets: [
+                      { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.9 },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+    const findById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const ch of node._children || []) {
+        const hit = findById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectText = (node, out = []) => {
+      if (typeof node === "string") {
+        out.push(node);
+        return out;
+      }
+      if (!node || typeof node !== "object") return out;
+      for (const ch of node._children || []) collectText(ch, out);
+      return out;
+    };
+
+    const mixedAgents = [
+      { address: "t1", tab: "tb-a", app: "claude", status: "idle" },
+      { address: "t2", tab: "tb-b", app: "agy", status: "idle" },
+    ];
+    setWorld({ activeTabId: "tb-a", mainStackActive: "main-chat", agentsList: mixedAgents });
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    const treeClosed = view.render(cx);
+    await cx.flush();
+
+    // 1. Icon-only button exists next to model selector with zero text children
+    const usageBtn = findById(treeClosed, "agent-quick-usage");
+    assert.ok(usageBtn, "icon-only quota button #agent-quick-usage must render in composer toolbar");
+    assert.equal(collectText(usageBtn).join("").trim(), "", "quota button must be icon-only with no text label");
+    assert.equal(findById(treeClosed, "agent-chat-usage-popover"), null, "popover must stay closed initially");
+
+    // 2. Clicking button on Claude chat fetches Claude quota including independent Fable limit
+    usageBtn._handlers.click({ stop_propagation() {} }, cx);
+    await cx.flush();
+    assert.equal(claudeCalls, 1);
+
+    const treeClaude = view.render(cx);
+    const claudePopover = findById(treeClaude, "agent-chat-usage-popover");
+    assert.ok(claudePopover, "clicking quota icon must open compact usage popover");
+    const claudeText = collectText(claudePopover).join(" ");
+    assert.match(claudeText, /Claude quota/);
+    assert.match(claudeText, /Max/);
+    assert.match(claudeText, /Current session/);
+    assert.match(claudeText, /35% used/);
+    assert.match(claudeText, /Current week \(Fable\)/);
+    assert.match(claudeText, /88% used/);
+    assert.match(claudeText, /12% left/);
+
+    // 3. Refresh button forces fresh fetch; Close button hides popover
+    findById(claudePopover, "agent-usage-refresh")._handlers.click({ stop_propagation() {} }, cx);
+    await cx.flush();
+    assert.equal(claudeCalls, 2);
+
+    findById(claudePopover, "agent-usage-close")._handlers.click({ stop_propagation() {} }, cx);
+    assert.equal(findById(view.render(cx), "agent-chat-usage-popover"), null);
+
+    // 4. Switching to Antigravity chat adapts transparently to grouped Gemini + Claude/GPT quotas
+    setWorld({ activeTabId: "tb-b", mainStackActive: "main-chat", agentsList: mixedAgents });
+    const treeBClosed = view.render(cx);
+    await cx.flush();
+    findById(treeBClosed, "agent-quick-usage")._handlers.click({ stop_propagation() {} }, cx);
+    await cx.flush();
+    assert.equal(agyCalls, 1);
+
+    const treeAgy = view.render(cx);
+    const agyPopover = findById(treeAgy, "agent-chat-usage-popover");
+    assert.ok(agyPopover, "Antigravity quota popover must open cleanly");
+    const agyText = collectText(agyPopover).join(" ");
+    assert.match(agyText, /Antigravity quota/);
+    assert.match(agyText, /Gemini Models/);
+    assert.match(agyText, /Gemini 4 Neon, Gemini 4 Carbon/);
+    assert.match(agyText, /66% used/);
+    assert.match(agyText, /Claude and GPT models/);
+    assert.match(agyText, /10% used/);
+
+    view.close();
+  });
 });

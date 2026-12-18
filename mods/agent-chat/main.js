@@ -58,6 +58,7 @@ import {
   computeIsNearBottom,
   computePasteCaretTarget,
   computePromptCheckpoints,
+  computeQuotaSeverity,
   computeRowEnterMotion,
   computeStableVisibleWindowStart,
   computeTableColumnLayout,
@@ -87,19 +88,24 @@ import {
   formatTokenCount,
   getModelPresetsForAgent,
   groupChatItems,
+  groupQuotaBuckets,
   isSlashCommandMessage,
   isToggleChatViewCommand,
   mergeModelCatalog,
   normalizeAttachedPaths,
   parseAgyModelsOutput,
+  parseAgyUsageJson,
   parseAgyUsageOutput,
   parseClaudeAdditionalModels,
   parseClaudeModelCatalog,
+  parseClaudeUsageOutput,
   parseClipboardFileUris,
   parseCodexModelsCache,
+  parseCodexUsageOutput,
   parseNonNegativeInt,
   parseOpenCodeModelsOutput,
   parsePiModelsOutput,
+  parseProviderQuotaOutput,
   parseTomlStringValue,
   planSeenLabelUpdate,
   reconcileOptimisticMessages,
@@ -167,6 +173,7 @@ const ICON = {
   spinner: "mods/agent-chat/icons/spinner.svg",
   plus: "mods/agent-chat/icons/plus.svg",
   close: "mods/agent-chat/icons/close.svg",
+  usage: "mods/agent-chat/icons/usage.svg",
 };
 
 const WATCH_DEBOUNCE_MS = 120;
@@ -436,6 +443,8 @@ export default class AgentChat extends View {
     this.modelConfirmTasks = [];
     this.loadingModels = false;
     this.accountQuota = [];
+    this.accountQuotaCache = new Map();
+    this.accountQuotaInFlight = new Set();
     this.loadingQuota = false;
     this.slashOpen = false;
     this.slashQuery = "";
@@ -4746,47 +4755,201 @@ export default class AgentChat extends View {
     }
   }
 
-  async loadAccountQuota(agent, cx) {
-    const kind = detectAgentKind(agent);
-    if (kind !== "agy") return;
-    this.loadingQuota = true;
-    cx.notify();
+  getQuotaCacheKey(agent, space = null) {
+    const providerKind = detectModelProviderKind(agent);
+    const machine = space?.machine ?? this.activeSpaceMachine ?? "";
+    return `${providerKind}::${machine || ""}`;
+  }
+
+  getCachedAccountQuota(agent, space = null) {
+    const key = this.getQuotaCacheKey(agent, space);
+    return this.accountQuotaCache?.get(key) || null;
+  }
+
+  async probeTerminalQuota(agent, providerKind, { cmd = "/usage", dismissKey = "Escape" } = {}) {
+    if (!agent?.address || this.closed) return null;
     try {
-      const res = await exec("agy", ["usage"], { timeout: 10000 });
-      const parsed = parseAgyUsageOutput(res?.stdout || "");
-      if (parsed.length > 0) {
-        this.accountQuota = parsed;
+      const beforeLines = await this.readTerminalScreenLines(agent.address);
+      const alreadyOnScreen = parseProviderQuotaOutput(providerKind, beforeLines.join("\n"));
+      if (alreadyOnScreen.buckets.length > 0) {
+        return { ...alreadyOnScreen, source: "terminal", fetchedAt: Date.now() };
+      }
+      if (agent.status === "working" || agent.status === "blocked" || this.sending) {
+        return null;
+      }
+      await hc(["send", "--wait", "0", "--enter", agent.address, cmd]);
+      let parsed = null;
+      const deadline = Date.now() + 2600;
+      while (Date.now() < deadline && !this.closed) {
+        await new Promise((r) => setTimeout(r, 350));
+        if (this.closed) break;
+        const lines = await this.readTerminalScreenLines(agent.address);
+        const candidate = parseProviderQuotaOutput(providerKind, lines.join("\n"));
+        if (candidate.buckets.length > 0 || candidate.isApiBilling) {
+          parsed = { ...candidate, source: "terminal", fetchedAt: Date.now() };
+          break;
+        }
+      }
+      if (dismissKey && !this.closed) {
+        try {
+          await hc(["keys", agent.address, dismissKey]);
+        } catch {}
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async loadAccountQuota(agent, cx, { force = false, allowTerminalProbe = true } = {}) {
+    if (!agent || this.closed) return;
+    const { pane, space } = this.resolveCurrentContext();
+    const providerKind = detectModelProviderKind(agent);
+    const machine = space?.machine ?? this.activeSpaceMachine ?? null;
+    const cwd = pane?.cwd || space?.folder || this.activeSpaceFolder || "";
+    const cacheKey = this.getQuotaCacheKey(agent, space);
+    const existing = this.accountQuotaCache?.get(cacheKey) || null;
+    if (!force && existing && Date.now() - (existing.fetchedAt || 0) < 60_000) {
+      return;
+    }
+    if (this.accountQuotaInFlight.has(cacheKey)) return;
+    this.accountQuotaInFlight.add(cacheKey);
+    this.loadingQuota = true;
+    cx?.notify?.();
+
+    const execOpts = { timeout: 12_000 };
+    if (machine) execOpts.on = machine;
+    if (cwd) execOpts.cwd = cwd;
+
+    let result = null;
+    try {
+      if (providerKind === "agy") {
+        let res = await exec("agy", ["usage", "--json"], execOpts).catch(() => null);
+        let parsed = parseAgyUsageJson(res?.stdout || "");
+        if (parsed.buckets.length === 0) {
+          res = await exec("agy", ["usage"], execOpts).catch(() => null);
+          parsed = parseAgyUsageJson(res?.stdout || "");
+        }
+        result = {
+          ...parsed,
+          source: "cli",
+          fetchedAt: Date.now(),
+          error: parsed.buckets.length === 0 && res?.code && res.code !== 0
+            ? String(res?.stderr || res?.stdout || "").trim().slice(0, 140)
+            : "",
+        };
+      } else if (providerKind === "claude") {
+        const res = await exec("claude", ["-p", "/usage", "--no-session-persistence"], execOpts).catch(() => null);
+        const combined = [res?.stdout || "", res?.stderr || ""].filter(Boolean).join("\n");
+        let parsed = parseClaudeUsageOutput(combined);
+        let source = "cli";
+        if (parsed.buckets.length === 0 && allowTerminalProbe && agent?.address) {
+          const termQuota = await this.probeTerminalQuota(agent, "claude", { cmd: "/usage", dismissKey: "Escape" });
+          if (termQuota && (termQuota.buckets.length > 0 || termQuota.isApiBilling)) {
+            parsed = termQuota;
+            source = "terminal";
+          }
+        }
+        result = {
+          ...parsed,
+          source,
+          fetchedAt: Date.now(),
+          error: "",
+        };
+      } else if (providerKind === "codex") {
+        let parsed = null;
+        if (agent?.address) {
+          const lines = await this.readTerminalScreenLines(agent.address).catch(() => []);
+          const screenParsed = parseCodexUsageOutput(lines.join("\n"));
+          if (screenParsed.buckets.length > 0) {
+            parsed = { ...screenParsed, source: "terminal", fetchedAt: Date.now() };
+          }
+        }
+        if (!parsed && allowTerminalProbe && agent?.address) {
+          parsed = await this.probeTerminalQuota(agent, "codex", { cmd: "/status", dismissKey: "" });
+        }
+        result = parsed || {
+          provider: "codex",
+          providerLabel: "Codex",
+          planLabel: "Subscription",
+          isApiBilling: false,
+          note: "Click Run /status to query live Codex plan limits.",
+          buckets: [],
+          source: "session",
+          fetchedAt: Date.now(),
+          error: "",
+        };
+      } else {
+        const labelMap = { gemini: "Gemini", opencode: "OpenCode", generic: "Agent" };
+        result = {
+          provider: providerKind,
+          providerLabel: labelMap[providerKind] || "Agent",
+          planLabel: "",
+          isApiBilling: false,
+          note: "",
+          buckets: [],
+          source: "session",
+          fetchedAt: Date.now(),
+          error: "",
+        };
+      }
+
+      if (result) {
+        if (result.buckets.length > 0 || !existing || existing.buckets.length === 0 || result.isApiBilling) {
+          this.setBoundedMap(this.accountQuotaCache, cacheKey, result, 16);
+          if (providerKind === "agy") {
+            this.accountQuota = result.buckets;
+          }
+        } else {
+          // Preserve last known buckets if refresh hit a transient busy/offline state
+          this.setBoundedMap(
+            this.accountQuotaCache,
+            cacheKey,
+            { ...existing, fetchedAt: Date.now(), staleNote: result.error || existing.staleNote || "" },
+            16,
+          );
+        }
       }
     } catch (err) {
       this.logger?.error?.("load-account-quota", err);
     } finally {
-      this.loadingQuota = false;
-      cx.notify();
+      this.accountQuotaInFlight.delete(cacheKey);
+      this.loadingQuota = this.accountQuotaInFlight.size > 0;
+      if (!this.closed) cx?.notify?.();
     }
   }
 
   toggleQuickMenu(menuName, agent, cx) {
-    if (menuName !== "model") return;
-    if (this.activeQuickMenu === "model") {
+    if (menuName !== "model" && menuName !== "usage") return;
+    if (this.activeQuickMenu === menuName) {
       this.activeQuickMenu = null;
-      this.modelFilterQuery = "";
-      try { this.modelFilterInput?.set_value?.(""); } catch {}
+      if (menuName === "model") {
+        this.modelFilterQuery = "";
+        try { this.modelFilterInput?.set_value?.(""); } catch {}
+      }
       cx.notify();
       return;
     }
-    this.activeQuickMenu = "model";
+    this.activeQuickMenu = menuName;
     this.slashOpen = false;
-    this.modelFilterQuery = "";
-    try { this.modelFilterInput?.set_value?.(""); } catch {}
+    if (menuName === "model") {
+      this.modelFilterQuery = "";
+      try { this.modelFilterInput?.set_value?.(""); } catch {}
+      cx.notify();
+      const { activeTab, pane, space } = this.resolveCurrentContext();
+      const cwd = pane?.cwd || space?.folder || this.activeSpaceFolder || "";
+      const machine = space?.machine ?? this.activeSpaceMachine ?? null;
+      const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
+      const { catalogModels } = this.getActiveModelInfo(agent, pane, space);
+      cx.spawn((sCx) => this.loadModelCatalog(agent, cwd, sCx, { machine }));
+      if (chatKey) {
+        cx.spawn((sCx) => this.probeTerminalModel(agent, chatKey, catalogModels, sCx));
+      }
+      return;
+    }
     cx.notify();
-    const { activeTab, pane, space } = this.resolveCurrentContext();
-    const cwd = pane?.cwd || space?.folder || this.activeSpaceFolder || "";
-    const machine = space?.machine ?? this.activeSpaceMachine ?? null;
-    const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
-    const { catalogModels } = this.getActiveModelInfo(agent, pane, space);
-    cx.spawn((sCx) => this.loadModelCatalog(agent, cwd, sCx, { machine }));
-    if (chatKey) {
-      cx.spawn((sCx) => this.probeTerminalModel(agent, chatKey, catalogModels, sCx));
+    if (agent) {
+      cx.spawn((sCx) => this.loadAccountQuota(agent, sCx, { force: false, allowTerminalProbe: true }));
     }
   }
 
@@ -5090,138 +5253,354 @@ export default class AgentChat extends View {
     }
 
     if (menu === "usage") {
+      const { space } = this.resolveCurrentContext();
+      const providerKind = detectModelProviderKind(agent);
       const stats = summarizeSessionUsage(this.parserState, this.groupedItems);
-      const usageCmd = kind === "claude" ? "/cost" : "/usage";
-      const quotaRows = this.accountQuota || [];
-      const metricCell = (label, value, colIndex = 0) =>
-        v_flex()
-          .flex_1()
-          .min_w(0)
-          .px(12)
-          .py(10)
-          .gap(3)
-          .when(colIndex > 0, (el) => el.border_l(1).border_color(p.line))
-          .child(
-            div()
-              .font_family(fonts.mono)
-              .text_size(18)
-              .font_semibold()
-              .text_color(p.inkPrimary)
-              .truncate()
-              .child(value)
-          )
-          .child(
-            div()
-              .font_family(fonts.sans)
-              .text_size(11.5)
-              .text_color(p.inkMuted)
-              .child(label)
-          );
+      const cachedQuota = this.getCachedAccountQuota(agent, space);
+      const quotaBuckets = cachedQuota?.buckets || [];
+      const groupedQuota = groupQuotaBuckets(quotaBuckets);
+      const usageCmd = providerKind === "codex" ? "/status" : providerKind === "gemini" ? "/stats" : "/usage";
+      const providerTitle = cachedQuota?.providerLabel
+        || (providerKind === "claude" ? "Claude" : providerKind === "agy" ? "Antigravity" : providerKind === "codex" ? "Codex" : providerKind === "gemini" ? "Gemini" : "Plan");
+      const planBadge = cachedQuota?.planLabel || "";
+      const isRefreshing = Boolean(this.loadingQuota);
+      const BAR_TRACK_PX = 336;
 
-      return v_flex()
+      return h_flex()
         .w_full()
-        .rounded(RADIUS_MD)
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.lineStrong)
-        .shadow_lg()
-        .overflow_hidden()
-        .child(headerRow(this.loadingQuota ? "Loading usage and quota…" : "Usage and quota", usageCmd, `Run ${usageCmd}`))
+        .justify_start()
         .child(
           v_flex()
-            .p(12)
-            .gap(10)
-            .when(quotaRows.length > 0, (el) =>
-              el.child(
-                v_flex()
-                  .w_full()
-                  .gap(8)
-                  .children(
-                    quotaRows.map((q) => {
-                      const isHighUsage = q.remainingPct <= 20;
-                      const barFill = isHighUsage ? p.signalRed : p.instrumentGreen;
-                      const pctInk = isHighUsage ? p.signalRedInk : p.instrumentGreenInk;
-                      return v_flex()
-                        .w_full()
-                        .gap(5)
-                        .px(10)
-                        .py(8)
-                        .rounded(RADIUS_SM)
-                        .bg(p.canvas)
-                        .border_1()
-                        .border_color(p.line)
-                        .child(
-                          h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(8)
-                            .child(
-                              h_flex()
-                                .gap(6)
-                                .items_center()
-                                .min_w(0)
-                                .child(div().font_family(fonts.sans).text_size(11.5).font_medium().text_color(p.inkPrimary).child(q.group))
-                                .child(div().font_family(fonts.mono).text_size(10).text_color(p.inkMuted).truncate().child(q.window))
-                            )
-                            .child(
-                              h_flex()
-                                .gap(8)
-                                .items_center()
-                                .flex_none()
-                                .when(Boolean(q.resetAt), (r) =>
-                                  r.child(div().font_family(fonts.mono).text_size(9.5).text_color(p.inkMuted).child(`Resets ${q.resetAt}`))
-                                )
-                                .child(
-                                  div()
-                                    .font_family(fonts.mono)
-                                    .text_size(11)
-                                    .font_semibold()
-                                    .text_color(pctInk)
-                                    .child(`${q.remainingPct}%`)
-                                )
-                            )
-                        )
-                        .child(
-                          div()
-                            .w_full()
-                            .h(4)
-                            .rounded(RADIUS_XS)
-                            .bg(p.recessed)
-                            .overflow_hidden()
-                            .child(
-                              div()
-                                .h_full()
-                                .w(Math.max(4, Math.round((q.remainingPct / 100) * 660)))
-                                .rounded(RADIUS_XS)
-                                .bg(barFill)
-                            )
-                        );
-                    })
-                  )
-              )
-            )
+            .id("agent-chat-usage-popover")
+            .w(380)
+            .max_w(400)
+            .rounded(RADIUS_MD)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.lineStrong)
+            .shadow_lg()
+            .overflow_hidden()
             .child(
-              v_flex()
-                .w_full()
-                .border_t(1)
+              h_flex()
+                .h(34)
+                .px(12)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .bg(p.canvas)
                 .border_b(1)
                 .border_color(p.line)
                 .child(
                   h_flex()
-                    .w_full()
-                    .border_b(1)
-                    .border_color(p.line)
-                    .child(metricCell("Total tokens", stats.totalTokens > 0 ? formatTokenCount(stats.totalTokens) : "—", 0))
-                    .child(metricCell("Input", stats.inputTokens > 0 ? formatTokenCount(stats.inputTokens) : "—", 1))
-                    .child(metricCell("Output", stats.outputTokens > 0 ? formatTokenCount(stats.outputTokens) : "—", 2))
+                    .gap(6)
+                    .items_center()
+                    .min_w(0)
+                    .child(svg(ICON.usage).size(12.5).flex_none().text_color(p.inkSecondary))
+                    .child(
+                      div()
+                        .font_family(fonts.sans)
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(p.inkPrimary)
+                        .truncate()
+                        .child(`${providerTitle} quota`)
+                    )
+                    .when(Boolean(planBadge), (el) =>
+                      el.child(
+                        div()
+                          .flex_none()
+                          .px(5)
+                          .py(1)
+                          .rounded(RADIUS_XS)
+                          .bg(p.recessed)
+                          .border_1()
+                          .border_color(p.line)
+                          .font_family(fonts.mono)
+                          .text_size(9.5)
+                          .text_color(p.inkSecondary)
+                          .child(planBadge)
+                      )
+                    )
                 )
                 .child(
                   h_flex()
-                    .w_full()
-                    .child(metricCell("Model", stats.model, 0))
-                    .child(metricCell("Turns", String(stats.userTurns), 1))
-                    .child(metricCell("Tool calls", String(stats.toolCalls), 2))
+                    .gap(5)
+                    .items_center()
+                    .flex_none()
+                    .child(
+                      h_flex()
+                        .id("agent-usage-refresh")
+                        .h(22)
+                        .px(6)
+                        .items_center()
+                        .justify_center()
+                        .rounded(RADIUS_XS)
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.surface)
+                        .cursor_pointer()
+                        .tooltip("Refresh plan & model quota")
+                        .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
+                        .on_click((_e, clickCx) => {
+                          if (agent) {
+                            clickCx.spawn((sCx) => this.loadAccountQuota(agent, sCx, { force: true, allowTerminalProbe: true }));
+                          }
+                        })
+                        .child(
+                          div()
+                            .font_family(fonts.mono)
+                            .text_size(10.5)
+                            .text_color(isRefreshing ? p.inkMuted : p.inkSecondary)
+                            .child(isRefreshing ? "…" : "↻")
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .id("agent-usage-terminal-cmd")
+                        .h(22)
+                        .px(7)
+                        .items_center()
+                        .rounded(RADIUS_XS)
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.surface)
+                        .cursor_pointer()
+                        .tooltip(`Run ${usageCmd} in agent terminal`)
+                        .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
+                        .on_click((_e, clickCx) => {
+                          this.activeQuickMenu = null;
+                          clickCx.spawn((sCx) => this.executeSlashCommand(usageCmd, agent, sCx));
+                          clickCx.notify();
+                        })
+                        .child(
+                          div()
+                            .font_family(fonts.mono)
+                            .text_size(10)
+                            .text_color(p.inkSecondary)
+                            .child(usageCmd)
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .id("agent-usage-close")
+                        .size(22)
+                        .items_center()
+                        .justify_center()
+                        .rounded(RADIUS_XS)
+                        .cursor_pointer()
+                        .text_color(p.inkMuted)
+                        .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
+                        .on_click((_e, clickCx) => {
+                          this.activeQuickMenu = null;
+                          clickCx.notify();
+                        })
+                        .child(svg(ICON.close).size(10.5))
+                    )
+                )
+            )
+            .child(
+              v_flex()
+                .w_full()
+                .p(12)
+                .gap(10)
+                .when(isRefreshing && quotaBuckets.length === 0, (el) =>
+                  el.child(
+                    div()
+                      .py(6)
+                      .font_family(fonts.sans)
+                      .text_size(11.5)
+                      .text_color(p.inkMuted)
+                      .child(`Checking ${providerTitle} subscription quota…`)
+                  )
+                )
+                .when(groupedQuota.length > 0, (el) =>
+                  el.children(
+                    groupedQuota.map((grp, gIdx) =>
+                      v_flex()
+                        .w_full()
+                        .gap(6)
+                        .when(gIdx > 0, (g) => g.pt(6).border_t(1).border_color(p.line))
+                        .when(Boolean(grp.name), (g) =>
+                          g.child(
+                            v_flex()
+                              .w_full()
+                              .gap(1)
+                              .child(
+                                div()
+                                  .font_family(fonts.sans)
+                                  .text_size(11)
+                                  .font_semibold()
+                                  .text_color(p.inkPrimary)
+                                  .child(grp.name)
+                              )
+                              .when(Boolean(grp.hint), (h) =>
+                                h.child(
+                                  div()
+                                    .font_family(fonts.sans)
+                                    .text_size(10)
+                                    .text_color(p.inkMuted)
+                                    .truncate()
+                                    .child(grp.hint)
+                                )
+                              )
+                          )
+                        )
+                        .children(
+                          grp.buckets.map((b) => {
+                            const isCritical = b.usedPct >= 85;
+                            const isWarn = b.usedPct >= 65 && b.usedPct < 85;
+                            const barFill = isCritical ? p.signalRed : isWarn ? p.signalRedInk : p.instrumentGreen;
+                            const pctInk = isCritical ? p.signalRedInk : isWarn ? p.inkPrimary : p.instrumentGreenInk;
+                            const fillPx = b.usedPct <= 0 ? 0 : Math.max(4, Math.round((b.usedPct / 100) * BAR_TRACK_PX));
+                            return v_flex()
+                              .id(`agent-usage-bucket-${b.id}`)
+                              .w_full()
+                              .gap(5)
+                              .px(10)
+                              .py(7)
+                              .rounded(RADIUS_SM)
+                              .bg(p.canvas)
+                              .border_1()
+                              .border_color(p.line)
+                              .child(
+                                h_flex()
+                                  .w_full()
+                                  .justify_between()
+                                  .items_center()
+                                  .gap(8)
+                                  .child(
+                                    div()
+                                      .font_family(fonts.sans)
+                                      .text_size(11.5)
+                                      .font_medium()
+                                      .text_color(p.inkPrimary)
+                                      .truncate()
+                                      .child(b.label)
+                                  )
+                                  .child(
+                                    h_flex()
+                                      .gap(5)
+                                      .items_center()
+                                      .flex_none()
+                                      .child(
+                                        div()
+                                          .font_family(fonts.mono)
+                                          .text_size(11)
+                                          .font_semibold()
+                                          .text_color(pctInk)
+                                          .child(`${b.usedPct}% used`)
+                                      )
+                                      .child(
+                                        div()
+                                          .font_family(fonts.mono)
+                                          .text_size(10)
+                                          .text_color(p.inkMuted)
+                                          .child(`(${b.remainingPct}% left)`)
+                                      )
+                                  )
+                              )
+                              .child(
+                                div()
+                                  .w_full()
+                                  .h(5)
+                                  .rounded(RADIUS_XS)
+                                  .bg(p.recessed)
+                                  .overflow_hidden()
+                                  .when(fillPx > 0, (track) =>
+                                    track.child(
+                                      div()
+                                        .h_full()
+                                        .w(fillPx)
+                                        .rounded(RADIUS_XS)
+                                        .bg(barFill)
+                                    )
+                                  )
+                              )
+                              .when(Boolean(b.resetLabel || b.spentText), (meta) =>
+                                meta.child(
+                                  h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(8)
+                                    .child(
+                                      div()
+                                        .font_family(fonts.mono)
+                                        .text_size(9.5)
+                                        .text_color(p.inkMuted)
+                                        .truncate()
+                                        .child(b.spentText || "")
+                                    )
+                                    .when(Boolean(b.resetLabel), (r) =>
+                                      r.child(
+                                        div()
+                                          .font_family(fonts.mono)
+                                          .text_size(9.5)
+                                          .text_color(p.inkMuted)
+                                          .truncate()
+                                          .child(`Resets ${b.resetLabel}`)
+                                      )
+                                    )
+                                )
+                              );
+                          })
+                        )
+                    )
+                  )
+                )
+                .when(!isRefreshing && quotaBuckets.length === 0, (el) =>
+                  el.child(
+                    div()
+                      .px(10)
+                      .py(8)
+                      .rounded(RADIUS_SM)
+                      .bg(p.canvas)
+                      .border_1()
+                      .border_color(p.line)
+                      .font_family(fonts.sans)
+                      .text_size(11)
+                      .text_color(p.inkSecondary)
+                      .child(
+                        cachedQuota?.note
+                          || (agent?.status === "working"
+                            ? `${providerTitle} is busy — click ↻ when idle or run ${usageCmd}.`
+                            : `No live subscription quota reported yet. Click ↻ or ${usageCmd}.`)
+                      )
+                  )
+                )
+            )
+            .child(
+              h_flex()
+                .w_full()
+                .px(12)
+                .py(7)
+                .gap(10)
+                .items_center()
+                .justify_between()
+                .bg(p.canvas)
+                .border_t(1)
+                .border_color(p.line)
+                .child(
+                  div()
+                    .font_family(fonts.mono)
+                    .text_size(10)
+                    .text_color(p.inkMuted)
+                    .truncate()
+                    .child(
+                      stats.totalTokens > 0
+                        ? `Session: ${formatTokenCount(stats.totalTokens)} tok · ${stats.userTurns} ${stats.userTurns === 1 ? "turn" : "turns"}`
+                        : `Session: ${stats.userTurns} ${stats.userTurns === 1 ? "turn" : "turns"}`
+                    )
+                )
+                .when(Boolean(cachedQuota?.fetchedAt), (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .font_family(fonts.mono)
+                      .text_size(9.5)
+                      .text_color(p.inkMuted)
+                      .child(formatRelativeAge(cachedQuota.fetchedAt))
+                  )
                 )
             )
         );
@@ -5674,8 +6053,9 @@ export default class AgentChat extends View {
                     ) {
                       this.lastComposerUndoRedoAt = Date.now();
                     }
-                    if (e.key === "escape" && this.slashOpen) {
+                    if (e.key === "escape" && (this.slashOpen || this.activeQuickMenu)) {
                       this.slashOpen = false;
+                      this.activeQuickMenu = null;
                       cx.notify();
                     }
                   })
@@ -5724,6 +6104,38 @@ export default class AgentChat extends View {
                           .child(svg(ICON.plus).size(12)),
                       )
                       .child(quickKey("agent-quick-model", "model", `${modelShort} ▾`))
+                      .child((() => {
+                        const usageOpen = this.activeQuickMenu === "usage";
+                        const cachedQuota = this.getCachedAccountQuota(agent);
+                        const sev = computeQuotaSeverity(cachedQuota?.buckets);
+                        const isCrit = sev.tone === "critical";
+                        const usageTooltip = sev.maxUsedPct !== null
+                          ? `Subscription & model quota (peak ${sev.maxUsedPct}% used)`
+                          : "Subscription & model quota";
+                        return h_flex()
+                          .id("agent-quick-usage")
+                          .w(24)
+                          .h(24)
+                          .flex_none()
+                          .items_center()
+                          .justify_center()
+                          .rounded(RADIUS_SM)
+                          .border_1()
+                          .border_color(
+                            usageOpen
+                              ? p.lineInk
+                              : isCrit
+                                ? withHexAlpha(p.signalRed, "66")
+                                : p.line,
+                          )
+                          .bg(usageOpen ? p.recessed : p.canvas)
+                          .cursor_pointer()
+                          .text_color(usageOpen ? p.inkPrimary : isCrit ? p.signalRedInk : p.inkSecondary)
+                          .tooltip(usageTooltip)
+                          .hover((s) => s.bg(p.recessed).border_color(p.lineInk).text_color(p.inkPrimary))
+                          .on_click((_e, clickCx) => this.toggleQuickMenu("usage", agent, clickCx))
+                          .child(svg(ICON.usage).size(13));
+                      })())
                       .when(Boolean(cwdLabel), (el) =>
                         el.child(
                           div()
