@@ -74,6 +74,7 @@ import {
   detectAgentKind,
   detectModelProviderKind,
   detectModelSwitchRejection,
+  detectUnexpectedScrollTopReset,
   escapePlainTextForMarkdown,
   extractFirstPromptFromTranscriptHead,
   extractMarkdownLinks,
@@ -116,6 +117,7 @@ import {
   segmentChatMarkdown,
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
+  shouldIgnoreTransientEmptyTranscriptRead,
   shouldMarkAgentSeen,
   shouldQueueComposerMessage,
   shouldShowJumpToLatest,
@@ -468,6 +470,11 @@ export default class AgentChat extends View {
     this.lastRowMeasuredH = 0;
     this.viewportHeight = 0;
     this.hoveredCheckpointId = null;
+    this.transientEmptyReadCount = 0;
+    this.lastKnownScrollOffsetY = 0;
+    this.lastKnownNearBottom = false;
+    this.lastSettleActivityAt = 0;
+    this.lastUserScrollInputAt = 0;
     this.breathTickCounter = 0;
     this.lastFallbackRaw = "";
     this.lastTranscriptFileSig = "";
@@ -540,6 +547,7 @@ export default class AgentChat extends View {
     try { this.refreshFollowUpTask?.cancel(); } catch {}
     try { this.copiedResetTask?.cancel(); } catch {}
     try { this.pasteCaretTask?.cancel(); } catch {}
+    this.scrollFollowUpTask = null;
     this.hoveredCheckpointId = null;
     this.composerFocusTask = null;
     this.loadingRevealTask = null;
@@ -707,17 +715,29 @@ export default class AgentChat extends View {
     if (isActive) {
       this.workingPulse = (this.workingPulse + 1) % 3;
     }
-    const nearBottom = this.checkNearBottom();
-    const isAutoScrolling = Boolean(this.pendingScrollToBottom || this.scrollFollowUpTask);
-    if (nearBottom === true && (this.userScrolledUp || this.hasUnreadBelow) && Date.now() - (this.lastWheelUpAt || 0) > 250) {
-      this.userScrolledUp = false;
-      this.hasUnreadBelow = false;
-      cx.notify();
+    const scrollMetrics = this.readScrollMetrics();
+    const nearBottom = scrollMetrics.nearBottom;
+    const isAutoScrolling = Boolean(
+      this.pendingScrollToBottom ||
+      (this.scrollFollowUpTask && now < (this.autoScrollUntil || 0)),
+    );
+    if (nearBottom === true) {
+      if ((this.userScrolledUp || this.hasUnreadBelow) && now - (this.lastWheelUpAt || 0) > 250) {
+        this.userScrolledUp = false;
+        this.hasUnreadBelow = false;
+        cx.notify();
+      }
+      this.recordScrollObservation(scrollMetrics);
     } else if (nearBottom === false && !this.userScrolledUp && !isAutoScrolling) {
-      this.autoScrollUntil = 0;
-      this.pendingScrollToBottom = false;
-      this.userScrolledUp = true;
-      cx.notify();
+      if (!this.detectAndRecoverUnexpectedTopReset(cx, scrollMetrics, now)) {
+        this.autoScrollUntil = 0;
+        this.pendingScrollToBottom = false;
+        this.userScrolledUp = true;
+        this.recordScrollObservation(scrollMetrics);
+        cx.notify();
+      }
+    } else {
+      this.recordScrollObservation(scrollMetrics);
     }
     if (!isActive && this.pollCounter % Math.max(1, Math.round(IDLE_POLL_MS / WORKING_POLL_MS)) !== 0) {
       this.maybeFlushQueuedMessage(activeTab, agent, cx);
@@ -1039,6 +1059,11 @@ export default class AgentChat extends View {
     this.lastSliceStart = null;
     this.pendingScrollToBottom = true;
     this.hoveredCheckpointId = null;
+    this.transientEmptyReadCount = 0;
+    this.lastKnownScrollOffsetY = 0;
+    this.lastKnownNearBottom = false;
+    this.lastSettleActivityAt = 0;
+    this.lastUserScrollInputAt = 0;
 
     if (cached) {
       this.sessionPath = cached.sessionPath;
@@ -1121,6 +1146,7 @@ export default class AgentChat extends View {
       const { activeTab, agent, pane, space } = this.resolveCurrentContext();
       if (!agent?.address) return;
       const prevStatus = this.activeAgent?.status || null;
+      const finishedWorking = prevStatus === "working" && agent.status !== "working";
       this.activeAgent = agent;
       if (agent.status === "working") {
         if (!this.workingStartedAt) {
@@ -1128,6 +1154,9 @@ export default class AgentChat extends View {
         }
       } else if (!this.sending && Date.now() >= this.awaitingReplyUntil) {
         this.workingStartedAt = 0;
+      }
+      if (finishedWorking) {
+        this.lastSettleActivityAt = Date.now();
       }
       const kind = detectAgentKind(agent);
       const cwd = pane?.cwd || space?.folder || "";
@@ -1164,9 +1193,15 @@ export default class AgentChat extends View {
           this.sessionPath = located.path;
           this.sessionSource = located.source;
           this.lastTranscriptFileSig = "";
+          this.transientEmptyReadCount = 0;
+          this.lastSliceStart = null;
           this.parserState = createParserState(kind);
           this.refreshGate.markTranscriptMutated();
           this.ensureWatcher(dirnameOf(located.path), cx);
+          if (!this.userScrolledUp) {
+            this.pendingScrollToBottom = true;
+            this.lastSettleActivityAt = Date.now();
+          }
           needsRender = true;
         }
       }
@@ -1211,11 +1246,19 @@ export default class AgentChat extends View {
         }
         const reconciledChanged = this.reconcileActivePendingMessages(chatKey, raw);
         if (rawChanged || reconciledChanged) {
-          const nearBottom = this.checkNearBottom();
-          const isAutoScrollActive = Boolean(this.pendingScrollToBottom || this.scrollFollowUpTask);
+          const nowTs = Date.now();
+          this.lastSettleActivityAt = nowTs;
+          const metrics = this.readScrollMetrics();
+          const nearBottom = metrics.nearBottom;
+          const isAutoScrollActive = Boolean(
+            this.pendingScrollToBottom ||
+            (this.scrollFollowUpTask && nowTs < (this.autoScrollUntil || 0)),
+          );
+          const unexpectedTopReset = this.isUnexpectedTopReset(metrics, nowTs);
           this.rebuildVisibleRows();
           this.refreshGate.markVisibleSynced();
           if (
+            unexpectedTopReset ||
             shouldAutoScrollOnTranscriptUpdate({
               hasCompletedInitialScroll: this.hasCompletedInitialScroll,
               userScrolledUp: this.userScrolledUp,
@@ -1231,6 +1274,9 @@ export default class AgentChat extends View {
             }
             if (nearBottom !== true) this.hasUnreadBelow = true;
           }
+          if (!unexpectedTopReset) {
+            this.recordScrollObservation(metrics);
+          }
           needsRender = true;
         }
       }
@@ -1243,6 +1289,17 @@ export default class AgentChat extends View {
       }
       if (chatKey && this.refreshGate.isCurrentEpoch(epoch)) {
         this.saveTranscriptSnapshot(chatKey);
+      }
+
+      if (finishedWorking && !this.userScrolledUp && this.visibleRows.length > 0) {
+        const finishMetrics = this.readScrollMetrics();
+        const nowFinish = Date.now();
+        if (
+          finishMetrics.nearBottom === true ||
+          this.isUnexpectedTopReset(finishMetrics, nowFinish)
+        ) {
+          this.pendingScrollToBottom = true;
+        }
       }
 
       if (this.pendingScrollToBottom && !this.userScrolledUp && this.visibleRows.length > 0) {
@@ -1427,6 +1484,9 @@ export default class AgentChat extends View {
       return false;
     }
 
+    const preReadMetrics = this.readScrollMetrics();
+    const prevHadItems = (this.parserState?.items?.length || 0) > 0;
+    let didResetParser = false;
     let chunk = "";
     if (hasStatSize) {
       const prevByteOffset = this.parserState?.byteOffset || 0;
@@ -1439,6 +1499,18 @@ export default class AgentChat extends View {
 
       if (plan.mode === "noop") {
         if (plan.resetState) {
+          this.transientEmptyReadCount += 1;
+          if (
+            shouldIgnoreTransientEmptyTranscriptRead({
+              prevByteOffset,
+              prevItemCount: this.parserState?.items?.length || 0,
+              nextLength: fileSize,
+              consecutiveEmptyReads: this.transientEmptyReadCount,
+            })
+          ) {
+            return false;
+          }
+          this.transientEmptyReadCount = 0;
           this.parserState = createParserState(kind);
           this.groupedItems = [];
           this.refreshGate.markTranscriptMutated();
@@ -1448,6 +1520,7 @@ export default class AgentChat extends View {
         this.lastTranscriptFileSig = fileSig;
         return false;
       }
+      this.transientEmptyReadCount = 0;
 
       if (plan.mode === "full") {
         let full = "";
@@ -1458,8 +1531,22 @@ export default class AgentChat extends View {
         }
         if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
         if (typeof full !== "string") return false;
+        if (full.length === 0 && prevHadItems && prevByteOffset > 0) {
+          this.transientEmptyReadCount += 1;
+          if (
+            shouldIgnoreTransientEmptyTranscriptRead({
+              prevByteOffset,
+              prevItemCount: this.parserState?.items?.length || 0,
+              nextLength: 0,
+              consecutiveEmptyReads: this.transientEmptyReadCount,
+            })
+          ) {
+            return false;
+          }
+        }
         const prevCharOffset = this.parserState?.charOffset || 0;
         if (!this.parserState || plan.resetState || full.length < prevCharOffset) {
+          if (prevHadItems) didResetParser = true;
           this.parserState = createParserState(kind);
         }
         chunk = full.slice(this.parserState.charOffset || 0);
@@ -1481,6 +1568,7 @@ export default class AgentChat extends View {
           if (plan.mode === "delta" && !plan.resetState && this.parserState && fullText.length >= prevCharOffset) {
             chunk = fullText.slice(prevCharOffset);
           } else {
+            if (prevHadItems) didResetParser = true;
             this.parserState = createParserState(kind);
             if (fullText.length > MAX_TRANSCRIPT_READ_BYTES) {
               const tailed = fullText.slice(-MAX_TRANSCRIPT_READ_BYTES);
@@ -1494,6 +1582,7 @@ export default class AgentChat extends View {
           this.parserState.byteOffset = fileSize;
         } else {
           if (!this.parserState || plan.resetState) {
+            if (prevHadItems) didResetParser = true;
             this.parserState = createParserState(kind);
           }
           if (plan.dropLeadingPartial) {
@@ -1517,7 +1606,24 @@ export default class AgentChat extends View {
       }
       if (!this.refreshGate.isCurrentEpoch(epoch)) return false;
       if (typeof full !== "string") return false;
+      const prevByteOffset = this.parserState?.byteOffset || 0;
+      if (full.length === 0 && prevHadItems && prevByteOffset > 0) {
+        this.transientEmptyReadCount += 1;
+        if (
+          shouldIgnoreTransientEmptyTranscriptRead({
+            prevByteOffset,
+            prevItemCount: this.parserState?.items?.length || 0,
+            nextLength: 0,
+            consecutiveEmptyReads: this.transientEmptyReadCount,
+          })
+        ) {
+          return false;
+        }
+      } else if (full.length > 0) {
+        this.transientEmptyReadCount = 0;
+      }
       if (!this.parserState || full.length < this.parserState.byteOffset) {
+        if (prevHadItems) didResetParser = true;
         this.parserState = createParserState(kind);
       }
       if (full.length === this.parserState.byteOffset) return false;
@@ -1543,13 +1649,30 @@ export default class AgentChat extends View {
     const nextLastSig = nextLast
       ? `${nextLast.id || ""}:${String(nextLast.markdown || "").length}:${String(nextLast.text || "").length}`
       : "";
-    if (nextCount > prevCount || nextLastSig !== prevLastSig) {
+    if (nextCount > prevCount || nextLastSig !== prevLastSig || didResetParser) {
       if (nextLast?.kind === "assistant") {
         this.awaitingReplyUntil = 0;
       }
-      const nearBottom = this.checkNearBottom();
-      const isAutoScrollActive = Boolean(this.pendingScrollToBottom || this.scrollFollowUpTask);
+      const nowTs = Date.now();
+      this.lastSettleActivityAt = nowTs;
+      const metrics = this.readScrollMetrics();
+      const nearBottom = metrics.nearBottom;
+      const isAutoScrollActive = Boolean(
+        this.pendingScrollToBottom ||
+        (this.scrollFollowUpTask && nowTs < (this.autoScrollUntil || 0)),
+      );
+      const wasAtBottomBeforeReset = Boolean(
+        didResetParser &&
+        !this.userScrolledUp &&
+        (preReadMetrics.nearBottom === true || this.lastKnownNearBottom),
+      );
+      const unexpectedTopReset = this.isUnexpectedTopReset(metrics, nowTs);
+      if (wasAtBottomBeforeReset) {
+        this.lastSliceStart = null;
+      }
       if (
+        wasAtBottomBeforeReset ||
+        unexpectedTopReset ||
         shouldAutoScrollOnTranscriptUpdate({
           hasCompletedInitialScroll: this.hasCompletedInitialScroll,
           userScrolledUp: this.userScrolledUp,
@@ -1569,6 +1692,9 @@ export default class AgentChat extends View {
         if (nearBottom !== true) {
           this.hasUnreadBelow = true;
         }
+      }
+      if (!unexpectedTopReset) {
+        this.recordScrollObservation(metrics);
       }
     }
     return true;
@@ -1666,15 +1792,53 @@ export default class AgentChat extends View {
     }
   }
 
-  checkNearBottom() {
+  readScrollMetrics(thresholdPx = 44) {
     try {
-      const off = this.scrollHandle?.offset?.();
-      const vp = this.scrollHandle?.viewport_size?.();
-      const cs = this.scrollHandle?.content_size?.();
-      return computeIsNearBottom(off, vp, cs, 28);
+      const offset = this.scrollHandle?.offset?.() || null;
+      const viewport = this.scrollHandle?.viewport_size?.() || null;
+      const content = this.scrollHandle?.content_size?.() || null;
+      const nearBottom = computeIsNearBottom(offset, viewport, content, thresholdPx);
+      const offsetY = Math.abs(Number(offset?.y) || 0);
+      return { offset, viewport, content, offsetY, nearBottom };
     } catch {
-      return null;
+      return { offset: null, viewport: null, content: null, offsetY: 0, nearBottom: null };
     }
+  }
+
+  recordScrollObservation(metrics = null) {
+    const m = metrics || this.readScrollMetrics();
+    if (m.nearBottom === null) return;
+    this.lastKnownScrollOffsetY = m.offsetY;
+    this.lastKnownNearBottom = m.nearBottom === true;
+  }
+
+  isUnexpectedTopReset(metrics = null, now = Date.now()) {
+    const m = metrics || this.readScrollMetrics();
+    return detectUnexpectedScrollTopReset({
+      hasCompletedInitialScroll: this.hasCompletedInitialScroll,
+      userScrolledUp: this.userScrolledUp,
+      prevNearBottom: this.lastKnownNearBottom,
+      prevOffsetY: this.lastKnownScrollOffsetY,
+      curOffset: m.offset,
+      viewportSize: m.viewport,
+      contentSize: m.content,
+      now,
+      lastSettleActivityAt: this.lastSettleActivityAt,
+      lastUserScrollInputAt: this.lastUserScrollInputAt,
+    });
+  }
+
+  detectAndRecoverUnexpectedTopReset(cx, metrics = null, now = Date.now()) {
+    if (!this.isUnexpectedTopReset(metrics, now)) return false;
+    if (this.visibleRows.length === 0) return false;
+    this.hasUnreadBelow = false;
+    this.scrollToBottom(cx);
+    cx?.notify?.();
+    return true;
+  }
+
+  checkNearBottom() {
+    return this.readScrollMetrics().nearBottom;
   }
 
   isNearBottom() {
@@ -1683,9 +1847,11 @@ export default class AgentChat extends View {
 
   scrollToBottom(cx = null) {
     if (!this.scrollHandle || this.visibleRows.length === 0) return;
+    const now = Date.now();
     this.hasCompletedInitialScroll = true;
     this.hasUnreadBelow = false;
-    this.autoScrollUntil = Date.now() + 250;
+    this.lastSettleActivityAt = now;
+    this.autoScrollUntil = now + 400;
     try {
       // Reveal the 1px trailing bottom anchor (direct child index === visibleRows.length)
       // so GPUI scrolls to the exact bottom edge after native layout.
@@ -1696,12 +1862,34 @@ export default class AgentChat extends View {
       this.scrollFollowUpTask = cx.timer.after(60, (c) => {
         this.scrollFollowUpTask = null;
         if (!this.userScrolledUp && Date.now() <= this.autoScrollUntil && this.visibleRows.length > 0) {
+          this.lastSettleActivityAt = Date.now();
           try {
             this.scrollHandle.scroll_to_item(this.visibleRows.length);
           } catch {}
           c.notify();
+          if (typeof c.timer?.after === "function") {
+            this.scrollFollowUpTask = c.timer.after(120, (c2) => {
+              this.scrollFollowUpTask = null;
+              if (!this.userScrolledUp && this.visibleRows.length > 0) {
+                const m = this.readScrollMetrics();
+                if (m.nearBottom === false && Date.now() <= this.autoScrollUntil) {
+                  this.lastSettleActivityAt = Date.now();
+                  try {
+                    this.scrollHandle.scroll_to_item(this.visibleRows.length);
+                  } catch {}
+                  c2.notify();
+                } else {
+                  this.recordScrollObservation(m);
+                }
+              }
+              this.autoScrollUntil = 0;
+            });
+          } else {
+            this.autoScrollUntil = 0;
+          }
+        } else {
+          this.autoScrollUntil = 0;
         }
-        this.autoScrollUntil = 0;
       });
     }
   }
@@ -1709,7 +1897,11 @@ export default class AgentChat extends View {
   jumpToCheckpoint(rowIndex, cx) {
     if (!this.scrollHandle || !Array.isArray(this.visibleRows)) return;
     const clampedIdx = Math.max(0, Math.min(this.visibleRows.length - 1, Math.floor(Number(rowIndex) || 0)));
+    this.lastUserScrollInputAt = Date.now();
     this.autoScrollUntil = 0;
+    this.pendingScrollToBottom = false;
+    try { this.scrollFollowUpTask?.cancel(); } catch {}
+    this.scrollFollowUpTask = null;
     this.userScrolledUp = clampedIdx < this.visibleRows.length - 1;
     try {
       this.scrollHandle.scroll_to_item(clampedIdx);
@@ -2716,6 +2908,7 @@ export default class AgentChat extends View {
     const tokenTotal = (usage?.inputTokens || 0) + (usage?.outputTokens || 0);
 
     return h_flex()
+      .id("agent-chat-header")
       .h(44)
       .px(16)
       .gap(10)
@@ -3890,6 +4083,7 @@ export default class AgentChat extends View {
     const pad = this.columnPad();
 
     return div()
+      .id("agent-chat-latest-links")
       .w_full()
       .pl(pad)
       .pr(pad)
@@ -5977,6 +6171,7 @@ export default class AgentChat extends View {
     const sendActive = canSend || isWorking;
 
     return div()
+      .id("agent-chat-composer-shell")
       .w_full()
       .pl(pad)
       .pr(pad)
@@ -6308,6 +6503,7 @@ export default class AgentChat extends View {
       const queuedCardEl = this.renderQueuedMessagesCard(activeTab, agent, t, cx);
 
       return v_flex()
+        .id("agent-chat-root")
         .size_full()
         .min_w(0)
         .bg(p.surface)
@@ -6316,6 +6512,7 @@ export default class AgentChat extends View {
         .when(hasEarlier, (el) =>
           el.child(
             h_flex()
+              .id("agent-chat-earlier-bar")
               .w_full()
               .py(6)
               .justify_center()
@@ -6333,6 +6530,7 @@ export default class AgentChat extends View {
                   .cursor_pointer()
                   .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
                   .on_click((_e, cx) => {
+                    this.lastUserScrollInputAt = Date.now();
                     this.visibleLimit += DEFAULT_INITIAL_WINDOW;
                     this.lastSliceStart = null;
                     this.rebuildVisibleRows();
@@ -6356,9 +6554,13 @@ export default class AgentChat extends View {
             .min_h(0)
             .w_full()
             .relative()
+            .on_mouse_down("left", () => {
+              this.lastUserScrollInputAt = Date.now();
+            })
             .on_scroll_wheel((e, cx) => {
               const dy = Number(e?.delta?.y) || 0;
               if (dy !== 0) {
+                this.lastUserScrollInputAt = Date.now();
                 this.autoScrollUntil = 0;
                 this.pendingScrollToBottom = false;
                 try { this.scrollFollowUpTask?.cancel(); } catch {}
@@ -6366,6 +6568,7 @@ export default class AgentChat extends View {
               }
               if (dy > 0) {
                 this.lastWheelUpAt = Date.now();
+                this.lastKnownNearBottom = false;
                 if (!this.userScrolledUp) {
                   this.userScrolledUp = true;
                   cx.notify();
@@ -6375,12 +6578,13 @@ export default class AgentChat extends View {
                 try { this.scrollCheckTask?.cancel(); } catch {}
                 this.scrollCheckTask = cx.timer.after(32, (c) => {
                   this.scrollCheckTask = null;
-                  const near = this.checkNearBottom();
-                  if (near === true && (this.userScrolledUp || this.hasUnreadBelow)) {
+                  const m = this.readScrollMetrics();
+                  this.recordScrollObservation(m);
+                  if (m.nearBottom === true && (this.userScrolledUp || this.hasUnreadBelow)) {
                     this.userScrolledUp = false;
                     this.hasUnreadBelow = false;
                     c.notify();
-                  } else if (near === false && !this.userScrolledUp) {
+                  } else if (m.nearBottom === false && !this.userScrolledUp) {
                     this.userScrolledUp = true;
                     c.notify();
                   }

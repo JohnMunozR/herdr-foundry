@@ -206,6 +206,8 @@ moduleApi.registerHooks({
                 }
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
                 if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
+                if (prop === "on_scroll_wheel") return (fn) => { target._handlers.scroll_wheel = fn; return proxy; };
+                if (prop === "on_mouse_down") return (_btn, fn) => { target._handlers.mouse_down = fn; return proxy; };
                 if (prop === "mode") return (v) => { target._mode = v; return proxy; };
                 return () => proxy;
               },
@@ -2649,5 +2651,186 @@ describe("AgentChat end-to-end functional flows", () => {
     assert.ok(mockState.runCalls.length > runCallsBefore, "clicking /usage button must switch to terminal cleanly");
 
     view.close();
+  });
+
+  it("stays at bottom when agent finishes responding: resists transient empty reads, recovers unintended top resets, keeps stable IDs, and respects genuine scroll-up", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-chat-jump-top-"));
+    try {
+      const pid = 88991;
+      const sessionId = "sess-jump-top";
+      const cwd = "/work/demo";
+      const slug = cwd.replace(/[^a-zA-Z0-9-]/g, "-");
+      const sessionsDir = path.join(tmpDir, ".claude", "sessions");
+      const projectsDir = path.join(tmpDir, ".claude", "projects", slug);
+      await fs.mkdir(sessionsDir, { recursive: true });
+      await fs.mkdir(projectsDir, { recursive: true });
+      await fs.writeFile(path.join(sessionsDir, `${pid}.json`), JSON.stringify({ pid, sessionId, cwd }));
+
+      const mkUser = (id, text) => JSON.stringify({
+        type: "user",
+        uuid: id,
+        message: { role: "user", content: text },
+      });
+      const mkAssistant = (id, text) => JSON.stringify({
+        type: "assistant",
+        uuid: id,
+        message: { role: "assistant", model: "claude-sonnet-4-6", content: [{ type: "text", text }] },
+      });
+
+      const sessionPath = path.join(projectsDir, `${sessionId}.jsonl`);
+      const initialLines = [
+        mkUser("u-1", "Pregunta 1"),
+        mkAssistant("a-1", "Respuesta 1 inicial."),
+        mkUser("u-2", "Pregunta 2"),
+        mkAssistant("a-2", "Respuesta 2 en progreso..."),
+      ];
+      await fs.writeFile(sessionPath, initialLines.join("\n") + "\n");
+
+      mockState.home = tmpDir;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "get") {
+          return { code: 0, stdout: JSON.stringify({ pid, cwd, foreground: { pid, cwd } }) };
+        }
+        return { code: 0, stdout: "{}" };
+      };
+
+      let agentStatus = "working";
+      const syncWorld = () => setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [
+          {
+            address: "t1",
+            tab: "tb-a",
+            pane: "p1",
+            app: "claude",
+            focused: true,
+            status: agentStatus,
+            since: Date.now() - 5000,
+          },
+        ],
+      });
+      syncWorld();
+
+      const findById = (node, id) => {
+        if (!node || typeof node !== "object") return null;
+        if (node._id === id) return node;
+        for (const ch of node._children || []) {
+          const hit = findById(ch, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.visibleRows.length, 4, "initial transcript must load all 4 rows");
+
+      // Simulate user pinned all the way at the bottom of a long scrollable chat
+      let fakeOffY = -1800;
+      let fakeContentH = 2400;
+      view.scrollHandle.offset = () => ({ x: 0, y: fakeOffY });
+      view.scrollHandle.viewport_size = () => ({ width: 800, height: 600 });
+      view.scrollHandle.content_size = () => ({ width: 800, height: fakeContentH });
+      view.autoScrollUntil = 0;
+      view.scrollFollowUpTask = null;
+      view.onPollTick(cx);
+      await cx.flush();
+      assert.equal(view.userScrolledUp, false);
+      assert.equal(view.lastKnownNearBottom, true);
+      assert.equal(view.lastKnownScrollOffsetY, 1800);
+
+      // 1. Transient single 0-byte read mid-flush must NOT wipe visibleRows or unmount #agent-chat-list
+      const rowCountBeforeEmpty = view.visibleRows.length;
+      await fs.writeFile(sessionPath, "");
+      await view.refreshTranscript(cx);
+      await cx.flush();
+      assert.equal(
+        view.visibleRows.length,
+        rowCountBeforeEmpty,
+        "single transient 0-byte read must never empty visibleRows or unmount scroll container",
+      );
+
+      // 2. Agent writes final answer and finishes (working -> done) while GPUI abruptly resets offset.y to 0
+      const finalLines = [
+        ...initialLines,
+        mkAssistant("a-3", "Respuesta final completa con [doc](https://example.com/doc)."),
+      ];
+      await fs.writeFile(sessionPath, finalLines.join("\n") + "\n");
+      agentStatus = "done";
+      syncWorld();
+      fakeOffY = 0; // simulate unintended GPUI jump-to-top right as agent finishes
+      fakeContentH = 2900;
+      const scrollsBeforeFinish = view.scrollHandle._scrolledTo.length;
+
+      await view.refreshTranscript(cx);
+      await cx.flush();
+
+      assert.ok(
+        view.scrollHandle._scrolledTo.length > scrollsBeforeFinish,
+        "finishing response after unintended jump-to-top must immediately re-scroll to bottom",
+      );
+      assert.equal(
+        view.userScrolledUp,
+        false,
+        "unintended top reset while pinned to bottom must NOT latch userScrolledUp=true",
+      );
+
+      // 3. Even if the top reset happens one poll later (after refresh already ran), onPollTick recovers it
+      view.autoScrollUntil = 0;
+      view.scrollFollowUpTask = null;
+      fakeOffY = -2300; // back at bottom
+      view.onPollTick(cx);
+      assert.equal(view.lastKnownNearBottom, true);
+      assert.equal(view.lastKnownScrollOffsetY, 2300);
+
+      view.lastSettleActivityAt = Date.now();
+      fakeOffY = 0; // sudden GPUI reset to y=0 with zero wheel/pointer/checkpoint input
+      const scrollsBeforePollRecover = view.scrollHandle._scrolledTo.length;
+      view.onPollTick(cx);
+      assert.ok(
+        view.scrollHandle._scrolledTo.length > scrollsBeforePollRecover,
+        "onPollTick must recover unintended jump-to-top right after agent settles",
+      );
+      assert.equal(view.userScrolledUp, false);
+
+      // 4. Stable IDs stay present across working -> done and hasEarlier toggle
+      fakeOffY = -2300;
+      view.visibleLimit = 3;
+      view.rebuildVisibleRows();
+      const tree = view.render(cx);
+      assert.ok(findById(tree, "agent-chat-root"), "root container must have stable id");
+      assert.ok(findById(tree, "agent-chat-header"), "header must have stable id");
+      assert.ok(findById(tree, "agent-chat-earlier-bar"), "earlier bar must have stable id");
+      assert.ok(findById(tree, "agent-chat-viewport"), "viewport must have stable id");
+      assert.ok(findById(tree, "agent-chat-list"), "scroll list must have stable id");
+      assert.ok(findById(tree, "agent-chat-latest-links"), "latest links bar must have stable id");
+      assert.ok(findById(tree, "agent-chat-composer-shell"), "composer shell must have stable id");
+
+      // 5. Genuine user wheel-up to y=0 MUST stay at the top (never overridden)
+      fakeOffY = -2300;
+      view.autoScrollUntil = 0;
+      view.scrollFollowUpTask = null;
+      view.onPollTick(cx);
+      const viewport = findById(tree, "agent-chat-viewport");
+      viewport._handlers.scroll_wheel({ delta: { x: 0, y: 120 } }, cx);
+      fakeOffY = 0;
+      view.lastSettleActivityAt = Date.now();
+      const scrollsAfterUserWheel = view.scrollHandle._scrolledTo.length;
+      view.onPollTick(cx);
+      assert.equal(
+        view.scrollHandle._scrolledTo.length,
+        scrollsAfterUserWheel,
+        "genuine user wheel-up to top must NEVER be overridden",
+      );
+      assert.equal(view.userScrolledUp, true);
+
+      view.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

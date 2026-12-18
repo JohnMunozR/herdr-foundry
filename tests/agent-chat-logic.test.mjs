@@ -37,6 +37,7 @@ import {
   detectAgentKind,
   detectModelProviderKind,
   detectModelSwitchRejection,
+  detectUnexpectedScrollTopReset,
   escapePlainTextForMarkdown,
   estimateChatRowHeight,
   extractFirstPromptFromTranscriptHead,
@@ -88,6 +89,7 @@ import {
   segmentChatMarkdown,
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
+  shouldIgnoreTransientEmptyTranscriptRead,
   shouldMarkAgentSeen,
   shouldQueueComposerMessage,
   shouldShowJumpToLatest,
@@ -2749,4 +2751,72 @@ test("multi-provider subscription quota parsers adapt transparently to Claude (i
   assert.equal(parseProviderQuotaOutput("agy", agyJson, nowMs).buckets.length, 3);
   assert.equal(parseProviderQuotaOutput("claude", claudeSingle, nowMs).buckets.length, 4);
   assert.equal(formatQuotaResetLabel("1970-01-01T00:00:00Z", nowMs), "");
+});
+
+test("regression: transient empty transcript guard and unexpected jump-to-top detector protect bottom-pinned users without fighting real scroll-up", () => {
+  // 1. Single transient 0-byte read on an active populated transcript is ignored; 2nd consecutive empty read resets
+  assert.equal(
+    shouldIgnoreTransientEmptyTranscriptRead({
+      prevByteOffset: 42000,
+      prevItemCount: 18,
+      nextLength: 0,
+      consecutiveEmptyReads: 1,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldIgnoreTransientEmptyTranscriptRead({
+      prevByteOffset: 42000,
+      prevItemCount: 18,
+      nextLength: 0,
+      consecutiveEmptyReads: 2,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldIgnoreTransientEmptyTranscriptRead({
+      prevByteOffset: 42000,
+      prevItemCount: 18,
+      nextLength: 100,
+      consecutiveEmptyReads: 1,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldIgnoreTransientEmptyTranscriptRead({
+      prevByteOffset: 0,
+      prevItemCount: 0,
+      nextLength: 0,
+      consecutiveEmptyReads: 1,
+    }),
+    false,
+  );
+
+  // 2. Unexpected teleport from deep bottom directly to offset.y === 0 during settle window is detected
+  const baseArgs = {
+    hasCompletedInitialScroll: true,
+    userScrolledUp: false,
+    prevNearBottom: true,
+    prevOffsetY: 1800,
+    curOffset: { x: 0, y: 0 },
+    viewportSize: { height: 600 },
+    contentSize: { height: 2400 },
+    now: 5000,
+    lastSettleActivityAt: 4600,
+    lastUserScrollInputAt: 0,
+  };
+  assert.equal(detectUnexpectedScrollTopReset(baseArgs), true);
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, curOffset: { x: 0, y: -3 } }), true);
+
+  // 3. Normal upward scroll to non-zero offset (e.g. -1500 or -200) MUST NOT be flagged as top reset
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, curOffset: { x: 0, y: -1500 } }), false);
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, curOffset: { x: 0, y: -200 } }), false);
+
+  // 4. Genuine user scroll input (wheel/pointer/checkpoint/load-earlier) within grace window suppresses recovery
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, lastUserScrollInputAt: 4500 }), false);
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, userScrolledUp: true }), false);
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, prevNearBottom: false }), false);
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, prevOffsetY: 40 }), false);
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, contentSize: { height: 620 } }), false);
+  assert.equal(detectUnexpectedScrollTopReset({ ...baseArgs, lastSettleActivityAt: 1000 }), false);
 });

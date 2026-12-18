@@ -4142,6 +4142,72 @@ export function shouldAutoScrollOnTranscriptUpdate({
 }
 
 /**
+ * Guard against transient 0-byte transcript reads (e.g., Windows atomic flush/rename)
+ * wiping `parserState` / `groupedItems`, unmounting `#agent-chat-list`, and resetting
+ * GPUI's scroll position to the very top. Requires `requiredEmptyReads` consecutive
+ * empty reads before treating a previously populated transcript as cleared.
+ */
+export function shouldIgnoreTransientEmptyTranscriptRead({
+  prevByteOffset = 0,
+  prevItemCount = 0,
+  nextLength = 0,
+  consecutiveEmptyReads = 0,
+  requiredEmptyReads = 2,
+} = {}) {
+  const prevBytes = Math.max(0, Number(prevByteOffset) || 0);
+  const prevItems = Math.max(0, Number(prevItemCount) || 0);
+  const nextLen = Math.max(0, Number(nextLength) || 0);
+  if (prevBytes <= 0 || prevItems <= 0 || nextLen > 0) return false;
+  const seen = Math.max(0, Math.floor(Number(consecutiveEmptyReads) || 0));
+  const needed = Math.max(1, Math.floor(Number(requiredEmptyReads) || 2));
+  return seen < needed;
+}
+
+/**
+ * Detect an unintended single-step jump to the very top (`offset.y <= 4`) while the user
+ * was pinned at the bottom during a transcript update or `working -> done` layout settle,
+ * with zero recent wheel/pointer/checkpoint/load-earlier input.
+ */
+export function detectUnexpectedScrollTopReset({
+  hasCompletedInitialScroll = false,
+  userScrolledUp = false,
+  prevNearBottom = false,
+  prevOffsetY = 0,
+  curOffset = null,
+  viewportSize = null,
+  contentSize = null,
+  now = 0,
+  lastSettleActivityAt = 0,
+  lastUserScrollInputAt = 0,
+  settleWindowMs = 1500,
+  userInputGraceMs = 1200,
+} = {}) {
+  if (!hasCompletedInitialScroll || userScrolledUp || !prevNearBottom) return false;
+  const prevY = Math.abs(Number(prevOffsetY) || 0);
+  if (prevY < 120) return false;
+
+  const vpH = Number(viewportSize?.height) || 0;
+  const csH = Number(contentSize?.height) || 0;
+  if (vpH <= 0 || csH <= vpH + 80) return false;
+
+  const curY = Math.abs(Number(curOffset?.y) || 0);
+  if (curY > 4) return false;
+
+  const tNow = Number(now) || 0;
+  const settleAt = Number(lastSettleActivityAt) || 0;
+  if (settleAt <= 0 || tNow < settleAt || (tNow - settleAt) > settleWindowMs) {
+    return false;
+  }
+
+  const inputAt = Number(lastUserScrollInputAt) || 0;
+  if (inputAt > 0 && tNow >= inputAt && (tNow - inputAt) <= userInputGraceMs) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Decide whether the floating `Latest` jump button should be visible.
  */
 export function shouldShowJumpToLatest({
