@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # herdr-foundry: installer for the Herdr Multi-Repo Agent IDE foundry layout package
-# Integrates the Warp-inspired foundry layout and 7 active mods (files-search, changes-review, git-history, foundry-tabs, foundry-status, foundry-sidebar, foundry-modals).
+# Integrates the Warp-inspired foundry layout and 8 active mods (files-search, changes-review, git-history, agent-chat, foundry-tabs, foundry-status, foundry-sidebar, foundry-modals).
 #
 # Usage:
 #   ./install.sh [--home DIR] [--app-bin PATH]
@@ -14,8 +14,8 @@
 
 set -euo pipefail
 
-MODS=(files-search changes-review pr-review git-history agent-chat foundry-tabs foundry-status foundry-sidebar foundry-modals)
-LEGACY_MODS=(mesh-tabs mesh-status mesh-flow mesh-test mesh-ship foundry-flow foundry-test foundry-ship foundry-pane)
+MODS=(files-search changes-review git-history agent-chat foundry-tabs foundry-status foundry-sidebar foundry-modals)
+LEGACY_MODS=(mesh-tabs mesh-status mesh-flow mesh-test mesh-ship foundry-flow foundry-test foundry-ship foundry-pane pr-review)
 
 here="$(cd "$(dirname "$0")" && pwd)"
 pkg_root="$here"
@@ -208,14 +208,14 @@ for mod in "${MODS[@]}"; do
       fi
     done
   fi
-  if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ] || [ "$mod" = "pr-review" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
+  if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
     for shared_file in code-wrap.js code-syntax.js markdown-syntax.js markdown-view-logic.js markdown-view.js; do
       if [ -f "$pkg_root/shared/$shared_file" ]; then
         cp "$pkg_root/shared/$shared_file" "$target_mods/$mod/$shared_file"
       fi
     done
   fi
-  if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ] || [ "$mod" = "pr-review" ]; then
+  if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ]; then
     if [ -f "$pkg_root/shared/git-blame-logic.js" ]; then
       cp "$pkg_root/shared/git-blame-logic.js" "$target_mods/$mod/git-blame-logic.js"
     fi
@@ -225,7 +225,7 @@ for mod in "${MODS[@]}"; do
       cp "$pkg_root/shared/session-repos-logic.js" "$target_mods/$mod/session-repos-logic.js"
     fi
   fi
-  if [ "$mod" = "files-search" ] || [ "$mod" = "pr-review" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
+  if [ "$mod" = "files-search" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
     for shared_file in dropdown-logic.js dropdown.js; do
       if [ -f "$pkg_root/shared/$shared_file" ]; then
         cp "$pkg_root/shared/$shared_file" "$target_mods/$mod/$shared_file"

@@ -12,7 +12,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/code-wrap.js",
       "mods/changes-review/code-wrap.js",
-      "mods/pr-review/code-wrap.js",
       "mods/git-history/code-wrap.js",
       "mods/agent-chat/code-wrap.js",
     ],
@@ -22,7 +21,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/code-syntax.js",
       "mods/changes-review/code-syntax.js",
-      "mods/pr-review/code-syntax.js",
       "mods/git-history/code-syntax.js",
       "mods/agent-chat/code-syntax.js",
     ],
@@ -32,7 +30,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/markdown-syntax.js",
       "mods/changes-review/markdown-syntax.js",
-      "mods/pr-review/markdown-syntax.js",
       "mods/git-history/markdown-syntax.js",
       "mods/agent-chat/markdown-syntax.js",
     ],
@@ -42,7 +39,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/markdown-view-logic.js",
       "mods/changes-review/markdown-view-logic.js",
-      "mods/pr-review/markdown-view-logic.js",
       "mods/git-history/markdown-view-logic.js",
       "mods/agent-chat/markdown-view-logic.js",
     ],
@@ -52,7 +48,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/markdown-view.js",
       "mods/changes-review/markdown-view.js",
-      "mods/pr-review/markdown-view.js",
       "mods/git-history/markdown-view.js",
       "mods/agent-chat/markdown-view.js",
     ],
@@ -62,7 +57,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/git-blame-logic.js",
       "mods/changes-review/git-blame-logic.js",
-      "mods/pr-review/git-blame-logic.js",
     ],
   },
   {
@@ -77,7 +71,6 @@ const SHARED_TARGETS = [
     source: "shared/dropdown-logic.js",
     targets: [
       "mods/files-search/dropdown-logic.js",
-      "mods/pr-review/dropdown-logic.js",
       "mods/git-history/dropdown-logic.js",
       "mods/agent-chat/dropdown-logic.js",
     ],
@@ -86,7 +79,6 @@ const SHARED_TARGETS = [
     source: "shared/dropdown.js",
     targets: [
       "mods/files-search/dropdown.js",
-      "mods/pr-review/dropdown.js",
       "mods/git-history/dropdown.js",
       "mods/agent-chat/dropdown.js",
     ],
@@ -120,7 +112,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/diagnostics-logic.js",
       "mods/changes-review/diagnostics-logic.js",
-      "mods/pr-review/diagnostics-logic.js",
       "mods/git-history/diagnostics-logic.js",
       "mods/foundry-tabs/diagnostics-logic.js",
       "mods/foundry-status/diagnostics-logic.js",
@@ -134,7 +125,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/diagnostics.js",
       "mods/changes-review/diagnostics.js",
-      "mods/pr-review/diagnostics.js",
       "mods/git-history/diagnostics.js",
       "mods/foundry-tabs/diagnostics.js",
       "mods/foundry-status/diagnostics.js",
@@ -148,7 +138,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/editorial-ui-logic.js",
       "mods/changes-review/editorial-ui-logic.js",
-      "mods/pr-review/editorial-ui-logic.js",
       "mods/git-history/editorial-ui-logic.js",
       "mods/foundry-tabs/editorial-ui-logic.js",
       "mods/foundry-status/editorial-ui-logic.js",
@@ -162,7 +151,6 @@ const SHARED_TARGETS = [
     targets: [
       "mods/files-search/editorial-ui.js",
       "mods/changes-review/editorial-ui.js",
-      "mods/pr-review/editorial-ui.js",
       "mods/git-history/editorial-ui.js",
       "mods/foundry-tabs/editorial-ui.js",
       "mods/foundry-status/editorial-ui.js",
@@ -187,7 +175,6 @@ const SHARED_TARGETS = [
       `mods/foundry-status/icons/${icon}`,
       `mods/files-search/icons/${icon}`,
       `mods/changes-review/icons/${icon}`,
-      `mods/pr-review/icons/${icon}`,
       `mods/git-history/icons/${icon}`,
     ],
   })),

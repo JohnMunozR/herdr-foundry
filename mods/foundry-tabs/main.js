@@ -44,7 +44,6 @@ const READ_GIT = [
 const PANEL_DEFS = [
   { id: "files", label: "Files", icon: "mods/foundry-tabs/icons/files.svg" },
   { id: "changes", label: "Review", icon: "mods/foundry-tabs/icons/changes.svg" },
-  { id: "pr", label: "PR", icon: "mods/foundry-tabs/icons/pr.svg" },
   { id: "git", label: "Git", icon: "mods/foundry-tabs/icons/git.svg" },
 ];
 

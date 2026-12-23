@@ -6,7 +6,7 @@ export const HERDR_SEEN_LABEL = "herdr.seen";
 export const MAX_PREVIEW_CHARS = 4000;
 export const DEFAULT_INITIAL_WINDOW = 24;
 
-const VIEWER_MODS = new Set(["files-search", "changes-review", "pr-review", "git-history"]);
+const VIEWER_MODS = new Set(["files-search", "changes-review", "git-history"]);
 
 const ANSI_RE = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Z0-9]|[=>])/g;
 

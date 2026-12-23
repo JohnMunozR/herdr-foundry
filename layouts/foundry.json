@@ -226,13 +226,6 @@
                       }
                     },
                     {
-                      "id": "pr",
-                      "type": "block",
-                      "content": {
-                        "mod": "pr-review"
-                      }
-                    },
-                    {
                       "id": "git",
                       "type": "block",
                       "content": {
