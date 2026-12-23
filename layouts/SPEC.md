@@ -4,7 +4,7 @@ type: module-design
 status: active
 title: Herdr Foundry Layout Definition (layouts/foundry.json)
 parent: architecture
-references: [module-mods, submodule-mod-changes-review, submodule-mod-pr-review, submodule-mod-files-search, submodule-mod-git-history, submodule-mod-agent-chat, submodule-mod-foundry-tabs, submodule-mod-foundry-status, submodule-mod-foundry-sidebar, submodule-mod-foundry-modals, spec-lifecycle]
+references: [module-mods, submodule-mod-changes-review, submodule-mod-files-search, submodule-mod-git-history, submodule-mod-agent-chat, submodule-mod-foundry-tabs, submodule-mod-foundry-status, submodule-mod-foundry-sidebar, submodule-mod-foundry-modals, spec-lifecycle]
 covers: [layout-tree, panel-stack, workspace-blocks, status-bar]
 tags: [layout, herdr, ui-shell, lifecycle, warp]
 ---
@@ -13,7 +13,7 @@ tags: [layout, herdr, ui-shell, lifecycle, warp]
 
 The `module-layouts` defines the declarative user interface tree for Herdr in `layouts/foundry.json`. It coordinates an edge-to-edge, Warp-inspired desktop workspace partitioned solely by crisp `1px` `border` hairlines: a full-width top tab bar (`#tabs`), a middle workspace row combining the collapsible Warp Drive-style left sidebar (`#sidebar`), primary terminal execution canvas (`#main`), and collapsible multi-service side-panel stack (`#panel`), plus a full-width slim telemetry status bar (`#status`).
 
-In the `foundry` layout, the shell chrome, root modal hooks (`terminal_menu`, `toast`), and side-panel stack bind natively to the 8 active workspace mods (`[[module-mods]]`, `[[spec-lifecycle]]`): `foundry-tabs`, `foundry-sidebar`, `foundry-modals`, `files-search`, `changes-review`, `pr-review`, `git-history`, and `foundry-status`. Pane split, zoom, and close actions are consolidated in `foundry-tabs`'s right-click tab context menu rather than an in-pane header overlay.
+In the `foundry` layout, the shell chrome, root modal hooks (`terminal_menu`, `toast`), and side-panel stack bind natively to the 8 active workspace mods (`[[module-mods]]`, `[[spec-lifecycle]]`): `foundry-tabs`, `foundry-sidebar`, `foundry-modals`, `files-search`, `changes-review`, `git-history`, `agent-chat`, and `foundry-status`. Pane split, zoom, and close actions are consolidated in `foundry-tabs`'s right-click tab context menu rather than an in-pane header overlay.
 
 ## Boundary
 
@@ -29,7 +29,7 @@ In the `foundry` layout, the shell chrome, root modal hooks (`terminal_menu`, `t
     - `#sidebar`: Collapsible `244px` left navigation drawer (`mod: "foundry-sidebar"`).
     - `#main-stack`: Mutually exclusive primary workspace stack switching between `#main-terminal` (headerless active terminal/viewer pane container with `gap: 1`, `radius: 0`, `veil: 0.25`) and `#main-chat` (`mod: "agent-chat"`, auto-selected for single-pane AI agent tabs).
     - `#panel`: Collapsible flush right-hand auxiliary drawer.
-    - `#panel-body`: Mutually exclusive view stack housing `#files`, `#changes`, `#pr`, and `#git`.
+    - `#panel-body`: Mutually exclusive view stack housing `#files`, `#changes`, and `#git`.
     - `#status`: Full-width `26px` bottom telemetry bar (`mod: "foundry-status"`).
   - Command targets:
     - `layout.show --id sidebar` / `layout.hide --id sidebar` / `layout.resize --id sidebar`
@@ -37,10 +37,9 @@ In the `foundry` layout, the shell chrome, root modal hooks (`terminal_menu`, `t
     - `layout.select --stack main-stack --child main-terminal|main-chat`
     - `layout.select --stack panel-body --child files`
     - `layout.select --stack panel-body --child changes`
-    - `layout.select --stack panel-body --child pr`
     - `layout.select --stack panel-body --child git`
 - **Allowed deps:**
-  - Active Foundry extension mods (`[[module-mods]]`): `[[submodule-mod-foundry-tabs]]`, `[[submodule-mod-foundry-sidebar]]`, `[[submodule-mod-foundry-modals]]`, `[[submodule-mod-files-search]]`, `[[submodule-mod-changes-review]]`, `[[submodule-mod-pr-review]]`, `[[submodule-mod-git-history]]`, `[[submodule-mod-foundry-status]]`.
+  - Active Foundry extension mods (`[[module-mods]]`): `[[submodule-mod-foundry-tabs]]`, `[[submodule-mod-foundry-sidebar]]`, `[[submodule-mod-foundry-modals]]`, `[[submodule-mod-files-search]]`, `[[submodule-mod-changes-review]]`, `[[submodule-mod-git-history]]`, `[[submodule-mod-agent-chat]]`, `[[submodule-mod-foundry-status]]`.
   - Root-level Herdr overlay hooks: `"terminal_menu": "foundry-modals"` and `"toast": "foundry-modals"`.
   - Remaining Herdr built-in dialogs invoked for specialized flows (`worktree`, `machine-add`).
 - **Forbidden:**
@@ -71,7 +70,6 @@ root (column, resizable: false, divider: 1px border)
 │           └── panel-body (stack, active: "files")
 │               ├── files (block, mod: "files-search")
 │               ├── changes (block, mod: "changes-review")
-│               ├── pr (block, mod: "pr-review")
 │               └── git (block, mod: "git-history")
 ├── status (block, height: 26px, mod: "foundry-status")
 └── files-indexer (block, height: 0px, mod: "files-search", props: { role: "indexer" })
@@ -92,10 +90,9 @@ root (column, resizable: false, divider: 1px border)
 | `work-body` | `row` | Flex remaining (`padding: 0`, `gap: 0`) | Edge-to-edge split containing primary terminal canvas and flush right drawer |
 | `main` | `block` | Flex 1 | Headerless primary active terminal and split panes (`radius: 0`, `gap: 1`, `veil: 0.25`; split/zoom/close via tab right-click menu) |
 | `panel` | `column` | `px: 420` (300-960 bounds) | Collapsible flush side panel drawer (defaults to `hidden: true`) |
-| `panel-body` | `stack` | 100% of panel | Mutually exclusive stack switching between `#files`, `#changes`, `#pr`, and `#git` |
+| `panel-body` | `stack` | 100% of panel | Mutually exclusive stack switching between `#files`, `#changes`, and `#git` |
 | `files` | `block` | Stack item | Renders `files-search` in flush docked file-tree mode |
 | `changes` | `block` | Stack item | Renders `changes-review` per-service diff, checklist, and commit drawer |
-| `pr` | `block` | Stack item | Renders `pr-review` single-repo zero-checkout PR branch-vs-base diff reviewer |
 | `git` | `block` | Stack item | Renders `git-history` topological commit graph and per-commit modified files inspector |
 | `status` | `block` | `px: 26` | Full-width bottom telemetry bar rendering `foundry-status` micro-chips |
 | `files-indexer` | `block` | `px: 0` | Headless `files-search` (`props.role = "indexer"`) agent-gated workspace file+directory indexer |

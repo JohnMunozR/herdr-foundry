@@ -128,7 +128,6 @@ describe("shared git-blame-logic", () => {
     for (const rel of [
       "mods/files-search/git-blame-logic.js",
       "mods/changes-review/git-blame-logic.js",
-      "mods/pr-review/git-blame-logic.js",
     ]) {
       assert.equal(readFileSync(resolve(rel), "utf8"), src, `${rel} must match shared/git-blame-logic.js`);
     }

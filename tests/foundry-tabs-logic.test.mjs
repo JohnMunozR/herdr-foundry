@@ -97,12 +97,11 @@ describe("foundry-tabs tab-logic", () => {
     assert.equal(cleanBranchSlug("develop", null), "");
   });
 
-  test("classifyViewerTab detects git-history, changes-review, pr-review, files-search, and terminal tabs", () => {
+  test("classifyViewerTab detects git-history, changes-review, files-search, and terminal tabs", () => {
     const gitTab = classifyViewerTab([{ id: "p1", mod: "git-history" }], null);
     assert.deepEqual(gitTab, {
       isFilesTab: false,
       isReviewTab: false,
-      isPrReviewTab: false,
       isGitTab: true,
       isViewerTab: true,
       modIconPath: "mods/foundry-tabs/icons/git.svg",
@@ -113,22 +112,20 @@ describe("foundry-tabs tab-logic", () => {
     assert.deepEqual(reviewTab, {
       isFilesTab: false,
       isReviewTab: true,
-      isPrReviewTab: false,
       isGitTab: false,
       isViewerTab: true,
       modIconPath: "mods/foundry-tabs/icons/changes.svg",
       usesAccentTint: true,
     });
 
-    const prTab = classifyViewerTab([{ id: "p5", mod: "pr-review" }], null);
-    assert.deepEqual(prTab, {
+    const removedPrTab = classifyViewerTab([{ id: "p5", mod: "pr-review" }], null);
+    assert.deepEqual(removedPrTab, {
       isFilesTab: false,
       isReviewTab: false,
-      isPrReviewTab: true,
       isGitTab: false,
-      isViewerTab: true,
-      modIconPath: "mods/foundry-tabs/icons/pr.svg",
-      usesAccentTint: true,
+      isViewerTab: false,
+      modIconPath: null,
+      usesAccentTint: false,
     });
 
     const filesTab = classifyViewerTab(
@@ -138,7 +135,6 @@ describe("foundry-tabs tab-logic", () => {
     assert.deepEqual(filesTab, {
       isFilesTab: true,
       isReviewTab: false,
-      isPrReviewTab: false,
       isGitTab: false,
       isViewerTab: true,
       modIconPath: "mods/files-search/icons/file-types/javascript.svg",
@@ -149,7 +145,6 @@ describe("foundry-tabs tab-logic", () => {
     assert.deepEqual(termTab, {
       isFilesTab: false,
       isReviewTab: false,
-      isPrReviewTab: false,
       isGitTab: false,
       isViewerTab: false,
       modIconPath: null,
@@ -162,6 +157,7 @@ describe("foundry-tabs tab-logic", () => {
     assert.equal(resolveSpacePanelTarget("files", enabled), "files");
     assert.equal(resolveSpacePanelTarget("changes", enabled), "changes");
     assert.equal(resolveSpacePanelTarget("git", enabled), "git");
+    assert.equal(resolveSpacePanelTarget("pr", enabled), null);
     assert.equal(resolveSpacePanelTarget("unknown", enabled), null);
     assert.equal(resolveSpacePanelTarget(null, enabled), null);
   });
@@ -234,7 +230,7 @@ describe("foundry-tabs tab-logic", () => {
 
     const viewer = resolveMainStackTarget({
       activeTab: { id: "tb2", panes: 1 },
-      panes: [{ tab: "tb2", mod: "pr-review" }],
+      panes: [{ tab: "tb2", mod: "changes-review" }],
       agents: [{ address: "t1", tab: "tb2", app: "claude-code" }],
     });
     assert.equal(viewer.target, "main-terminal");

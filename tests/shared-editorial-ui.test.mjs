@@ -28,7 +28,6 @@ const ROOT = resolve(__dirname, "..");
 const ALL_MODS = [
   "files-search",
   "changes-review",
-  "pr-review",
   "git-history",
   "foundry-tabs",
   "foundry-status",
@@ -43,7 +42,6 @@ const PET_MODS = [
   "foundry-status",
   "files-search",
   "changes-review",
-  "pr-review",
   "git-history",
 ];
 
@@ -246,7 +244,6 @@ test("regression: no mod or shared UI file passes CSS transparent string to GPUI
     "mods/files-search/viewer-controller.js",
     "mods/files-search/code-viewer.js",
     "mods/changes-review/main.js",
-    "mods/pr-review/main.js",
     "mods/git-history/main.js",
   ];
   for (const rel of uiFiles) {
