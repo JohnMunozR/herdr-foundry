@@ -3,6 +3,10 @@
 import { expandCodeTabs, CODE_KEYWORDS, CODE_BOOLEANS, CODE_CONSTANTS } from "./code-syntax.js";
 
 export const NAV_HISTORY_LIMIT = 50;
+export const NAV_HIGHLIGHT_DURATION_MS = 2800;
+export const NAV_LOADING_DELAY_MS = 300;
+export const PENDING_FILE_OPEN_TTL_MS = 1500;
+export const PENDING_FILE_OPEN_REUSE_MS = 400;
 
 const JS_EXTS = new Set(["js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts"]);
 const PY_EXTS = new Set(["py", "pyw", "pyi"]);
@@ -1029,16 +1033,22 @@ export function extractNavContext(sourceText, line1Based, col1Based, langOrPath)
   const immediatePrevWordMatch = TRAILING_IDENT_RE.exec(beforeIdentTrimmed);
   const immediatePrevWord = immediatePrevWordMatch ? immediatePrevWordMatch[1] : "";
   const isDefKeywordPrefix = immediatePrevWord === "function" || immediatePrevWord === "def" || immediatePrevWord === "class" || immediatePrevWord === "interface" || immediatePrevWord === "enum" || immediatePrevWord === "record";
+  const isVarOrTypeDeclPrefix = (lang === "js" && (immediatePrevWord === "const" || immediatePrevWord === "let" || immediatePrevWord === "var" || immediatePrevWord === "type"))
+    || (lang === "java" && immediatePrevWord === "var");
 
   // Arrow/method declaration lines (TS/Java/JS) have `)` followed by `:` / `{` / `=>` / `throws` / `;`
   let isDeclarationSignature = false;
-  if (openParenCol0 >= 0 && !isNewExpr) {
-    if (isDefKeywordPrefix) {
-      isDeclarationSignature = true;
-    } else if ((lang === "js" || lang === "java") && !beforeIdentTrimmed.endsWith(".") && !beforeIdentTrimmed.endsWith("=")) {
-      if (hasDeclarationSignatureTail(maskedLines, line0, openParenCol0, beforeIdentTrimmed, trimmedRaw, lang)) {
+  if (!isNewExpr && memberIndex === 0) {
+    if (openParenCol0 >= 0) {
+      if (isDefKeywordPrefix) {
         isDeclarationSignature = true;
+      } else if ((lang === "js" || lang === "java") && !beforeIdentTrimmed.endsWith(".") && !beforeIdentTrimmed.endsWith("=")) {
+        if (hasDeclarationSignatureTail(maskedLines, line0, openParenCol0, beforeIdentTrimmed, trimmedRaw, lang)) {
+          isDeclarationSignature = true;
+        }
       }
+    } else if (!isImportLine && (isDefKeywordPrefix || isVarOrTypeDeclPrefix)) {
+      isDeclarationSignature = true;
     }
   }
 
@@ -1436,4 +1446,144 @@ export function rankNavCandidates(candidates, context = null) {
 export function isSameNavLocation(cand, line, col) {
   if (!cand) return false;
   return Number(cand.line) === Number(line) && Math.abs(Number(cand.column || 1) - Number(col || 1)) <= 1;
+}
+
+export function isNavModifierHeld(mods) {
+  if (!mods || typeof mods !== "object") return false;
+  if (mods.alt) return false;
+  return Boolean(mods.control || mods.platform || mods.ctrl || mods.meta || mods.command);
+}
+
+/**
+ * Normalize a path for canonical cross-mod pending file-open keys.
+ * Matches `buildFileViewerKey` in `files-search/search-logic.js`.
+ */
+export function normalizePendingFileOpenPath(filePath, isWin = false) {
+  const raw = String(filePath || "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  const uncMatch = raw.match(/^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/);
+  const driveMatch = !uncMatch ? raw.match(/^([A-Za-z]:)(?:\/(.*))?$/) : null;
+  let prefix = "";
+  let rest = raw;
+  if (uncMatch) {
+    prefix = uncMatch[1];
+    rest = uncMatch[2] || "";
+  } else if (driveMatch) {
+    prefix = `${driveMatch[1]}/`;
+    rest = driveMatch[2] || "";
+  } else if (raw.startsWith("/")) {
+    prefix = "/";
+    rest = raw.slice(1);
+  }
+  const stack = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+        stack.pop();
+      } else if (!prefix) {
+        stack.push("..");
+      }
+    } else {
+      stack.push(seg);
+    }
+  }
+  let resolved;
+  if (prefix === "/" || /^[A-Za-z]:\/$/.test(prefix)) {
+    resolved = `${prefix}${stack.join("/")}`;
+  } else if (prefix.startsWith("//")) {
+    resolved = stack.length > 0 ? `${prefix}/${stack.join("/")}` : prefix;
+  } else {
+    resolved = stack.length > 0 ? stack.join("/") : ".";
+  }
+  return isWin ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Build the canonical cross-mod key for `foundry.pendingFileOpens` deduplication.
+ */
+export function buildPendingFileOpenKey(spaceId, absPath, isWin = false) {
+  const sid = String(spaceId || "").trim();
+  const normPath = normalizePendingFileOpenPath(absPath, isWin);
+  if (!sid || !normPath) return "";
+  return `${sid}::${normPath}`;
+}
+
+/**
+ * Remove a claimed pending file-open entry by `viewerId` while pruning expired entries.
+ */
+export function removePendingFileOpenByViewerId(rawMap, viewerId, now = Date.now(), ttlMs = PENDING_FILE_OPEN_TTL_MS) {
+  const { pending, changed } = prunePendingFileOpens(rawMap, now, ttlMs);
+  if (!viewerId) return { pending, changed };
+  let removed = false;
+  for (const [k, entry] of Object.entries(pending)) {
+    if (entry && entry.viewerId === viewerId) {
+      delete pending[k];
+      removed = true;
+    }
+  }
+  return { pending, changed: changed || removed };
+}
+
+/**
+ * Prune expired cross-mod pending file-open claims (`foundry.pendingFileOpens`).
+ */
+export function prunePendingFileOpens(rawMap, now = Date.now(), ttlMs = PENDING_FILE_OPEN_TTL_MS) {
+  const out = {};
+  let changed = false;
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+    return { pending: out, changed: false };
+  }
+  const tsNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const limit = Number.isFinite(Number(ttlMs)) && ttlMs > 0 ? Number(ttlMs) : PENDING_FILE_OPEN_TTL_MS;
+  for (const [k, entry] of Object.entries(rawMap)) {
+    if (!entry || typeof entry !== "object") {
+      changed = true;
+      continue;
+    }
+    const ts = Number(entry.ts) || 0;
+    if (ts <= 0 || (tsNow - ts) > limit) {
+      changed = true;
+      continue;
+    }
+    out[k] = entry;
+  }
+  return { pending: out, changed };
+}
+
+/**
+ * Return an active cross-mod pending file-open claim when present and within TTL.
+ */
+export function findActivePendingFileOpen(rawMap, pendingKey, now = Date.now(), ttlMs = PENDING_FILE_OPEN_TTL_MS) {
+  if (!pendingKey || !rawMap || typeof rawMap !== "object") return null;
+  const entry = rawMap[pendingKey];
+  if (!entry || typeof entry !== "object") return null;
+  const tsNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const ts = Number(entry.ts) || 0;
+  if (ts <= 0 || (tsNow - ts) > ttlMs) return null;
+  return entry;
+}
+
+/**
+ * Record a cross-mod pending file-open claim while pruning stale entries.
+ */
+export function recordPendingFileOpen(rawMap, pendingKey, entry, now = Date.now(), ttlMs = PENDING_FILE_OPEN_TTL_MS) {
+  const { pending } = prunePendingFileOpens(rawMap, now, ttlMs);
+  if (pendingKey && entry && typeof entry === "object") {
+    pending[pendingKey] = {
+      ...entry,
+      ts: Number.isFinite(Number(entry.ts)) ? Number(entry.ts) : now,
+    };
+  }
+  return pending;
+}
+
+/**
+ * Check whether an in-flight pending file open should suppress duplicate `tab.new` calls.
+ */
+export function isPendingFileOpenInFlight(entry, now = Date.now(), reuseMs = PENDING_FILE_OPEN_REUSE_MS) {
+  if (!entry || typeof entry !== "object") return false;
+  const ts = Number(entry.ts) || 0;
+  const tsNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  return ts > 0 && (tsNow - ts) < reuseMs;
 }

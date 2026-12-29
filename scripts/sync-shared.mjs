@@ -71,6 +71,7 @@ const SHARED_TARGETS = [
     source: "shared/dropdown-logic.js",
     targets: [
       "mods/files-search/dropdown-logic.js",
+      "mods/changes-review/dropdown-logic.js",
       "mods/git-history/dropdown-logic.js",
       "mods/agent-chat/dropdown-logic.js",
     ],
@@ -79,6 +80,7 @@ const SHARED_TARGETS = [
     source: "shared/dropdown.js",
     targets: [
       "mods/files-search/dropdown.js",
+      "mods/changes-review/dropdown.js",
       "mods/git-history/dropdown.js",
       "mods/agent-chat/dropdown.js",
     ],
@@ -87,24 +89,35 @@ const SHARED_TARGETS = [
     source: "shared/code-nav-logic.js",
     targets: [
       "mods/files-search/code-nav-logic.js",
+      "mods/changes-review/code-nav-logic.js",
     ],
   },
   {
     source: "shared/code-nav-js.js",
     targets: [
       "mods/files-search/code-nav-js.js",
+      "mods/changes-review/code-nav-js.js",
     ],
   },
   {
     source: "shared/code-nav-python.js",
     targets: [
       "mods/files-search/code-nav-python.js",
+      "mods/changes-review/code-nav-python.js",
     ],
   },
   {
     source: "shared/code-nav-java.js",
     targets: [
       "mods/files-search/code-nav-java.js",
+      "mods/changes-review/code-nav-java.js",
+    ],
+  },
+  {
+    source: "shared/symbol-index.js",
+    targets: [
+      "mods/files-search/symbol-index.js",
+      "mods/changes-review/symbol-index.js",
     ],
   },
   {

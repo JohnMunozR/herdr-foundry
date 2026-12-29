@@ -225,15 +225,15 @@ for mod in "${MODS[@]}"; do
       cp "$pkg_root/shared/session-repos-logic.js" "$target_mods/$mod/session-repos-logic.js"
     fi
   fi
-  if [ "$mod" = "files-search" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
+  if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
     for shared_file in dropdown-logic.js dropdown.js; do
       if [ -f "$pkg_root/shared/$shared_file" ]; then
         cp "$pkg_root/shared/$shared_file" "$target_mods/$mod/$shared_file"
       fi
     done
   fi
-  if [ "$mod" = "files-search" ]; then
-    for shared_file in code-nav-logic.js code-nav-js.js code-nav-python.js code-nav-java.js; do
+  if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ]; then
+    for shared_file in code-nav-logic.js code-nav-js.js code-nav-python.js code-nav-java.js symbol-index.js; do
       if [ -f "$pkg_root/shared/$shared_file" ]; then
         cp "$pkg_root/shared/$shared_file" "$target_mods/$mod/$shared_file"
       fi

@@ -120,7 +120,29 @@ import {
   hasAgentActivityChanged,
   shouldRefreshReviewOnContextSwitch,
   shouldRefreshReviewOnShow,
+  resolveReviewDiffNavTargetPath,
+  buildReviewBaseGitShowRef,
+  findDiffRowIndexForLine,
+  computeDiffScrollTargetPx,
+  buildReviewDisambiguationItems,
+  buildReviewDisambiguationHeader,
+  buildReviewNavNotice,
+  computeReviewNavAnchorRect,
+  findMatchingOpenFileTabForReview,
 } from "./review-logic.js";
+import {
+  NAV_HIGHLIGHT_DURATION_MS,
+  NAV_LOADING_DELAY_MS,
+  isNavModifierHeld,
+  buildPendingFileOpenKey,
+  prunePendingFileOpens,
+  findActivePendingFileOpen,
+  recordPendingFileOpen,
+  isPendingFileOpenInFlight,
+} from "./code-nav-logic.js";
+import { resolveCrossFileNavigation } from "./symbol-index.js";
+import { computeDropdownMetrics, computeAnchoredPopoverPosition } from "./dropdown-logic.js";
+import { renderDropdownPopover } from "./dropdown.js";
 import { computeWrapColumns, countWrappedLines, wrapPlainText, wrapStyledSpans } from "./code-wrap.js";
 import { isMarkdownFile, resolveRelativeMarkdownPath } from "./markdown-view-logic.js";
 import {
@@ -949,6 +971,24 @@ export default class ChangesReview extends View {
     this.viewerSourceKey = "";
     this.viewerSourceFilePath = "";
     this.viewerExpandingGapId = null;
+    this.reviewCtrlHeld = false;
+    this.reviewHoveredTokenKey = null;
+    this.reviewNavDisambig = null;
+    this.reviewNavNotice = null;
+    this.reviewNavLoading = null;
+    this.reviewNavSeq = 0;
+    this.reviewHighlightRowIndex = null;
+    this.reviewHighlightLine = null;
+    this.reviewHighlightCol = null;
+    this.reviewHighlightSymbol = null;
+    this.reviewHighlightSide = null;
+    this.reviewHighlightTask = null;
+    this.reviewNoticeTask = null;
+    this.reviewNavLoadingTask = null;
+    this.reviewNavDropdownScroll = ScrollHandle.new();
+    this._reviewContainerBounds = null;
+    this._reviewLastPointer = null;
+    this._pendingTokenPointerDown = null;
     this.localReviewedFiles = new Set();
     this.localReviewedMeta = {};
 
@@ -1104,6 +1144,27 @@ export default class ChangesReview extends View {
     this.diffResizeTask = null;
     try { this.focusCommentTask?.cancel?.(); } catch {}
     this.focusCommentTask = null;
+    try { this.reviewHighlightTask?.cancel?.(); } catch {}
+    this.reviewHighlightTask = null;
+    try { this.reviewNoticeTask?.cancel?.(); } catch {}
+    this.reviewNoticeTask = null;
+    try { this.reviewNavLoadingTask?.cancel?.(); } catch {}
+    this.reviewNavLoadingTask = null;
+    try { this.reviewNavDropdownScroll?.release?.(); } catch {}
+    this.reviewNavDropdownScroll = null;
+    this.reviewCtrlHeld = false;
+    this.reviewHoveredTokenKey = null;
+    this.reviewNavDisambig = null;
+    this.reviewNavNotice = null;
+    this.reviewNavLoading = null;
+    this.reviewHighlightRowIndex = null;
+    this.reviewHighlightLine = null;
+    this.reviewHighlightCol = null;
+    this.reviewHighlightSymbol = null;
+    this.reviewHighlightSide = null;
+    this._reviewContainerBounds = null;
+    this._reviewLastPointer = null;
+    this._pendingTokenPointerDown = null;
     this.diffScrollbarDrag = null;
     this.viewerSourceLines = null;
     this.viewerSourceKey = "";
@@ -4235,6 +4296,20 @@ export default class ChangesReview extends View {
     this.viewerSourceLines = null;
     this.viewerSourceKey = "";
     this.viewerExpandingGapId = null;
+    if (prevOpenKey !== openFile?.key) {
+      this.reviewNavSeq = (this.reviewNavSeq || 0) + 1;
+      this.reviewNavDisambig = null;
+      this.reviewNavNotice = null;
+      this.reviewHoveredTokenKey = null;
+      this.reviewHighlightRowIndex = null;
+      this.reviewHighlightLine = null;
+      this.reviewHighlightCol = null;
+      this.reviewHighlightSymbol = null;
+      this.reviewHighlightSide = null;
+      try { this.reviewHighlightTask?.cancel?.(); } catch {}
+      this.reviewHighlightTask = null;
+      this.clearReviewNavLoading();
+    }
 
     if (!openFile) {
       this.setLines([]);
@@ -4732,7 +4807,578 @@ export default class ChangesReview extends View {
     }
   }
 
-  diffRow(rowObj, rowIndex, t, p, dt, commentMap, activeOpenKey = null, wrapCols = 96, expectedHeight = REVIEW_ROW_HEIGHT) {
+  clearReviewNavLoading(cx = null) {
+    try { this.reviewNavLoadingTask?.cancel?.(); } catch {}
+    this.reviewNavLoadingTask = null;
+    if (this.reviewNavLoading) {
+      this.reviewNavLoading = null;
+      cx?.notify?.();
+    }
+  }
+
+  setReviewNavNotice(notice, cx = null) {
+    try { this.reviewNoticeTask?.cancel?.(); } catch {}
+    this.reviewNoticeTask = null;
+    this.reviewNavNotice = notice || null;
+    if (notice && cx?.timer) {
+      this.reviewNoticeTask = cx.timer.after(3200, (timerCx) => {
+        this.reviewNoticeTask = null;
+        if (this._viewerClosed) return;
+        this.reviewNavNotice = null;
+        timerCx.notify();
+      });
+    }
+    cx?.notify?.();
+  }
+
+  triggerReviewTemporaryHighlight({ rowIndex = null, line = null, col = null, symbol = null, side = null } = {}, cx = null) {
+    try { this.reviewHighlightTask?.cancel?.(); } catch {}
+    this.reviewHighlightTask = null;
+    this.reviewHighlightRowIndex = Number.isFinite(Number(rowIndex)) ? Number(rowIndex) : null;
+    this.reviewHighlightLine = Number.isFinite(Number(line)) ? Number(line) : null;
+    this.reviewHighlightCol = Number.isFinite(Number(col)) ? Number(col) : null;
+    this.reviewHighlightSymbol = typeof symbol === "string" && symbol ? symbol : null;
+    this.reviewHighlightSide = side || null;
+    if (cx?.timer) {
+      this.reviewHighlightTask = cx.timer.after(NAV_HIGHLIGHT_DURATION_MS, (timerCx) => {
+        this.reviewHighlightTask = null;
+        if (this._viewerClosed) return;
+        this.reviewHighlightRowIndex = null;
+        this.reviewHighlightLine = null;
+        this.reviewHighlightCol = null;
+        this.reviewHighlightSymbol = null;
+        this.reviewHighlightSide = null;
+        timerCx.notify();
+      });
+    }
+  }
+
+  handleReviewTokenHover(nextKey, tokenKey, cx) {
+    if (this._viewerClosed) return;
+    const prev = this.reviewHoveredTokenKey || null;
+    if (nextKey) {
+      if (prev === nextKey) return;
+      this.reviewHoveredTokenKey = nextKey;
+    } else {
+      if (!prev || (tokenKey && prev !== tokenKey)) return;
+      this.reviewHoveredTokenKey = null;
+    }
+    if (this.reviewCtrlHeld) {
+      cx.notify();
+    }
+  }
+
+  openFileTabFromReview({
+    root = "",
+    path = "",
+    on = null,
+    line = 1,
+    column = 1,
+    highlightSymbol = null,
+    serviceId = null,
+    serviceName = null,
+  } = {}) {
+    if (!path) return { reused: false };
+    const isWin = !on && this.hostIsWindows;
+    const normRoot = normPathStr(root || "");
+    const rawPath = String(path || "").replace(/\\/g, "/");
+    const isAbs = rawPath.startsWith("/") || /^[A-Za-z]:\//.test(rawPath);
+    const absPath = isAbs ? normPathStr(rawPath) : normPathStr(normRoot ? `${normRoot}/${rawPath.replace(/^\/+/, "")}` : rawPath);
+    const relPath = normRoot && isSameOrChildPath(absPath, normRoot, isWin)
+      ? absPath.slice(normRoot.length).replace(/^\/+/, "")
+      : rawPath.replace(/^\/+/, "");
+
+    const allSpaces = spaces() || [];
+    const sessionSpaceId = this.getSessionContext?.()?.spaceId || null;
+    const targetSpace = (sessionSpaceId && allSpaces.find((s) => s?.id === sessionSpaceId))
+      || allSpaces.find((s) => s?.active)
+      || allSpaces[0]
+      || null;
+    if (!targetSpace?.id) return { reused: false };
+    const resolvedSpaceId = targetSpace.id;
+
+    const allPanes = panes() || [];
+    const filePaneTabIds = new Set(
+      allPanes.filter((p) => p?.mod === "files-search" && p?.tab).map((p) => p.tab)
+    );
+    const spaceTabIds = new Set((targetSpace.tabs || []).map((t) => t?.id).filter(Boolean));
+
+    const rawOpenTabs = shared("foundry.openFileTabs");
+    const openTabs = rawOpenTabs && typeof rawOpenTabs === "object" && !Array.isArray(rawOpenTabs)
+      ? { ...rawOpenTabs }
+      : {};
+    const resolvedLine = Math.max(1, Math.floor(Number(line) || 1));
+    const colNum = Number(column);
+    const resolvedCol = Number.isFinite(colNum) && colNum >= 1 ? Math.floor(colNum) : null;
+    const resolvedSym = typeof highlightSymbol === "string" && highlightSymbol ? highlightSymbol : null;
+
+    const match = findMatchingOpenFileTabForReview(openTabs, spaceTabIds, filePaneTabIds, absPath, isWin);
+    if (match) {
+      openTabs[match.tabId] = {
+        ...match.entry,
+        tabId: match.tabId,
+        spaceId: resolvedSpaceId,
+        root: normRoot || match.entry.root || "",
+        path: relPath || match.entry.path || "",
+        absPath,
+        line: resolvedLine,
+        column: resolvedCol,
+        highlightSymbol: resolvedSym,
+        navSeq: (Number(match.entry?.navSeq) || 0) + 1,
+        serviceId: serviceId ?? match.entry.serviceId ?? null,
+        serviceName: serviceName ?? match.entry.serviceName ?? null,
+        updatedAt: Date.now(),
+      };
+      setShared("foundry.openFileTabs", openTabs);
+      run("tab.select", { id: match.tabId });
+      return { reused: true, tabId: match.tabId, absPath };
+    }
+
+    const viewerKey = normCmpStr(absPath, isWin);
+    const pendingKey = buildPendingFileOpenKey(resolvedSpaceId, absPath, isWin);
+    const now = Date.now();
+    const rawPending = shared("foundry.pendingFileOpens");
+    const { pending: prunedPending, changed: pendingChanged } = prunePendingFileOpens(rawPending, now);
+    const activePending = findActivePendingFileOpen(prunedPending, pendingKey, now);
+    if (activePending && isPendingFileOpenInFlight(activePending, now)) {
+      if (pendingChanged) {
+        setShared("foundry.pendingFileOpens", prunedPending);
+      }
+      return { reused: true, pending: true, absPath };
+    }
+
+    const baseName = absPath.split("/").filter(Boolean).pop() || relPath || "File";
+    const tabTitle = serviceName ? `${baseName} · ${serviceName}` : baseName;
+    const viewerId = `fv-rev-${now.toString(36)}-${Math.floor(Math.random() * 10000).toString(36)}`;
+
+    setShared("foundry.pendingFileOpens", recordPendingFileOpen(prunedPending, pendingKey, {
+      viewerId,
+      spaceId: resolvedSpaceId,
+      key: viewerKey,
+      line: resolvedLine,
+      column: resolvedCol,
+      highlightSymbol: resolvedSym,
+      ts: now,
+    }, now));
+
+    run("tab.new", {
+      space: resolvedSpaceId,
+      name: tabTitle,
+      mod: "files-search",
+      props: {
+        role: "viewer",
+        viewerId,
+        tabTitle,
+        spaceId: resolvedSpaceId,
+        root: normRoot,
+        path: relPath,
+        absPath,
+        displayPath: relPath || absPath,
+        on: on ?? null,
+        line: resolvedLine,
+        column: resolvedCol,
+        highlightSymbol: resolvedSym,
+        serviceId: serviceId || null,
+        serviceName: serviceName || null,
+      },
+    });
+    return { reused: false, viewerId, absPath };
+  }
+
+  collectReviewNavServices(activeDiff = null) {
+    const bus = readPlainObject(safeShared("foundry.services", null));
+    const merged = [];
+    const seen = new Set();
+    const addList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (const s of list) {
+        if (!s || !s.root) continue;
+        const normRoot = normPathStr(s.root);
+        const key = `${normRoot}::${s.id || s.name || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(s);
+      }
+    };
+    addList(this.services);
+    addList(activeDiff?.services);
+    addList(bus.services);
+    addList(bus.candidates);
+    return merged;
+  }
+
+  openReviewNavTarget(loc, openFile, diffRowLayout, cx) {
+    if (this._viewerClosed || !loc) return;
+    const targetPath = loc.filePath || loc.path;
+    if (!targetPath) return;
+
+    this.reviewNavDisambig = null;
+    this.reviewNavNotice = null;
+    this.reviewCtrlHeld = false;
+    this.reviewHoveredTokenKey = null;
+
+    const activeDiff = readActiveDiff(this.getSessionContext?.()?.spaceId);
+    const targetOn = loc.on ?? activeDiff?.on ?? this.on ?? null;
+    const isWin = !targetOn && this.hostIsWindows;
+    const targetLine = Math.max(1, Math.floor(Number(loc.line) || 1));
+    const targetCol = Math.max(1, Math.floor(Number(loc.column) || 1));
+    const targetSym = loc.symbol || loc.name || loc.highlightSymbol || null;
+
+    const openNewAbsPath = resolveReviewDiffNavTargetPath(openFile);
+    const openOldAbsPath = resolveReviewDiffNavTargetPath(openFile, { useOldPath: true });
+    const normTarget = normPathStr(targetPath);
+    const normTargetCmp = normCmpStr(normTarget, isWin);
+    const matchesNewPath = Boolean(openNewAbsPath && normTargetCmp === normCmpStr(openNewAbsPath, isWin));
+    const matchesOldPath = Boolean(openOldAbsPath && normTargetCmp === normCmpStr(openOldAbsPath, isWin));
+    const isSameFile = matchesNewPath || matchesOldPath;
+    if (isSameFile && Array.isArray(this.rows) && this.rows.length > 0) {
+      const preferredSide = loc.side || (matchesOldPath && !matchesNewPath ? "old" : "new");
+      const rowIdx = findDiffRowIndexForLine(this.rows, targetLine, preferredSide);
+      if (rowIdx >= 0) {
+        if (diffRowLayout) {
+          this.diffScrollPx = computeDiffScrollTargetPx(
+            diffRowLayout,
+            rowIdx,
+            Number(this.diffViewportHeight) || 540,
+          );
+        }
+        this.triggerReviewTemporaryHighlight(
+          { rowIndex: rowIdx, line: targetLine, col: targetCol, symbol: targetSym, side: this.rows[rowIdx]?.kind === "-" ? "old" : "new" },
+          cx,
+        );
+        cx?.notify?.();
+        return;
+      }
+    }
+
+    const services = typeof this.collectReviewNavServices === "function"
+      ? this.collectReviewNavServices(activeDiff)
+      : ChangesReview.prototype.collectReviewNavServices.call(this, activeDiff);
+    const matchedSvc = services.find(
+      (s) => (loc.serviceId && s.id === loc.serviceId) || (s.root && isSameOrChildPath(normTarget, s.root, isWin))
+    ) || null;
+    const targetRoot = normPathStr(loc.root || loc.serviceRoot || matchedSvc?.root || openFile?.repoRoot || "");
+
+    this.openFileTabFromReview({
+      root: targetRoot,
+      path: normTarget,
+      on: targetOn,
+      line: targetLine,
+      column: targetCol,
+      highlightSymbol: targetSym,
+      serviceId: loc.serviceId ?? matchedSvc?.id ?? openFile?.serviceId ?? null,
+      serviceName: loc.serviceName ?? matchedSvc?.name ?? openFile?.serviceName ?? null,
+    });
+    cx?.notify?.();
+  }
+
+  handleReviewTokenClick(tokenInfo, openFile, diffRowLayout, cx) {
+    if (this._viewerClosed || !tokenInfo || !openFile) return;
+    const navSeq = ++this.reviewNavSeq;
+    const side = tokenInfo.side || "new";
+    const isOldLine = side === "old";
+    const absPath = resolveReviewDiffNavTargetPath(openFile, { useOldPath: isOldLine });
+    if (!absPath) return;
+
+    const activeDiff = readActiveDiff(this.getSessionContext?.()?.spaceId);
+    const navOn = activeDiff?.on ?? this.on ?? null;
+    const isWin = !navOn && this.hostIsWindows;
+    const repoRoot = normPathStr(openFile.repoRoot || "");
+    const anchorRect = computeReviewNavAnchorRect(tokenInfo, this._reviewContainerBounds, this._reviewLastPointer);
+
+    this.clearReviewNavLoading();
+    if (cx?.timer) {
+      this.reviewNavLoadingTask = cx.timer.after(NAV_LOADING_DELAY_MS, (timerCx) => {
+        this.reviewNavLoadingTask = null;
+        if (this._viewerClosed || navSeq !== this.reviewNavSeq) return;
+        this.reviewNavLoading = {
+          symbol: tokenInfo.symbol || "",
+          line: tokenInfo.line,
+          col: tokenInfo.col,
+          anchorRect,
+        };
+        timerCx.notify();
+      });
+    }
+
+    cx.spawn(async (innerCx) => {
+      try {
+        let sourceText = null;
+        if (isOldLine) {
+          const baseSpec = buildReviewBaseGitShowRef(openFile);
+          if (baseSpec && repoRoot) {
+            const shown = await exec("git", [...READ_GIT_FLAGS, "show", baseSpec], { cwd: repoRoot, on: navOn }).catch(() => null);
+            if (shown && shown.code === 0 && typeof shown.stdout === "string") {
+              sourceText = shown.stdout;
+            }
+          }
+          if (typeof sourceText !== "string") {
+            sourceText = await readTextFile(absPath, { on: navOn }).catch(() => null);
+          }
+        } else {
+          sourceText = await readTextFile(absPath, { on: navOn }).catch(() => null);
+        }
+
+        if (this._viewerClosed || navSeq !== this.reviewNavSeq) return;
+        if (typeof sourceText !== "string" || sourceText.includes("\0")) {
+          this.clearReviewNavLoading(innerCx);
+          this.setReviewNavNotice(
+            buildReviewNavNotice({ status: "not-found" }, { symbol: tokenInfo.symbol }),
+            innerCx,
+          );
+          return;
+        }
+
+        const services = typeof this.collectReviewNavServices === "function"
+          ? this.collectReviewNavServices(activeDiff)
+          : ChangesReview.prototype.collectReviewNavServices.call(this, activeDiff);
+        const openFilesTextMap = new Map([[absPath, sourceText]]);
+        let safeHome = null;
+        try { safeHome = appHome(); } catch {}
+
+        const result = await resolveCrossFileNavigation({
+          sourceText,
+          filePath: absPath,
+          line: tokenInfo.line,
+          col: tokenInfo.col,
+          currentRoot: repoRoot,
+          on: navOn,
+          services,
+          openFilesTextMap,
+          appHomeDir: safeHome,
+        });
+        if (this._viewerClosed || navSeq !== this.reviewNavSeq) return;
+        this.clearReviewNavLoading(innerCx);
+
+        const originSide = isOldLine ? "old" : "new";
+        const attachOriginSide = (cand) => {
+          if (!cand || cand.side) return cand;
+          const candPath = normPathStr(cand.filePath || cand.path || "");
+          if (candPath && normCmpStr(candPath, isWin) === normCmpStr(absPath, isWin)) {
+            return { ...cand, side: originSide };
+          }
+          return cand;
+        };
+
+        if (result?.status === "ok" && result.best) {
+          const target = attachOriginSide(result.best);
+          const sameLine = normCmpStr(target.filePath || target.path || "", isWin) === normCmpStr(absPath, isWin)
+            && Number(target.line) === Number(tokenInfo.line);
+          const sameCol = !target.column || Math.abs(Number(target.column) - Number(tokenInfo.col)) <= 1;
+          if (sameLine && sameCol) {
+            this.setReviewNavNotice(
+              buildReviewNavNotice({ status: "already-there" }, result.context || { symbol: tokenInfo.symbol }, result.context?.intent),
+              innerCx,
+            );
+            return;
+          }
+          this.openReviewNavTarget(target, openFile, diffRowLayout, innerCx);
+          return;
+        }
+
+        if (result?.status === "ambiguous" && Array.isArray(result.candidates) && result.candidates.length > 0) {
+          this.reviewNavNotice = null;
+          try { innerCx.focus(this.handle); } catch {}
+          this.reviewNavDisambig = {
+            candidates: result.candidates.map(attachOriginSide),
+            selectedIndex: 0,
+            openFile,
+            diffRowLayout,
+            root: repoRoot,
+            serviceName: openFile.serviceName || "",
+            mode: result.mode || result?.context?.intent || null,
+            symbol: tokenInfo.symbol || "",
+            anchorRect,
+          };
+          innerCx.notify();
+          return;
+        }
+
+        this.setReviewNavNotice(
+          buildReviewNavNotice(result, result?.context || { symbol: tokenInfo.symbol }, result?.context?.intent),
+          innerCx,
+        );
+      } catch {
+        if (!this._viewerClosed && navSeq === this.reviewNavSeq) {
+          this.clearReviewNavLoading(innerCx);
+          this.setReviewNavNotice(
+            buildReviewNavNotice({ status: "not-found" }, { symbol: tokenInfo.symbol }),
+            innerCx,
+          );
+        }
+      }
+    });
+  }
+
+  renderReviewNavLoadingIndicator(t, p, containerWidth, containerHeight) {
+    const loading = this.reviewNavLoading;
+    if (!loading) return null;
+    const label = loading.symbol ? `Resolving ${loading.symbol}…` : "Resolving symbol…";
+    const anchor = loading.anchorRect || null;
+    const pillWidth = Math.min(260, Math.max(150, label.length * 7 + 44));
+    const pillHeight = 28;
+    const hasAnchor = Boolean(anchor && Number.isFinite(Number(anchor.x)) && Number.isFinite(Number(anchor.y)));
+    const left = hasAnchor
+      ? Math.max(10, Math.min(Math.max(10, containerWidth - pillWidth - 12), Math.round(Number(anchor.x))))
+      : null;
+    const top = hasAnchor
+      ? Math.max(38, Math.min(Math.max(38, containerHeight - pillHeight - 12), Math.round(Number(anchor.bottomY || (Number(anchor.y) + 20)) + 4)))
+      : null;
+
+    const pill = h_flex()
+      .id("review-nav-loading")
+      .px(10)
+      .py(5)
+      .gap(7)
+      .items_center()
+      .rounded(RADIUS_SM)
+      .bg(p.surface)
+      .border_1()
+      .border_color(p.lineStrong)
+      .shadow_md()
+      .text_size(11)
+      .text_color(p.inkSecondary)
+      .child(div().w(6).h(6).rounded_full().flex_none().bg(p.signalRed))
+      .child(div().flex_1().min_w(0).truncate().child(label));
+
+    if (hasAnchor && left !== null && top !== null) {
+      return div().absolute().left(left).top(top).child(pill);
+    }
+    return div().absolute().bottom(14).right(18).child(pill);
+  }
+
+  renderReviewNavToastBanner(p) {
+    const notice = this.reviewNavNotice;
+    if (!notice || !notice.message) return null;
+    const isWarn = notice.level === "warn";
+    return div()
+      .absolute()
+      .bottom(14)
+      .right(18)
+      .max_w(440)
+      .child(
+        h_flex()
+          .id("review-nav-toast")
+          .px(10)
+          .py(5)
+          .gap(8)
+          .items_center()
+          .rounded(RADIUS_SM)
+          .bg(p.screenBg)
+          .border_1()
+          .border_color(p.lineStrong)
+          .text_size(11.5)
+          .text_color(p.screenFg)
+          .child(div().w(6).h(6).rounded_full().flex_none().bg(isWarn ? p.signalRed : p.instrumentGreen))
+          .child(div().flex_1().min_w(0).truncate().child(notice.message))
+          .child(
+            div()
+              .text_size(11)
+              .text_color(p.screenFg)
+              .opacity(0.75)
+              .cursor_pointer()
+              .hover((s) => s.opacity(1))
+              .on_click((_e, dismissCx) => {
+                dismissCx?.stop_propagation?.();
+                this.reviewNavNotice = null;
+                dismissCx.notify();
+              })
+              .child("×")
+          )
+      );
+  }
+
+  renderReviewNavDisambigPopover(t, p, mono, containerWidth, containerHeight) {
+    const disambig = this.reviewNavDisambig;
+    if (!disambig || !Array.isArray(disambig.candidates) || disambig.candidates.length === 0) return null;
+    const rawItems = buildReviewDisambiguationItems(
+      disambig.candidates,
+      disambig.root || "",
+      disambig.serviceName || "",
+    );
+    const selectedIndex = Math.max(0, Math.min(rawItems.length - 1, Math.floor(Number(disambig.selectedIndex) || 0)));
+    const items = rawItems.map((item, idx) => ({
+      ...item,
+      selected: idx === selectedIndex,
+      onSelect: (_e, pickCx) => {
+        if (item?.candidate) {
+          this.openReviewNavTarget(item.candidate, disambig.openFile, disambig.diffRowLayout, pickCx);
+        }
+      },
+    }));
+    const headerMeta = buildReviewDisambiguationHeader({
+      symbol: disambig.symbol || "",
+      mode: disambig.mode || "",
+      count: items.length,
+    });
+    const headerHeight = 30;
+    const safeContainerW = Number.isFinite(Number(containerWidth)) && Number(containerWidth) > 0 ? Number(containerWidth) : 640;
+    const safeContainerH = Number.isFinite(Number(containerHeight)) && Number(containerHeight) > 0 ? Number(containerHeight) : 480;
+    const effectiveMinW = Math.min(280, Math.max(180, safeContainerW - 24));
+    const effectiveMaxH = Math.max(160, Math.min(300, safeContainerH - 60));
+    const metrics = computeDropdownMetrics({
+      items,
+      panelWidth: safeContainerW,
+      minWidth: effectiveMinW,
+      maxWidth: 460,
+      maxHeight: effectiveMaxH,
+      marginX: 24,
+      chromeTopHeight: headerHeight,
+      headerTitle: headerMeta.title,
+    });
+    const anchor = disambig.anchorRect || null;
+    const pos = computeAnchoredPopoverPosition({
+      anchorX: anchor?.x ?? null,
+      anchorY: anchor?.y ?? null,
+      anchorBottomY: anchor?.bottomY ?? null,
+      popoverWidth: metrics.width,
+      popoverHeight: metrics.bodyHeight,
+      containerWidth: safeContainerW,
+      containerHeight: safeContainerH,
+      marginX: 12,
+      marginTop: 40,
+      marginBottom: 14,
+      gapY: 4,
+      alignOffsetX: 12,
+    });
+    const headerEl = h_flex()
+      .w_full()
+      .h(headerHeight)
+      .px(10)
+      .gap(8)
+      .items_center()
+      .border_b(1)
+      .border_color(p.line)
+      .bg(p.recessed)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(p.inkPrimary).child(headerMeta.title))
+      .child(div().flex_none().text_size(10).font_family(mono).text_color(p.inkMuted).child(`${headerMeta.countText} · ${headerMeta.hintText}`));
+
+    return renderDropdownPopover({
+      overlayId: "review-nav-disambig-overlay",
+      menuId: "review-nav-disambig-menu",
+      top: pos.top,
+      left: pos.left,
+      anchor: "left",
+      minWidth: effectiveMinW,
+      maxWidth: 460,
+      maxHeight: effectiveMaxH,
+      panelWidth: safeContainerW,
+      marginX: 24,
+      items,
+      header: headerEl,
+      headerHeight,
+      headerTitle: headerMeta.title,
+      scrollHandle: this.reviewNavDropdownScroll,
+      monoFont: mono,
+      t,
+      onClose: (_e, closeCx) => {
+        this.reviewNavDisambig = null;
+        closeCx?.notify?.();
+      },
+    });
+  }
+
+  diffRow(rowObj, rowIndex, t, p, dt, commentMap, activeOpenKey = null, wrapCols = 96, expectedHeight = REVIEW_ROW_HEIGHT, openFile = null, diffRowLayout = null) {
     const { kind, number, text, tokens, gap } = rowObj;
     const openKey = activeOpenKey || this.open || "none";
     const rowId = `diff-row-${openKey}-${rowIndex}`;
@@ -4938,7 +5584,12 @@ export default class ChangesReview extends View {
     }
     const segments = cachedWrap.segments;
 
-    const renderSegContent = (seg) => {
+    const isHighlightedRow = Boolean(
+      this.reviewHighlightRowIndex === rowIndex ||
+      (this.reviewHighlightLine !== null && number === this.reviewHighlightLine && (!this.reviewHighlightSide || this.reviewHighlightSide === rowSide))
+    );
+
+    const renderSegContent = (seg, wrapIdx = 0) => {
       if (!hasTokens) {
         return div().flex_1().min_w(0).overflow_hidden().whitespace_nowrap()
           .text_color(diffColor || p.inkPrimary)
@@ -4952,27 +5603,91 @@ export default class ChangesReview extends View {
       const spanEls = new Array(seg.length);
       for (let i = 0; i < seg.length; i++) {
         const sp = seg[i];
+        const segKind = sp[0];
+        const segText = sp[1] || "\u00a0";
+        const meta = sp[2] || null;
+        const isNavigable = Boolean(meta?.nav && openFile && number !== undefined);
+        const tokenCol = Number.isFinite(Number(meta?.col)) ? Number(meta.col) : 1;
+        const isNavTargetMatch = Boolean(
+          isHighlightedRow &&
+          this.reviewHighlightSymbol &&
+          segText === this.reviewHighlightSymbol &&
+          (!this.reviewHighlightCol || tokenCol === Number(this.reviewHighlightCol))
+        );
+
+        if (!isNavigable) {
+          spanEls[i] = div()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(syntaxTokenColor(segKind, t))
+            .when(isNavTargetMatch, (el) => el.bg(p.signalRed).text_color(p.accentForeground).rounded(2).font_semibold())
+            .child(segText);
+          continue;
+        }
+
+        const tokenKey = `rev:${rowIndex}:${wrapIdx}:${tokenCol}:${segText}`;
+        const isHoveredNav = Boolean(this.reviewCtrlHeld && this.reviewHoveredTokenKey === tokenKey);
+
         spanEls[i] = div()
+          .id(`rev-tok-${rowIndex}-${wrapIdx}-${i}`)
           .flex_none()
           .whitespace_nowrap()
-          .text_color(syntaxTokenColor(sp[0], t))
-          .child(sp[1] || "\u00a0");
+          .text_color(syntaxTokenColor(segKind, t))
+          .when(isNavTargetMatch && !isHoveredNav, (el) =>
+            el.bg(p.signalRed).text_color(p.accentForeground).rounded(2).font_semibold()
+          )
+          .when(isHoveredNav, (el) =>
+            el.cursor_pointer().underline().text_color(p.signalRedInk)
+          )
+          .on_hover((hovered, hoverCx) => {
+            this.handleReviewTokenHover(hovered ? tokenKey : null, tokenKey, hoverCx);
+          })
+          .on_mouse_down("left", (e, _downCx) => {
+            this._pendingTokenPointerDown = {
+              key: tokenKey,
+              bounds: e?.bounds || null,
+              position: e?.position || null,
+            };
+          })
+          .on_click((e, clickCx) => {
+            const mods = e?.modifiers || e;
+            if (!isNavModifierHeld(mods) && !this.reviewCtrlHeld) return;
+            clickCx?.stop_propagation?.();
+            const downMeta = this._pendingTokenPointerDown?.key === tokenKey ? this._pendingTokenPointerDown : null;
+            this._pendingTokenPointerDown = null;
+            this.handleReviewTokenClick(
+              {
+                line: number,
+                col: tokenCol,
+                symbol: segText,
+                side: rowSide,
+                tokenKey,
+                bounds: downMeta?.bounds || e?.bounds || null,
+                position: downMeta?.position || null,
+              },
+              openFile,
+              diffRowLayout,
+              clickCx,
+            );
+          })
+          .child(segText);
       }
       return h_flex().flex_1().min_w(0).overflow_hidden().items_center().children(spanEls);
     };
 
-    const buildVisualSubRow = (seg, isFirstSeg, applyOuterFrame) =>
+    const buildVisualSubRow = (seg, isFirstSeg, applyOuterFrame, wrapIdx = 0) =>
       h_flex().w_full().h(REVIEW_ROW_HEIGHT).flex_none().items_center().gap(6).pr(14)
         .when(applyOuterFrame, (e) => e
           .border_l(2)
-          .border_color(edgeColor || p.surface)
+          .border_color(isHighlightedRow ? p.signalRed : (edgeColor || p.surface))
           .when(Boolean(rowBg), (b) => b.bg(rowBg))
           .when(Boolean(existing) || Boolean(isActive), (b) => b.bg(p.recessed))
+          .when(isHighlightedRow, (b) => b.bg(withHexAlpha(p.signalRed, 0.14)))
           .hover((s) => s.bg(hoverBg))
         )
         .child(
           div().w(36).pr(6).flex_none().border_r(1).border_color(p.line).text_right()
-            .text_color(existing || isActive ? p.inkPrimary : diffColor || p.inkMuted)
+            .text_color(isHighlightedRow ? p.signalRedInk : (existing || isActive ? p.inkPrimary : diffColor || p.inkMuted))
             .child(!isFirstSeg || number === undefined ? "\u00a0" : String(number))
         )
         .child(
@@ -5017,25 +5732,29 @@ export default class ChangesReview extends View {
               )
           );
         })
-        .child(renderSegContent(seg));
+        .child(renderSegContent(seg, wrapIdx));
 
     const codeHeight = Math.max(1, segments.length) * REVIEW_ROW_HEIGHT;
     const row = segments.length <= 1
-      ? buildVisualSubRow(segments[0], true, true)
+      ? buildVisualSubRow(segments[0], true, true, 0)
       : v_flex().w_full().h(codeHeight).flex_none().overflow_hidden()
           .border_l(2)
-          .border_color(edgeColor || p.surface)
+          .border_color(isHighlightedRow ? p.signalRed : (edgeColor || p.surface))
           .when(Boolean(rowBg), (b) => b.bg(rowBg))
           .when(Boolean(existing) || Boolean(isActive), (b) => b.bg(p.recessed))
+          .when(isHighlightedRow, (b) => b.bg(withHexAlpha(p.signalRed, 0.14)))
           .hover((s) => s.bg(hoverBg))
-          .children(segments.map((seg, idx) => buildVisualSubRow(seg, idx === 0, false)));
+          .children(segments.map((seg, idx) => buildVisualSubRow(seg, idx === 0, false, idx)));
 
     if (!existing) {
       return row
         .id(rowId)
         .when(isCommentable, (e) => e
           .cursor_pointer()
-          .on_click((_e, clickCx) => this.handleDiffRowActivate(rowIndex, openKey, clickCx))
+          .on_click((ev, clickCx) => {
+            if (isNavModifierHeld(ev?.modifiers || ev) || this.reviewCtrlHeld) return;
+            this.handleDiffRowActivate(rowIndex, openKey, clickCx);
+          })
         );
     }
 
@@ -5045,7 +5764,10 @@ export default class ChangesReview extends View {
 
     return v_flex().id(rowId).w_full().h(totalRowH).flex_none().overflow_hidden()
       .cursor_pointer()
-      .on_click((_e, clickCx) => this.handleDiffRowActivate(rowIndex, openKey, clickCx))
+      .on_click((ev, clickCx) => {
+        if (isNavModifierHeld(ev?.modifiers || ev) || this.reviewCtrlHeld) return;
+        this.handleDiffRowActivate(rowIndex, openKey, clickCx);
+      })
       .child(row)
       .child(
         h_flex().w_full().min_w(0).h(commentBoxH).pl(12).pr(16).py(6).bg(p.canvas).border_y(1).border_color(p.line)
@@ -5373,6 +6095,36 @@ export default class ChangesReview extends View {
     return v_flex().id("review-tab-viewer").size_full().min_h(0).rounded(0).overflow_hidden().relative()
       .font_family(fonts.sans).bg(p.surface).text_color(p.inkPrimary).text_size(12.5)
       .track_focus(this.handle)
+      .on_modifiers_changed((e, modCx) => {
+        const nextCtrl = isNavModifierHeld(e?.modifiers || e);
+        if (nextCtrl !== Boolean(this.reviewCtrlHeld)) {
+          this.reviewCtrlHeld = nextCtrl;
+          modCx.notify();
+        }
+      })
+      .on_mouse_move((e, moveCx) => {
+        if (e?.bounds) this._reviewContainerBounds = e.bounds;
+        if (e?.local_position) this._reviewLastPointer = e.local_position;
+        else if (e?.position && e?.bounds) {
+          this._reviewLastPointer = { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y };
+        }
+        let dirty = false;
+        const nextCtrl = isNavModifierHeld(e?.modifiers || e);
+        if (nextCtrl !== Boolean(this.reviewCtrlHeld)) {
+          this.reviewCtrlHeld = nextCtrl;
+          dirty = true;
+        }
+        const drag = this.diffScrollbarDrag;
+        if (drag && Number.isFinite(e?.position?.y)) {
+          const thumbTop = (e.position.y - drag.trackTopY) - drag.grabOffsetY;
+          const nextPx = resolveDiffScrollbarDragPx(thumbTop, drag.trackHeight, drag.thumbHeight, drag.maxScrollPx);
+          if (nextPx !== this.diffScrollPx) {
+            this.diffScrollPx = nextPx;
+            dirty = true;
+          }
+        }
+        if (dirty) moveCx.notify();
+      })
       .on_size_change((size, cx) => {
         const zoom = Math.max(0.25, Number(settings()?.zoom) || 1);
         const w = Math.round((size?.width || 0) / zoom);
@@ -5386,25 +6138,55 @@ export default class ChangesReview extends View {
         }
       })
       .when(Boolean(this.diffScrollbarDrag), (el) =>
-        el
-          .on_mouse_move((e, moveCx) => {
-            const drag = this.diffScrollbarDrag;
-            if (!drag || !Number.isFinite(e?.position?.y)) return;
-            const thumbTop = (e.position.y - drag.trackTopY) - drag.grabOffsetY;
-            const nextPx = resolveDiffScrollbarDragPx(thumbTop, drag.trackHeight, drag.thumbHeight, drag.maxScrollPx);
-            if (nextPx !== this.diffScrollPx) {
-              this.diffScrollPx = nextPx;
-              moveCx.notify();
-            }
-          })
-          .on_mouse_up("left", (_e, upCx) => {
-            if (this.diffScrollbarDrag) {
-              this.diffScrollbarDrag = null;
-              upCx.notify();
-            }
-          })
+        el.on_mouse_up("left", (_e, upCx) => {
+          if (this.diffScrollbarDrag) {
+            this.diffScrollbarDrag = null;
+            upCx.notify();
+          }
+        })
       )
       .on_key_down((e, cx) => {
+        if (this.reviewNavDisambig && Array.isArray(this.reviewNavDisambig.candidates) && this.reviewNavDisambig.candidates.length > 0) {
+          const key = String(e.key || "").toLowerCase();
+          if (key === "escape") {
+            this.reviewNavDisambig = null;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+          if (key === "down" || key === "arrowdown") {
+            const count = this.reviewNavDisambig.candidates.length;
+            this.reviewNavDisambig = {
+              ...this.reviewNavDisambig,
+              selectedIndex: Math.min(count - 1, (this.reviewNavDisambig.selectedIndex || 0) + 1),
+            };
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+          if (key === "up" || key === "arrowup") {
+            this.reviewNavDisambig = {
+              ...this.reviewNavDisambig,
+              selectedIndex: Math.max(0, (this.reviewNavDisambig.selectedIndex || 0) - 1),
+            };
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+          if (key === "enter") {
+            const count = this.reviewNavDisambig.candidates.length;
+            const pickIdx = Math.max(0, Math.min(count - 1, this.reviewNavDisambig.selectedIndex || 0));
+            const pick = this.reviewNavDisambig.candidates[pickIdx];
+            const dis = this.reviewNavDisambig;
+            this.reviewNavDisambig = null;
+            if (pick) {
+              this.openReviewNavTarget(pick, dis.openFile, dis.diffRowLayout, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+        }
         if (!markdownActive && e.key === "escape" && (this.typingComment || this.activeComment)) {
           this.cancelActiveComment(cx);
           this.handle.focus();
@@ -5504,7 +6286,7 @@ export default class ChangesReview extends View {
               if (diffSlice && diffRowLayout && this.rows.length > 0) {
                 for (let i = diffSlice.start; i < diffSlice.end; i++) {
                   visibleRowEls.push(
-                    this.diffRow(this.rows[i], i, t, p, dt, commentMap, openKey, wrapCols, diffRowLayout.heights[i])
+                    this.diffRow(this.rows[i], i, t, p, dt, commentMap, openKey, wrapCols, diffRowLayout.heights[i], openFile, diffRowLayout)
                   );
                 }
               }
@@ -5627,6 +6409,30 @@ export default class ChangesReview extends View {
       )
       .when(!markdownActive && Boolean(this.activeComment && this.activeComment.fileKey === openKey), (el) =>
         el.child(this.renderCommentComposer(p, commentMap, openKey))
+      )
+      .when(Boolean(this.reviewNavLoading && !this.reviewNavDisambig), (el) =>
+        el.child(
+          this.renderReviewNavLoadingIndicator(
+            t,
+            p,
+            Math.max(240, Number(this._reviewContainerBounds?.width) || Number(this.viewerWidth) || 900),
+            Math.max(200, Number(this._reviewContainerBounds?.height) || ((Number(this.diffViewportHeight) || 540) + 36)),
+          )
+        )
+      )
+      .when(Boolean(this.reviewNavNotice), (el) =>
+        el.child(this.renderReviewNavToastBanner(p))
+      )
+      .when(Boolean(this.reviewNavDisambig), (el) =>
+        el.child(
+          this.renderReviewNavDisambigPopover(
+            t,
+            p,
+            mono,
+            Math.max(240, Number(this._reviewContainerBounds?.width) || Number(this.viewerWidth) || 900),
+            Math.max(200, Number(this._reviewContainerBounds?.height) || ((Number(this.diffViewportHeight) || 540) + 36)),
+          )
+        )
       )
       .when(Boolean(this.viewerContextMenu), (el) =>
         el.child(

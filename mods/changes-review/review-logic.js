@@ -23,7 +23,9 @@ import {
   diffSyntaxTokenColor,
   expandCodeTabs,
   tokenizeCodeLine,
+  tokenizeInteractiveCodeLine,
 } from "./code-syntax.js";
+import { detectNavLanguage } from "./code-nav-logic.js";
 import { getDiffMarkdownPlan } from "./markdown-view-logic.js";
 import {
   READ_GIT_FLAGS,
@@ -76,9 +78,15 @@ export {
 
 export const MAX_DIFF_SYNTAX_LINE_CHARS = MAX_PREVIEW_SYNTAX_LINE_CHARS;
 export const MAX_DIFF_RENDER_LINE_CHARS = MAX_PREVIEW_RENDER_LINE_CHARS;
+export const MAX_DIFF_INTERACTIVE_NAV_ROWS = 4000;
 
 // Linear single-pass lexer that preserves exact characters and avoids regex backtracking.
-export function tokenizeDiffLine(rawText, ext, mdState = null) {
+export function tokenizeDiffLine(rawText, ext, mdState = null, options = null) {
+  if (options?.interactive) {
+    return tokenizeInteractiveCodeLine(rawText, ext, mdState, {
+      maxLineChars: MAX_DIFF_SYNTAX_LINE_CHARS,
+    });
+  }
   return tokenizeCodeLine(rawText, ext, mdState, {
     maxLineChars: MAX_DIFF_SYNTAX_LINE_CHARS,
   });
@@ -100,11 +108,13 @@ const DIFF_HUNK_POS_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)/;
 export function diffRows(lines, filePath = "") {
   const ext = getFileExt(filePath);
   const isMd = isMarkdownExt(ext);
+  const interactiveNav = !isMd && Boolean(detectNavLanguage(filePath || ext));
   const oldMdState = isMd ? createMarkdownState() : null;
   const newMdState = isMd ? createMarkdownState() : null;
   let old = 0;
   let next = 0;
   let hasHunk = false;
+  let interactiveCount = 0;
 
   return lines.map((rawLine) => {
     const line = typeof rawLine === "string"
@@ -143,17 +153,23 @@ export function diffRows(lines, filePath = "") {
     const kind = line[0];
     if (kind === "-") {
       const code = expandCodeTabs(line.slice(1) || " ");
-      return { kind, number: old++, text: code, tokens: tokenizeDiffLine(code, ext, oldMdState) };
+      const allowInteractive = interactiveNav && interactiveCount < MAX_DIFF_INTERACTIVE_NAV_ROWS;
+      if (allowInteractive) interactiveCount += 1;
+      return { kind, number: old++, text: code, tokens: tokenizeDiffLine(code, ext, oldMdState, { interactive: allowInteractive }) };
     }
     if (kind === "+") {
       const code = expandCodeTabs(line.slice(1) || " ");
-      return { kind, number: next++, text: code, tokens: tokenizeDiffLine(code, ext, newMdState) };
+      const allowInteractive = interactiveNav && interactiveCount < MAX_DIFF_INTERACTIVE_NAV_ROWS;
+      if (allowInteractive) interactiveCount += 1;
+      return { kind, number: next++, text: code, tokens: tokenizeDiffLine(code, ext, newMdState, { interactive: allowInteractive }) };
     }
     if (kind === " ") {
       old++;
       const code = expandCodeTabs(line.slice(1) || " ");
       if (isMd) advanceMarkdownState(code, oldMdState);
-      return { kind, number: next++, text: code, tokens: tokenizeDiffLine(code, ext, newMdState) };
+      const allowInteractive = interactiveNav && interactiveCount < MAX_DIFF_INTERACTIVE_NAV_ROWS;
+      if (allowInteractive) interactiveCount += 1;
+      return { kind, number: next++, text: code, tokens: tokenizeDiffLine(code, ext, newMdState, { interactive: allowInteractive }) };
     }
     return { kind: "", text: expandCodeTabs(line) };
   });
@@ -3388,7 +3404,12 @@ export function expandDiffGapInRows(
   gapIndex,
   direction,
   sourceLines,
-  { step = DEFAULT_CONTEXT_EXPAND_STEP, filePath = "", anchorPreference = "below" } = {},
+  {
+    step = DEFAULT_CONTEXT_EXPAND_STEP,
+    filePath = "",
+    anchorPreference = "below",
+    maxInteractiveRows = MAX_DIFF_INTERACTIVE_NAV_ROWS,
+  } = {},
 ) {
   const src = Array.isArray(rows) ? rows : [];
   if (!Number.isInteger(gapIndex) || gapIndex < 0 || gapIndex >= src.length) {
@@ -3449,7 +3470,21 @@ export function expandDiffGapInRows(
   }
 
   const ext = getFileExt(filePath);
-  const mdState = isMarkdownExt(ext) ? createMarkdownState() : null;
+  const isMd = isMarkdownExt(ext);
+  const interactiveNav = !isMd && Boolean(detectNavLanguage(filePath || ext));
+  const interactiveLimit = Number.isFinite(Number(maxInteractiveRows)) && Number(maxInteractiveRows) >= 0
+    ? Math.floor(Number(maxInteractiveRows))
+    : MAX_DIFF_INTERACTIVE_NAV_ROWS;
+  let interactiveCount = 0;
+  if (interactiveNav) {
+    for (let i = 0; i < src.length; i += 1) {
+      const r = src[i];
+      if (r && (r.kind === "+" || r.kind === "-" || r.kind === " ")) {
+        interactiveCount += 1;
+      }
+    }
+  }
+  const mdState = isMd ? createMarkdownState() : null;
   if (mdState) {
     for (let priorLine = 1; priorLine < sliceStart; priorLine += 1) {
       const priorRaw = sourceLines[priorLine - 1] ?? "";
@@ -3460,11 +3495,13 @@ export function expandDiffGapInRows(
   for (let lineNo = sliceStart; lineNo <= sliceEnd; lineNo += 1) {
     const raw = sourceLines[lineNo - 1] ?? "";
     const code = expandCodeTabs(raw || " ");
+    const allowInteractive = interactiveNav && interactiveCount < interactiveLimit;
+    if (allowInteractive) interactiveCount += 1;
     newContextRows.push({
       kind: " ",
       number: lineNo,
       text: code,
-      tokens: tokenizeDiffLine(code, ext, mdState),
+      tokens: tokenizeDiffLine(code, ext, mdState, { interactive: allowInteractive }),
       expandedContext: true,
     });
   }
@@ -3891,4 +3928,219 @@ export function shouldRefreshReviewOnShow({
     return { shouldRefresh: true, refreshSignals: false, reason: "bus-changed" };
   }
   return { shouldRefresh: false, refreshSignals: false, reason: "clean" };
+}
+
+/**
+ * Resolve normalized absolute file path for an open diff file descriptor.
+ */
+export function resolveReviewDiffNavTargetPath(openFile, { useOldPath = false } = {}) {
+  if (!openFile) return "";
+  const rel = String((useOldPath ? (openFile.oldPath || openFile.path) : openFile.path) || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "");
+  const root = String(openFile.repoRoot || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!rel) return root;
+  if (/^[A-Za-z]:\//.test(rel) || rel.startsWith("/")) return rel;
+  if (!root) return rel;
+  return `${root}/${rel}`;
+}
+
+/**
+ * Build `<baseHash>:<oldPath||path>` spec for reading removed `-` line source from Git history.
+ */
+export function buildReviewBaseGitShowRef(openFile) {
+  if (!openFile || !openFile.baseHash) return null;
+  const rel = String(openFile.oldPath || openFile.path || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "");
+  if (!rel) return null;
+  return `${openFile.baseHash}:${rel}`;
+}
+
+/**
+ * Find the diff row index corresponding to `targetLine`, preferring `preferredSide` ("old" | "new").
+ */
+export function findDiffRowIndexForLine(rows, targetLine, preferredSide = "new") {
+  if (!Array.isArray(rows) || rows.length === 0) return -1;
+  const target = Math.floor(Number(targetLine) || 0);
+  if (target < 1) return -1;
+  let fallback = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i];
+    if (!r || r.number !== target) continue;
+    const isCodeRow = r.kind === "+" || r.kind === "-" || r.kind === " ";
+    if (!isCodeRow) continue;
+    const side = r.kind === "-" ? "old" : "new";
+    if (side === preferredSide) return i;
+    if (fallback < 0) fallback = i;
+  }
+  return fallback;
+}
+
+/**
+ * Compute centered `diffScrollPx` for scrolling to `rowIndex` in a variable-height diff layout.
+ */
+export function computeDiffScrollTargetPx(layout, rowIndex, viewportHeightPx = 540) {
+  if (!layout || !Array.isArray(layout.offsets) || rowIndex < 0 || rowIndex >= layout.offsets.length) {
+    return 0;
+  }
+  const vpH = Math.max(80, Number(viewportHeightPx) || 540);
+  const maxScrollPx = Math.max(0, (Number(layout.totalHeight) || 0) - vpH);
+  const rowTop = Number(layout.offsets[rowIndex]) || 0;
+  const centered = Math.round(rowTop - vpH * 0.35);
+  return Math.max(0, Math.min(maxScrollPx, centered));
+}
+
+/**
+ * Build adaptive dropdown items for multi-target symbol navigation inside changes-review.
+ */
+export function buildReviewDisambiguationItems(candidates, currentRoot = "", currentServiceName = "") {
+  if (!Array.isArray(candidates) || candidates.length === 0) return [];
+  const normCurrentRoot = String(currentRoot || "").replace(/\\/g, "/").replace(/\/+$/, "");
+
+  return candidates.map((cand, idx) => {
+    const normPath = String(cand?.filePath || cand?.path || "").replace(/\\/g, "/");
+    const candRoot = String(cand?.root || cand?.serviceRoot || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    let relPath = normPath;
+    if (candRoot && normPath.startsWith(`${candRoot}/`)) {
+      relPath = normPath.slice(candRoot.length + 1);
+    } else if (normCurrentRoot && normPath.startsWith(`${normCurrentRoot}/`)) {
+      relPath = normPath.slice(normCurrentRoot.length + 1);
+    }
+    const baseName = relPath.split("/").filter(Boolean).pop() || relPath || "file";
+    const sym = cand?.name || cand?.symbol || "";
+    const container = cand?.containerName || "";
+    const label = container && sym ? `${container}.${sym}` : (sym || baseName);
+    const sig = typeof cand?.signature === "string" ? cand.signature.trim() : "";
+    const meta = sig && sig !== label
+      ? (sig.length > 64 ? `${sig.slice(0, 61)}...` : sig)
+      : (cand?.kind || "");
+    const svcName = cand?.serviceName || "";
+    const badge = svcName && svcName !== currentServiceName ? svcName : "";
+    const line = Math.max(1, Number(cand?.line) || 1);
+    const column = Math.max(1, Number(cand?.column) || 1);
+
+    return {
+      id: `review-nav-cand-${idx}-${normPath}:${line}:${column}`,
+      label,
+      meta,
+      subline: `${relPath}:${line}`,
+      badge,
+      rightText: `:${line}`,
+      height: 44,
+      fontMedium: true,
+      selected: idx === 0,
+      candidate: cand,
+    };
+  });
+}
+
+/**
+ * Build header metadata for the changes-review symbol disambiguation popover.
+ */
+export function buildReviewDisambiguationHeader({ symbol = "", mode = "", count = 0 } = {}) {
+  const sym = typeof symbol === "string" ? symbol.trim() : "";
+  const rawMode = String(mode || "").toLowerCase();
+  let title = sym ? `Go to ${sym}` : "Select target";
+  if (rawMode === "implementations" || rawMode === "implementation") {
+    title = sym ? `Implementations of ${sym}` : "Implementations";
+  } else if (rawMode === "declarations" || rawMode === "declaration") {
+    title = sym ? `Declarations of ${sym}` : "Declarations";
+  } else if (rawMode === "references" || rawMode === "usages") {
+    title = sym ? `Usages of ${sym}` : "Usages";
+  }
+  const n = Math.max(0, Number(count) || 0);
+  return {
+    title,
+    countText: `${n} ${n === 1 ? "match" : "matches"}`,
+    hintText: "↑↓ · Enter · Esc",
+  };
+}
+
+/**
+ * Build non-blocking status feedback for unresolved or no-op symbol navigation in changes-review.
+ */
+export function buildReviewNavNotice(navResult, context = null, intent = "") {
+  const symbol = context?.symbol || navResult?.context?.symbol || "";
+  if (!navResult || navResult.status === "not-found") {
+    return {
+      level: "warn",
+      message: symbol
+        ? `No declaration or implementation found for "${symbol}"`
+        : "No declaration or implementation found",
+    };
+  }
+  if (navResult.status === "external") {
+    const pkg = navResult.externalPackage || symbol || "external library";
+    return {
+      level: "info",
+      message: `External declaration (${pkg}) — outside workspace sources`,
+    };
+  }
+  if (navResult.status === "already-there") {
+    const label = intent === "implementation" ? "implementation" : "declaration";
+    return {
+      level: "info",
+      message: symbol ? `Already at ${label} of "${symbol}"` : `Already at ${label}`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Compute container-local anchor rect from a clicked diff token event's bounds/position.
+ */
+export function computeReviewNavAnchorRect(tokenInfo, containerBounds = null, lastPointer = null) {
+  const tb = tokenInfo?.bounds;
+  if (
+    tb &&
+    containerBounds &&
+    Number.isFinite(Number(tb.x)) &&
+    Number.isFinite(Number(tb.y)) &&
+    Number.isFinite(Number(containerBounds.x)) &&
+    Number.isFinite(Number(containerBounds.y))
+  ) {
+    const x = Number(tb.x) - Number(containerBounds.x);
+    const y = Number(tb.y) - Number(containerBounds.y);
+    const h = Number.isFinite(Number(tb.height)) && Number(tb.height) > 0 ? Number(tb.height) : 20;
+    return { x, y, bottomY: y + h };
+  }
+  const pos = tokenInfo?.position;
+  if (
+    pos &&
+    containerBounds &&
+    Number.isFinite(Number(pos.x)) &&
+    Number.isFinite(Number(pos.y)) &&
+    Number.isFinite(Number(containerBounds.x)) &&
+    Number.isFinite(Number(containerBounds.y))
+  ) {
+    const x = Number(pos.x) - Number(containerBounds.x);
+    const y = Number(pos.y) - Number(containerBounds.y);
+    return { x, y: y - 10, bottomY: y + 10 };
+  }
+  if (lastPointer && Number.isFinite(Number(lastPointer.x)) && Number.isFinite(Number(lastPointer.y))) {
+    const x = Number(lastPointer.x);
+    const y = Number(lastPointer.y);
+    return { x, y: y - 10, bottomY: y + 10 };
+  }
+  return null;
+}
+
+/**
+ * Find an already-open file viewer tab in the same space for `absPath` to avoid duplicates.
+ */
+export function findMatchingOpenFileTabForReview(openFileTabs, spaceTabIds, filePaneTabIds, absPath, isWindows = false) {
+  if (!openFileTabs || typeof openFileTabs !== "object" || !absPath) return null;
+  const targetCmp = normCmpStr(absPath, isWindows);
+  if (!targetCmp) return null;
+  for (const [tabId, entry] of Object.entries(openFileTabs)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (spaceTabIds && !spaceTabIds.has(tabId)) continue;
+    if (filePaneTabIds && !filePaneTabIds.has(tabId)) continue;
+    const entryAbs = normCmpStr(entry.absPath || entry.path || "", isWindows);
+    if (entryAbs && entryAbs === targetCmp) {
+      return { tabId, entry };
+    }
+  }
+  return null;
 }

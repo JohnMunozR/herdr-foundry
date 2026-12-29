@@ -35,6 +35,13 @@ import {
   cloneSyntaxState,
   getSyntaxStateTag,
 } from "./code-syntax.js";
+import {
+  buildPendingFileOpenKey,
+  prunePendingFileOpens,
+  findActivePendingFileOpen,
+  recordPendingFileOpen,
+  isPendingFileOpenInFlight,
+} from "./code-nav-logic.js";
 import { wrapStyledSpans } from "./code-wrap.js";
 import {
   MAX_CASCADE_DEPTH,
@@ -468,14 +475,16 @@ export function openFileInTab({
   }
 
   const viewerKey = buildFileViewerKey(normRoot, absPath, isWin);
-  const pendingKey = `${resolvedSpaceId}::${viewerKey}`;
+  const pendingKey = buildPendingFileOpenKey(resolvedSpaceId, viewerKey, isWin);
   const now = Date.now();
   for (const [k, pending] of PENDING_VIEWER_OPENS) {
     if (!pending || (now - pending.ts) > 1500) {
       PENDING_VIEWER_OPENS.delete(k);
     }
   }
-  const pendingEntry = PENDING_VIEWER_OPENS.get(pendingKey);
+  const rawSharedPending = asPlainObject(shared("foundry.pendingFileOpens"));
+  const { pending: prunedSharedPending, changed: sharedPendingChanged } = prunePendingFileOpens(rawSharedPending, now);
+  const pendingEntry = PENDING_VIEWER_OPENS.get(pendingKey) || findActivePendingFileOpen(prunedSharedPending, pendingKey, now);
   if (pendingEntry) {
     const unclaimedTab = (targetSpace.tabs || []).find(
       t => t?.id && filePaneTabIds.has(t.id) && !prunedTabs[t.id] && (!ACTIVE_VIEWER_CLAIMS.has(t.id) || ACTIVE_VIEWER_CLAIMS.get(t.id) === pendingEntry.viewerId)
@@ -484,12 +493,18 @@ export function openFileInTab({
       if (prunedChanged) {
         setShared("foundry.openFileTabs", prunedTabs);
       }
+      if (sharedPendingChanged) {
+        setShared("foundry.pendingFileOpens", prunedSharedPending);
+      }
       run("tab.select", { id: unclaimedTab.id });
       return { reused: true, tabId: unclaimedTab.id, absPath };
     }
-    if (shouldReuseInFlightPendingViewerOpen(pendingEntry, now)) {
+    if (shouldReuseInFlightPendingViewerOpen(pendingEntry, now) || isPendingFileOpenInFlight(pendingEntry, now)) {
       if (prunedChanged) {
         setShared("foundry.openFileTabs", prunedTabs);
+      }
+      if (sharedPendingChanged) {
+        setShared("foundry.pendingFileOpens", prunedSharedPending);
       }
       return { reused: true, pending: true, absPath };
     }
@@ -509,7 +524,7 @@ export function openFileInTab({
   const resolvedColumn = Number.isFinite(colNum) && colNum >= 1 ? Math.floor(colNum) : null;
   const resolvedHighlight = typeof highlightSymbol === "string" && highlightSymbol ? highlightSymbol : null;
 
-  PENDING_VIEWER_OPENS.set(pendingKey, {
+  const claimEntry = {
     viewerId,
     spaceId: resolvedSpaceId,
     key: viewerKey,
@@ -517,7 +532,9 @@ export function openFileInTab({
     column: resolvedColumn,
     highlightSymbol: resolvedHighlight,
     ts: now,
-  });
+  };
+  PENDING_VIEWER_OPENS.set(pendingKey, claimEntry);
+  setShared("foundry.pendingFileOpens", recordPendingFileOpen(prunedSharedPending, pendingKey, claimEntry, now));
 
   run("tab.new", {
     space: resolvedSpaceId,
