@@ -1,5 +1,5 @@
 // Interactive GPUI code viewer and symbol-navigation rendering components.
-import { div } from "gpui-kit";
+import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { syntaxTokenStyle } from "./code-syntax.js";
 import { BLAME_GUTTER_WIDTH, formatBlameGutterEntry } from "./git-blame-logic.js";
@@ -594,6 +594,58 @@ export function renderCodeViewerBody({
           )
       )
     );
+}
+
+/**
+ * Render subtle non-blocking loading indicator when async symbol resolution exceeds 300ms.
+ */
+export function renderNavLoadingIndicator({
+  id = "viewer-nav-loading",
+  t,
+  loading = null,
+  containerWidth = 760,
+  containerHeight = 560,
+}) {
+  if (!loading) return null;
+  const p = resolveEditorialPalette(t);
+  const label = loading.symbol ? `Resolving ${loading.symbol}…` : "Resolving symbol…";
+  const anchor = loading.anchorRect || null;
+  const pillWidth = Math.min(260, Math.max(150, label.length * 7 + 44));
+  const pillHeight = 28;
+  const hasAnchor = Boolean(anchor && Number.isFinite(Number(anchor.x)) && Number.isFinite(Number(anchor.y)));
+  const left = hasAnchor
+    ? Math.max(10, Math.min(Math.max(10, containerWidth - pillWidth - 12), Math.round(Number(anchor.x))))
+    : null;
+  const top = hasAnchor
+    ? Math.max(
+        38,
+        Math.min(
+          Math.max(38, containerHeight - pillHeight - 12),
+          Math.round(Number(anchor.bottomY || (Number(anchor.y) + 20)) + 4)
+        )
+      )
+    : null;
+
+  const pill = h_flex()
+    .id(id)
+    .px(10)
+    .py(5)
+    .gap(7)
+    .items_center()
+    .rounded(RADIUS_SM)
+    .bg(p.surface)
+    .border_1()
+    .border_color(p.lineStrong)
+    .shadow_md()
+    .text_size(11)
+    .text_color(p.inkSecondary)
+    .child(svg("mods/files-search/spinner.svg").size(11).flex_none().spin(900))
+    .child(div().flex_1().min_w(0).truncate().child(label));
+
+  if (hasAnchor && left !== null && top !== null) {
+    return div().absolute().left(left).top(top).child(pill);
+  }
+  return div().absolute().bottom(14).right(18).child(pill);
 }
 
 /**

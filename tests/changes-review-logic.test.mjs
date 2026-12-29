@@ -987,19 +987,30 @@ describe("changes-review review-logic", () => {
     assert.equal(parseReviewedFileRecord(null), null);
   });
 
-  test("mods/changes-review synced shared modules match shared/ verbatim and dropdown files are removed", async () => {
-    const { readFileSync, existsSync } = await import("node:fs");
+  test("mods/changes-review synced shared modules match shared/ verbatim", async () => {
+    const { readFileSync } = await import("node:fs");
     const { resolve, dirname } = await import("node:path");
     const { fileURLToPath } = await import("node:url");
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-    for (const file of ["code-wrap.js", "code-syntax.js", "markdown-syntax.js", "markdown-view-logic.js", "markdown-view.js"]) {
+    for (const file of [
+      "code-wrap.js",
+      "code-syntax.js",
+      "markdown-syntax.js",
+      "markdown-view-logic.js",
+      "markdown-view.js",
+      "dropdown-logic.js",
+      "dropdown.js",
+      "code-nav-logic.js",
+      "code-nav-js.js",
+      "code-nav-python.js",
+      "code-nav-java.js",
+      "symbol-index.js",
+    ]) {
       const canonical = readFileSync(resolve(repoRoot, "shared", file), "utf8");
       const modCopy = readFileSync(resolve(repoRoot, "mods/changes-review", file), "utf8");
       assert.equal(modCopy, canonical, `mods/changes-review/${file} must match shared/${file} verbatim`);
     }
-    assert.equal(existsSync(resolve(repoRoot, "mods/changes-review/dropdown.js")), false);
-    assert.equal(existsSync(resolve(repoRoot, "mods/changes-review/dropdown-logic.js")), false);
   });
 
   test("tokenizeDiffLine delegates md and mdx prose to shared markdown syntax without code-keyword rainbow noise", () => {
@@ -1783,7 +1794,6 @@ describe("changes-review review-logic", () => {
     assert.equal(mainSource.includes("service-filter-bar"), false, "service filter pill bar must be removed");
     assert.equal(mainSource.includes("microservice-review-bar"), false, "sole repo bar must be removed");
     assert.equal(mainSource.includes("foundry.activeService"), false, "changes-review must not filter by activeService");
-    assert.equal(mainSource.includes("./dropdown.js"), false, "changes-review must not import dropdown.js");
     assert.equal(mainSource.includes('["add", "-A"]'), false, "commit drawer must not run git add -A");
     assert.ok(mainSource.includes('["add", "--", ...slice]'), "commit drawer must stage only explicit visible dirty paths");
     assert.ok(mainSource.includes('if (!visible) {\n      return div().id("changes");\n    }'), "renderPanel must short-circuit when hidden");

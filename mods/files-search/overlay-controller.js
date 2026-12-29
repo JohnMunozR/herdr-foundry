@@ -46,9 +46,13 @@ import {
   advanceSyntaxState,
   cloneSyntaxState,
 } from "./code-syntax.js";
+import {
+  NAV_LOADING_DELAY_MS,
+} from "./code-nav-logic.js";
 import { resolveCrossFileNavigation } from "./symbol-index.js";
 import {
   renderInteractiveTokenSegments,
+  renderNavLoadingIndicator,
   renderNavToastBanner,
   renderNavDisambiguationPopover,
 } from "./code-viewer.js";
@@ -116,6 +120,9 @@ export class OverlayController {
     this.previewDebounceTask = null;
     try { this.previewNoticeTask?.cancel(); } catch {}
     this.previewNoticeTask = null;
+    try { this.previewNavLoadingTask?.cancel(); } catch {}
+    this.previewNavLoadingTask = null;
+    this.previewNavLoading = null;
     try { this._resizeNotifyTask?.cancel(); } catch {}
     this._resizeNotifyTask = null;
     try { this._pendingPreviewScheduleTask?.cancel(); } catch {}
@@ -294,6 +301,9 @@ export class OverlayController {
     this._pendingPreviewScheduleKey = null;
     try { this.previewNoticeTask?.cancel(); } catch {}
     this.previewNoticeTask = null;
+    try { this.previewNavLoadingTask?.cancel(); } catch {}
+    this.previewNavLoadingTask = null;
+    this.previewNavLoading = null;
     this._previewMdCheckpoints = null;
     this.previewNavSeq = (this.previewNavSeq || 0) + 1;
     this.previewDisambig = null;
@@ -440,6 +450,9 @@ export class OverlayController {
   setPreviewNavNotice(notice, cx) {
     try { this.previewNoticeTask?.cancel(); } catch {}
     this.previewNoticeTask = null;
+    try { this.previewNavLoadingTask?.cancel(); } catch {}
+    this.previewNavLoadingTask = null;
+    this.previewNavLoading = null;
     this.previewNavNotice = notice || null;
     if (notice && cx?.timer) {
       this.previewNoticeTask = cx.timer.after(3200, timerCx => {
@@ -512,6 +525,24 @@ export class OverlayController {
       symbol: tokenInfo.symbol,
     };
 
+    const anchorRect = computeLocalAnchorRect(tokenInfo, this._overlayContainerBounds, this._overlayLastPointer);
+    try { this.previewNavLoadingTask?.cancel(); } catch {}
+    this.previewNavLoadingTask = null;
+    this.previewNavLoading = null;
+    if (cx?.timer) {
+      this.previewNavLoadingTask = cx.timer.after(NAV_LOADING_DELAY_MS, timerCx => {
+        this.previewNavLoadingTask = null;
+        if (this._overlayClosed || navSeq !== this.previewNavSeq) return;
+        this.previewNavLoading = {
+          symbol: tokenInfo.symbol || "",
+          line: tokenInfo.line,
+          col: tokenInfo.col,
+          anchorRect,
+        };
+        timerCx.notify();
+      });
+    }
+
     cx.spawn(async spawnCx => {
       try {
         const previewCacheKey = `${on || ""}::${absPath}`;
@@ -534,6 +565,9 @@ export class OverlayController {
         }
         if (this._overlayClosed || navSeq !== this.previewNavSeq) return;
         if (typeof sourceText !== "string") {
+          try { this.previewNavLoadingTask?.cancel(); } catch {}
+          this.previewNavLoadingTask = null;
+          this.previewNavLoading = null;
           this.setPreviewNavNotice(buildViewerNavigationNotice({ status: "not-found" }, { symbol: tokenInfo.symbol }), spawnCx);
           return;
         }
@@ -551,6 +585,9 @@ export class OverlayController {
           appHomeDir: getSafeAppHome(),
         });
         if (this._overlayClosed || navSeq !== this.previewNavSeq) return;
+        try { this.previewNavLoadingTask?.cancel(); } catch {}
+        this.previewNavLoadingTask = null;
+        this.previewNavLoading = null;
 
         if (result?.status === "ok" && result.best) {
           this.openPreviewDisambigCandidate(result.best, originEntry, spawnCx);
@@ -566,7 +603,7 @@ export class OverlayController {
             serviceName: originEntry.serviceName || "",
             symbol: tokenInfo.symbol || "",
             mode: result.mode || result?.context?.intent || null,
-            anchorRect: computeLocalAnchorRect(tokenInfo, this._overlayContainerBounds, this._overlayLastPointer),
+            anchorRect,
           };
           spawnCx.notify();
           return;
@@ -577,6 +614,9 @@ export class OverlayController {
         );
       } catch {
         if (!this._overlayClosed && navSeq === this.previewNavSeq) {
+          try { this.previewNavLoadingTask?.cancel(); } catch {}
+          this.previewNavLoadingTask = null;
+          this.previewNavLoading = null;
           this.setPreviewNavNotice(buildViewerNavigationNotice({ status: "not-found" }, { symbol: tokenInfo.symbol }), spawnCx);
         }
       }
@@ -1923,6 +1963,17 @@ export class OverlayController {
           )
           .when(!showRenderedMd && !this.previewLoading && !this.previewError && this.previewLines.length === 0, el =>
             el.child(div().p(20).text_center().text_size(12).text_color(p.inkMuted).child("Empty file"))
+          )
+          .when(Boolean(this.previewNavLoading && !this.previewDisambig), el =>
+            el.child(
+              renderNavLoadingIndicator({
+                id: "preview-nav-loading",
+                t,
+                loading: this.previewNavLoading,
+                containerWidth: Math.max(220, Number(this._overlayContainerBounds?.width) || 520),
+                containerHeight: Math.max(180, Number(this._overlayContainerBounds?.height) || 440),
+              })
+            )
           )
           .when(Boolean(this.previewNavNotice), el =>
             el.child(

@@ -16,15 +16,88 @@ import {
   dedupeNavCandidates,
   rankNavCandidates,
 } from "./code-nav-logic.js";
-import {
-  READ_GIT,
-  COMMON_IGNORE_GLOBS,
-  MAX_OVERLAY_FILES,
-  isRgAvailable,
-  markRgAvailable,
-  normPathStr,
-  runInBatches,
-} from "./indexer.js";
+
+const READ_GIT = [
+  "--no-optional-locks",
+  "-c", "core.fsmonitor=false",
+  "-c", "diff.autoRefreshIndex=false",
+];
+
+const COMMON_IGNORE_GLOBS = [
+  "--glob", "!.git",
+  "--glob", "!node_modules",
+  "--glob", "!.cache",
+  "--glob", "!target",
+  "--glob", "!build",
+  "--glob", "!.next",
+  "--glob", "!.nuxt",
+  "--glob", "!.svelte-kit",
+  "--glob", "!.turbo",
+  "--glob", "!.parcel-cache",
+  "--glob", "!.venv",
+  "--glob", "!venv",
+  "--glob", "!vendor",
+  "--glob", "!dist",
+  "--glob", "!coverage",
+  "--glob", "!.gradle",
+  "--glob", "!.idea",
+  "--glob", "!.vs",
+  "--glob", "!__pycache__",
+  "--glob", "!.pytest_cache",
+  "--glob", "!.mypy_cache",
+  "--glob", "!obj",
+  "--glob", "!.terraform",
+  "--glob", "!.angular",
+  "--glob", "!.nx",
+  "--glob", "!.cargo",
+  "--glob", "!.rustup",
+  "--glob", "!.npm",
+  "--glob", "!.pnpm-store",
+  "--glob", "!.bun",
+  "--glob", "!.local/share",
+  "--glob", "!.mozilla",
+];
+
+const MAX_OVERLAY_FILES = 12000;
+const RG_AVAILABLE_CACHE = new Map();
+const RG_AVAILABLE_TS = new Map();
+const RG_AVAILABLE_FAIL_TTL_MS = 60000;
+
+function isRgAvailable(onKey = "local") {
+  const key = onKey || "local";
+  const cached = RG_AVAILABLE_CACHE.get(key);
+  if (cached !== false) return cached;
+  const ts = RG_AVAILABLE_TS.get(key) || 0;
+  if (ts > 0 && Date.now() - ts >= RG_AVAILABLE_FAIL_TTL_MS) {
+    RG_AVAILABLE_CACHE.delete(key);
+    RG_AVAILABLE_TS.delete(key);
+    return undefined;
+  }
+  return false;
+}
+
+function markRgAvailable(onKey = "local", ok) {
+  const key = onKey || "local";
+  const boolOk = Boolean(ok);
+  RG_AVAILABLE_CACHE.set(key, boolOk);
+  if (boolOk) RG_AVAILABLE_TS.delete(key);
+  else RG_AVAILABLE_TS.set(key, Date.now());
+}
+
+function normPathStr(p) {
+  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+async function runInBatches(items, concurrency, fn, shouldStop) {
+  const results = [];
+  for (let i = 0; i < items.length; i += concurrency) {
+    if (shouldStop && shouldStop()) break;
+    const chunk = items.slice(i, i + concurrency);
+    const batchOut = await Promise.all(chunk.map(fn));
+    results.push(...batchOut);
+  }
+  return results;
+}
 
 const ANALYZERS = {
   js: jsNav,
@@ -3420,6 +3493,8 @@ export async function resolveCrossFileNavigation(params = {}) {
   // Level 3B: Workspace symbol index & grep fallback when still unresolved (or abstract-only)
   if (crossCandidates.length === 0 && localConcrete.length === 0 && !externalPackage && evalContext.symbol) {
     if (evalContext.isDeclarationSignature) {
+      const enclosing = findEnclosingSymbolName(currentSummary, evalContext.line);
+      const isLocalDecl = Boolean(enclosing) && /^\s*(?:const|let|var)\b/.test(String(evalContext.lineText || ""));
       const refs = await findWorkspaceReferences({
         symbol: evalContext.symbol,
         lang,
@@ -3431,6 +3506,7 @@ export async function resolveCrossFileNavigation(params = {}) {
         owningService,
         allServices,
         ioOpts,
+        scopeSameFileOnly: isLocalDecl,
       });
       if (refs.length > 0) {
         return finalizeReferencesResult(refs, evalContext);

@@ -1,6 +1,7 @@
 // Pure helper logic for files-search: fuzzy scoring, directory-aware query ranking, text-search parsing, git header parsing, and syntax highlighting.
 import { isMarkdownFile, resolveRelativeMarkdownPath } from "./markdown-view-logic.js";
 import { wrapStyledSpans } from "./code-wrap.js";
+import { detectNavLanguage } from "./code-nav-logic.js";
 import {
   MAX_PREVIEW_SYNTAX_LINE_CHARS,
   MAX_PREVIEW_RENDER_LINE_CHARS,
@@ -742,8 +743,12 @@ export function splitCodeViewerLines(text) {
   return raw;
 }
 
-function tokenizeViewerLineSpans(rawLine, ext, syntaxState) {
-  const spans = tokenizeInteractiveCodeLine(rawLine || "", ext, syntaxState);
+export const MAX_INTERACTIVE_NAV_LINES = 8000;
+
+function tokenizeViewerLineSpans(rawLine, ext, syntaxState, allowInteractive = true) {
+  const spans = allowInteractive
+    ? tokenizeInteractiveCodeLine(rawLine || "", ext, syntaxState)
+    : tokenizeCodeLine(rawLine || "", ext, syntaxState);
   if (Array.isArray(spans) && spans.length > 0) return spans;
   const str = String(rawLine || "");
   if (!str) return null;
@@ -763,7 +768,7 @@ function tokenizeViewerLineSpans(rawLine, ext, syntaxState) {
  */
 export function tokenizeInteractiveWrappedLine(rawLine, ext = "", mdState = null, maxCols = 88) {
   const limit = Math.max(8, Math.floor(Number(maxCols) || 88));
-  const spans = tokenizeViewerLineSpans(rawLine, ext, mdState);
+  const spans = tokenizeViewerLineSpans(rawLine, ext, mdState, true);
   if (!spans) {
     return [[["plain", "", { col: 1, nav: false }]]];
   }
@@ -779,6 +784,12 @@ export function buildWrappedViewerDocument(text, filePath = "", maxCols = 88, op
   const maxLines = Number.isFinite(options?.maxLines) && options.maxLines > 0
     ? Math.floor(options.maxLines)
     : Number.POSITIVE_INFINITY;
+  const interactiveNav = options?.interactiveNav !== undefined
+    ? Boolean(options.interactiveNav)
+    : Boolean(detectNavLanguage(filePath || ext));
+  const interactiveLineCap = Number.isFinite(options?.maxInteractiveLines) && options.maxInteractiveLines > 0
+    ? Math.floor(options.maxInteractiveLines)
+    : MAX_INTERACTIVE_NAV_LINES;
 
   const cachedTokenized = Array.isArray(options?.tokenizedLines) ? options.tokenizedLines : null;
   let lineLimit;
@@ -810,8 +821,9 @@ export function buildWrappedViewerDocument(text, filePath = "", maxCols = 88, op
     if (cachedTokenized) {
       spans = cachedTokenized[i];
     } else {
-      // tokenizeViewerLineSpans -> tokenizeInteractiveCodeLine advances syntaxState once per line.
-      spans = tokenizeViewerLineSpans(lines[i], ext, syntaxState);
+      // tokenizeViewerLineSpans advances syntaxState once per line; gate interactive nav spans on supported languages and cap huge files.
+      const allowInteractive = interactiveNav && i < interactiveLineCap;
+      spans = tokenizeViewerLineSpans(lines[i], ext, syntaxState, allowInteractive);
       tokenizedLines[i] = spans;
     }
     const wrappedRows = spans

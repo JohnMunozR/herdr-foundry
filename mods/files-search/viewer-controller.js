@@ -41,12 +41,15 @@ import {
   shouldAllowUnderlyingScroll,
 } from "./search-logic.js";
 import {
+  NAV_HIGHLIGHT_DURATION_MS,
+  NAV_LOADING_DELAY_MS,
   createNavHistoryState,
   pushNavHistory,
   canStepNavBack,
   canStepNavForward,
   stepNavBack,
   stepNavForward,
+  removePendingFileOpenByViewerId,
 } from "./code-nav-logic.js";
 import {
   getNavLanguageAnalyzer,
@@ -61,6 +64,7 @@ import {
   renderInteractiveTokenSegments,
   renderViewerNavToolbar,
   renderCodeViewerBody,
+  renderNavLoadingIndicator,
   renderNavToastBanner,
   renderNavDisambiguationPopover,
   computeCodeGutterWidth,
@@ -164,11 +168,18 @@ export class ViewerController {
     }
     this.viewerNavDisambig = null;
     this.viewerNavNotice = null;
+    this.viewerNavLoading = null;
+    this.viewerHighlightActive = Boolean(this.viewerLine);
+    this.viewerHighlightTask = null;
+    this.viewerNavLoadingTask = null;
     this.viewerCopiedFile = false;
     this.viewerCopiedLineNum = null;
     this.viewerResizeTask = null;
     this.viewerCopyTask = null;
     this.viewerNoticeTask = null;
+    if (this.viewerHighlightActive && cx?.timer) {
+      this.triggerViewerTemporaryHighlight(cx);
+    }
     this.viewerFocusHandle = cx.focus_handle();
     this.viewerNavDropdownScroll = ScrollHandle.new();
     this.viewerBlameEnabled = false;
@@ -306,6 +317,16 @@ export class ViewerController {
         PENDING_VIEWER_OPENS.delete(k);
       }
     }
+    const rawPendingShared = shared("foundry.pendingFileOpens");
+    if (rawPendingShared && typeof rawPendingShared === "object") {
+      const { pending: cleanedPending, changed: pendingCleaned } = removePendingFileOpenByViewerId(
+        rawPendingShared,
+        this.viewerId,
+      );
+      if (pendingCleaned) {
+        setShared("foundry.pendingFileOpens", cleanedPending);
+      }
+    }
 
     const ownerSpace = allSpaces.find(s => (s.tabs || []).some(t => t.id === this.viewerTabId)) || null;
     const ownerSpaceId = ownerSpace?.id || this.viewerSpaceId || null;
@@ -363,6 +384,7 @@ export class ViewerController {
           }
           this.viewerPendingScrollLine = nextLine;
           this.scrollViewerToLine(nextLine);
+          this.triggerViewerTemporaryHighlight(cx);
           dirty = true;
         }
       } else {
@@ -773,9 +795,35 @@ export class ViewerController {
     cx.notify();
   }
 
+  triggerViewerTemporaryHighlight(cx = null) {
+    try { this.viewerHighlightTask?.cancel(); } catch {}
+    this.viewerHighlightTask = null;
+    this.viewerHighlightActive = true;
+    if (cx?.timer) {
+      this.viewerHighlightTask = cx.timer.after(NAV_HIGHLIGHT_DURATION_MS, timerCx => {
+        this.viewerHighlightTask = null;
+        if (this._viewerClosed) return;
+        this.viewerHighlightActive = false;
+        timerCx.notify();
+      });
+    }
+  }
+
+  clearViewerNavLoading(cx = null) {
+    try { this.viewerNavLoadingTask?.cancel(); } catch {}
+    this.viewerNavLoadingTask = null;
+    if (this.viewerNavLoading) {
+      this.viewerNavLoading = null;
+      cx?.notify?.();
+    }
+  }
+
   setViewerNavNotice(notice, cx) {
     try { this.viewerNoticeTask?.cancel(); } catch {}
     this.viewerNoticeTask = null;
+    try { this.viewerNavLoadingTask?.cancel(); } catch {}
+    this.viewerNavLoadingTask = null;
+    this.viewerNavLoading = null;
     this.viewerNavNotice = notice || null;
     if (notice && cx?.timer) {
       this.viewerNoticeTask = cx.timer.after(3200, timerCx => {
@@ -844,6 +892,7 @@ export class ViewerController {
       this.viewerHighlightSymbol = targetSym;
       this.viewerPendingScrollLine = targetLine;
       this.scrollViewerToLine(targetLine);
+      this.triggerViewerTemporaryHighlight(cx);
       this.scheduleViewerSync(cx, 0);
       cx.notify();
       return;
@@ -1044,6 +1093,22 @@ export class ViewerController {
       column: tokenInfo.col,
       symbol: tokenInfo.symbol,
     };
+    const anchorRect = computeLocalAnchorRect(tokenInfo, this._viewerContainerBounds, this._viewerLastPointer);
+
+    this.clearViewerNavLoading();
+    if (cx?.timer) {
+      this.viewerNavLoadingTask = cx.timer.after(NAV_LOADING_DELAY_MS, timerCx => {
+        this.viewerNavLoadingTask = null;
+        if (this._viewerClosed || navSeq !== this.viewerNavSeq || this.viewerTargetPath !== originPath) return;
+        this.viewerNavLoading = {
+          symbol: tokenInfo.symbol || "",
+          line: tokenInfo.line,
+          col: tokenInfo.col,
+          anchorRect,
+        };
+        timerCx.notify();
+      });
+    }
 
     cx.spawn(async innerCx => {
       try {
@@ -1063,6 +1128,7 @@ export class ViewerController {
           appHomeDir: getSafeAppHome(),
         });
         if (this._viewerClosed || navSeq !== this.viewerNavSeq || this.viewerTargetPath !== originPath) return;
+        this.clearViewerNavLoading(innerCx);
 
         if (result?.status === "ok" && result.best) {
           const target = result.best;
@@ -1091,7 +1157,7 @@ export class ViewerController {
             serviceName: this.viewerServiceName || "",
             mode: result.mode || result?.context?.intent || null,
             symbol: tokenInfo.symbol || "",
-            anchorRect: computeLocalAnchorRect(tokenInfo, this._viewerContainerBounds, this._viewerLastPointer),
+            anchorRect,
           };
           innerCx.notify();
           return;
@@ -1102,6 +1168,7 @@ export class ViewerController {
         );
       } catch {
         if (!this._viewerClosed && navSeq === this.viewerNavSeq) {
+          this.clearViewerNavLoading(innerCx);
           this.setViewerNavNotice(buildViewerNavigationNotice({ status: "not-found" }, { symbol: tokenInfo.symbol }), innerCx);
         }
       }
@@ -1243,6 +1310,9 @@ export class ViewerController {
     const reqSeq = ++this.viewerLoadSeq;
     this.viewerLoading = false;
     this.applyViewerText(resolvedPath, prefetchedText, reqSeq, { forceRecreate: true });
+    if (this.viewerLine) {
+      this.triggerViewerTemporaryHighlight(cx);
+    }
     this.viewerHasLoadedOnce = true;
     this.scheduleViewerSync(cx, 0);
     cx.notify();
@@ -1339,6 +1409,9 @@ export class ViewerController {
         if (!this._viewerClosed && reqSeq === this.viewerLoadSeq) {
           this.viewerLoading = false;
           this.viewerHasLoadedOnce = true;
+          if (!silent && this.viewerLine && !this.viewerError) {
+            this.triggerViewerTemporaryHighlight(cx);
+          }
           cx.notify();
         }
       }
@@ -1357,6 +1430,12 @@ export class ViewerController {
     this.viewerCopyTask = null;
     try { this.viewerNoticeTask?.cancel(); } catch {}
     this.viewerNoticeTask = null;
+    try { this.viewerHighlightTask?.cancel(); } catch {}
+    this.viewerHighlightTask = null;
+    try { this.viewerNavLoadingTask?.cancel(); } catch {}
+    this.viewerNavLoadingTask = null;
+    this.viewerNavLoading = null;
+    this.viewerHighlightActive = false;
     this.viewerScrollTop = 0;
     try { this.viewerNavDropdownScroll?.release(); } catch {}
     this.viewerNavDropdownScroll = null;
@@ -1780,9 +1859,9 @@ export class ViewerController {
                     doc: viewerDoc,
                     scrollTop: this.viewerScrollTop || 0,
                     viewportHeight: this.viewerViewportHeight || 560,
-                    targetLine: activeLine,
-                    targetCol: activeCol,
-                    highlightSymbol: activeSym || "",
+                    targetLine: this.viewerHighlightActive ? activeLine : null,
+                    targetCol: this.viewerHighlightActive ? activeCol : null,
+                    highlightSymbol: this.viewerHighlightActive ? (activeSym || "") : "",
                     hoveredTokenKey: this.viewerHoveredTokenKey,
                     ctrlHeld: Boolean(this.viewerCtrlHeld),
                     copiedLineNum: this.viewerCopiedLineNum,
@@ -1815,6 +1894,17 @@ export class ViewerController {
                     .text_color(p.inkMuted)
                     .child(svg("mods/files-search/spinner.svg").size(13).flex_none().spin(900))
                     .child("Loading file…")
+      )
+      .when(Boolean(this.viewerNavLoading && !this.viewerNavDisambig), el =>
+        el.child(
+          renderNavLoadingIndicator({
+            id: "viewer-nav-loading",
+            t,
+            loading: this.viewerNavLoading,
+            containerWidth: Math.max(220, Number(this._viewerContainerBounds?.width) || Number(this.viewerViewportWidth) || 760),
+            containerHeight: Math.max(180, Number(this._viewerContainerBounds?.height) || ((Number(this.viewerViewportHeight) || 560) + 34)),
+          })
+        )
       )
       .when(Boolean(this.viewerNavNotice), el =>
         el.child(
