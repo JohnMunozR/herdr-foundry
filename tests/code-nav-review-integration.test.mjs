@@ -218,7 +218,7 @@ test("code-nav-logic exports highlight duration, 300ms loading delay, and modifi
   assert.equal(isNavModifierHeld(null), false);
 });
 
-test("cross-mod pendingKey parity and claim cleanup on foundry.pendingFileOpens", () => {
+test("cross-mod pendingKey parity and claim cleanup on goddard.pendingFileOpens", () => {
   const t0 = 1_700_000_000_000;
   const posixFromReview = buildPendingFileOpenKey("sp-1", "/repo/src/order.ts", false);
   const posixFromViewer = buildPendingFileOpenKey("sp-1", buildFileViewerKey("/repo", "/repo/src/order.ts", false), false);
@@ -266,7 +266,7 @@ test("buildWrappedViewerDocument gates interactive nav spans by supported langua
   const tsHasNav = tsDoc.rows.some((r) => r.segments.some((s) => Boolean(s?.[2]?.nav)));
   assert.equal(tsHasNav, true);
 
-  const jsonCode = '{\n  "name": "herdr-foundry",\n  "version": "1.0.0"\n}\n';
+  const jsonCode = '{\n  "name": "herdr-goddard",\n  "version": "1.0.0"\n}\n';
   const jsonDoc = buildWrappedViewerDocument(jsonCode, "/repo/package.json", 100);
   const jsonHasNav = jsonDoc.rows.some((r) => r.segments.some((s) => Boolean(s?.[2]?.nav)));
   assert.equal(jsonHasNav, false);
@@ -838,7 +838,7 @@ test("synced mods/changes-review/symbol-index.js resolves definitions, reference
   }
 });
 
-test("viewer-mode ChangesReview with empty this.services resolves and opens cross-service targets from foundry.services / activeDiff", async () => {
+test("viewer-mode ChangesReview with empty this.services resolves and opens cross-service targets from goddard.services / activeDiff", async () => {
   resetHerdrMock();
   const state = globalThis.__HERDR_TEST_MOCK__;
   const tmpRoot = await createTempDir("herdr-review-cross-svc-");
@@ -883,7 +883,7 @@ test("viewer-mode ChangesReview with empty this.services resolves and opens cros
     state.spaces = [{ id: "space-review", active: true, tabs: [] }];
     state.panes = [];
     state.runCalls = [];
-    state.sharedData["foundry.services"] = {
+    state.sharedData["goddard.services"] = {
       tabId: "tab-agent-1",
       workspaceRoot: tmpRoot,
       services: [
@@ -938,7 +938,7 @@ test("viewer-mode ChangesReview with empty this.services resolves and opens cros
       spawn(fn) { pendingTasks.push(fn(fakeCx)); },
     };
 
-    // 1. Direct openReviewNavTarget with only filePath + line resolves target service metadata from activeDiff/foundry.services
+    // 1. Direct openReviewNavTarget with only filePath + line resolves target service metadata from activeDiff/goddard.services
     ChangesReview.prototype.openReviewNavTarget.call(
       fakeView,
       { filePath: billingFile, line: 1, column: 17, symbol: "issueBillingInvoice" },

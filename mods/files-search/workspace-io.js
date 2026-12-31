@@ -153,7 +153,7 @@ export function syncSpaceAgentTabs() {
   const allSpaces = spaces() || [];
   if (!allSpaces.length) return;
   const allPanes = panes() || [];
-  const prev = asPlainObject(shared("foundry.spaceAgentTabs"));
+  const prev = asPlainObject(shared("goddard.spaceAgentTabs"));
   const next = {};
 
   for (const space of allSpaces) {
@@ -177,7 +177,7 @@ export function syncSpaceAgentTabs() {
   }
 
   if (!shallowEqualStringMap(prev, next)) {
-    setShared("foundry.spaceAgentTabs", next);
+    setShared("goddard.spaceAgentTabs", next);
   }
 }
 
@@ -199,7 +199,7 @@ export function location() {
     || null;
 
   const tabHasTerminal = tabId => Boolean(tabId && spacePanes.some(p => p.tab === tabId && Boolean(p.terminal)));
-  const openFileTabs = asPlainObject(shared("foundry.openFileTabs"));
+  const openFileTabs = asPlainObject(shared("goddard.openFileTabs"));
   const isFileViewerTab = tabId => Boolean(
     tabId && (
       openFileTabs[tabId] ||
@@ -214,7 +214,7 @@ export function location() {
   if (activeTab && !isNonTerminalActive) {
     anchoredTabId = activeTab.id;
   } else {
-    const storedAgentTabId = space?.id ? asPlainObject(shared("foundry.spaceAgentTabs"))[space.id] : null;
+    const storedAgentTabId = space?.id ? asPlainObject(shared("goddard.spaceAgentTabs"))[space.id] : null;
     if (storedAgentTabId && spaceTabIds.has(storedAgentTabId) && tabHasTerminal(storedAgentTabId)) {
       anchoredTabId = storedAgentTabId;
     } else {
@@ -261,7 +261,7 @@ export function workspaceContextKey(loc = location()) {
 }
 
 export function resolveServiceForFile(root, relOrPath, absPath, isWin = false, localServices = null) {
-  const bus = asPlainObject(shared("foundry.services"));
+  const bus = asPlainObject(shared("goddard.services"));
   const merged = [];
   const seenKeys = new Set();
   const addList = list => {
@@ -307,7 +307,7 @@ export function resolveServiceForFile(root, relOrPath, absPath, isWin = false, l
 }
 
 export function collectRegisteredServices(localServices = null) {
-  const bus = asPlainObject(shared("foundry.services"));
+  const bus = asPlainObject(shared("goddard.services"));
   const merged = [];
   const seen = new Set();
   const addList = list => {
@@ -372,7 +372,7 @@ export function hasMatchingOpenTabInSpace(spaceId, root, absPath, isWin, exclude
     (panes() || []).filter(p => p?.mod === "files-search" && p?.tab).map(p => p.tab)
   );
   const spaceTabIds = new Set((targetSpace.tabs || []).map(t => t?.id).filter(Boolean));
-  const { tabs: prunedTabs } = pruneOpenFileTabs(asPlainObject(shared("foundry.openFileTabs")), allLiveTabIds, filePaneTabIds);
+  const { tabs: prunedTabs } = pruneOpenFileTabs(asPlainObject(shared("goddard.openFileTabs")), allLiveTabIds, filePaneTabIds);
   const match = findMatchingOpenFileTab(prunedTabs, spaceTabIds, filePaneTabIds, normPathStr(root || targetSpace.folder || ""), absPath, isWin);
   return Boolean(match && match.tabId !== excludeTabId);
 }
@@ -437,7 +437,7 @@ export function openFileInTab({
   );
   const spaceTabIds = new Set((targetSpace.tabs || []).map(t => t?.id).filter(Boolean));
 
-  const rawOpenTabs = asPlainObject(shared("foundry.openFileTabs"));
+  const rawOpenTabs = asPlainObject(shared("goddard.openFileTabs"));
   const { tabs: prunedTabs, changed: prunedChanged } = pruneOpenFileTabs(rawOpenTabs, allLiveTabIds, filePaneTabIds);
   const resolvedIcon = resolveFileIcon(absPath, theme());
   const iconPath = resolvedIcon.path;
@@ -469,7 +469,7 @@ export function openFileInTab({
       ...prunedTabs,
       [match.tabId]: nextEntry,
     };
-    setShared("foundry.openFileTabs", nextTabs);
+    setShared("goddard.openFileTabs", nextTabs);
     run("tab.select", { id: match.tabId });
     return { reused: true, tabId: match.tabId, absPath };
   }
@@ -482,7 +482,7 @@ export function openFileInTab({
       PENDING_VIEWER_OPENS.delete(k);
     }
   }
-  const rawSharedPending = asPlainObject(shared("foundry.pendingFileOpens"));
+  const rawSharedPending = asPlainObject(shared("goddard.pendingFileOpens"));
   const { pending: prunedSharedPending, changed: sharedPendingChanged } = prunePendingFileOpens(rawSharedPending, now);
   const pendingEntry = PENDING_VIEWER_OPENS.get(pendingKey) || findActivePendingFileOpen(prunedSharedPending, pendingKey, now);
   if (pendingEntry) {
@@ -491,27 +491,27 @@ export function openFileInTab({
     );
     if (unclaimedTab) {
       if (prunedChanged) {
-        setShared("foundry.openFileTabs", prunedTabs);
+        setShared("goddard.openFileTabs", prunedTabs);
       }
       if (sharedPendingChanged) {
-        setShared("foundry.pendingFileOpens", prunedSharedPending);
+        setShared("goddard.pendingFileOpens", prunedSharedPending);
       }
       run("tab.select", { id: unclaimedTab.id });
       return { reused: true, tabId: unclaimedTab.id, absPath };
     }
     if (shouldReuseInFlightPendingViewerOpen(pendingEntry, now) || isPendingFileOpenInFlight(pendingEntry, now)) {
       if (prunedChanged) {
-        setShared("foundry.openFileTabs", prunedTabs);
+        setShared("goddard.openFileTabs", prunedTabs);
       }
       if (sharedPendingChanged) {
-        setShared("foundry.pendingFileOpens", prunedSharedPending);
+        setShared("goddard.pendingFileOpens", prunedSharedPending);
       }
       return { reused: true, pending: true, absPath };
     }
   }
 
   if (prunedChanged) {
-    setShared("foundry.openFileTabs", prunedTabs);
+    setShared("goddard.openFileTabs", prunedTabs);
   }
 
   const existingTitles = new Set();
@@ -534,7 +534,7 @@ export function openFileInTab({
     ts: now,
   };
   PENDING_VIEWER_OPENS.set(pendingKey, claimEntry);
-  setShared("foundry.pendingFileOpens", recordPendingFileOpen(prunedSharedPending, pendingKey, claimEntry, now));
+  setShared("goddard.pendingFileOpens", recordPendingFileOpen(prunedSharedPending, pendingKey, claimEntry, now));
 
   run("tab.new", {
     space: resolvedSpaceId,
@@ -725,7 +725,7 @@ export function cacheSessionBaseline(tabId, baseline) {
 
 export function safeReadFlows() {
   try {
-    return asPlainObject(shared("foundry.flows"));
+    return asPlainObject(shared("goddard.flows"));
   } catch {
     return {};
   }

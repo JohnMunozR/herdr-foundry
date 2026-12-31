@@ -1364,7 +1364,7 @@ export function normalizeSessionBaseline(raw) {
 
 export function getDiskSessionBaselinePath(appHomeDir, tabId) {
   if (!appHomeDir || !tabId) return "";
-  return join(String(appHomeDir), "foundry", "sessions", "tabs", `${safeBaselineTabId(tabId)}.json`);
+  return join(String(appHomeDir), "goddard", "sessions", "tabs", `${safeBaselineTabId(tabId)}.json`);
 }
 
 function baselineMatchesWorkspace(baseline, workspaceRoot) {
@@ -1391,7 +1391,7 @@ async function readBaselineJsonFile(filePath, fsDeps = fsPromises) {
 
 export async function readDiskSessionBaseline(appHomeDir, tabId, workspaceRoot, branchesOrBranch, resumeArg = false, fsDeps = fsPromises) {
   if (!appHomeDir) return null;
-  const baseDir = join(String(appHomeDir), "foundry", "sessions");
+  const baseDir = join(String(appHomeDir), "goddard", "sessions");
   if (tabId) {
     const tabPath = join(baseDir, "tabs", `${safeBaselineTabId(tabId)}.json`);
     const fromTab = await readBaselineJsonFile(tabPath, fsDeps);
@@ -1433,7 +1433,7 @@ export async function writeDiskSessionBaseline(appHomeDir, tabId, workspaceRoot,
   );
   if (!normalized) return false;
   const json = JSON.stringify(normalized);
-  const baseDir = join(String(appHomeDir), "foundry", "sessions");
+  const baseDir = join(String(appHomeDir), "goddard", "sessions");
   const mk = typeof fsDeps?.mkdir === "function" ? fsDeps.mkdir : fsPromises.mkdir;
   const wr = typeof fsDeps?.writeFile === "function" ? fsDeps.writeFile : fsPromises.writeFile;
   let wrote = false;
@@ -1567,7 +1567,7 @@ export function countBaselineDirtyFiles(baseline) {
 }
 
 /**
- * Compact `foundry.flows` to prevent QuickJS shared-bus OOM:
+ * Compact `goddard.flows` to prevent QuickJS shared-bus OOM:
  * strips bulky `sessionBaseline` snapshots (persisted on disk under sessions/tabs/*.json)
  * and prunes stale closed-tab entries while keeping all live tabs.
  */
@@ -1838,7 +1838,7 @@ export function wrapBoundedExec(execFn, { timeoutMs = DEFAULT_GIT_EXEC_TIMEOUT_M
 }
 
 /**
- * Merge `foundry.services` candidates with any already-enriched service metadata so
+ * Merge `goddard.services` candidates with any already-enriched service metadata so
  * discovered repositories are evaluated uniformly against their origin/base branch.
  */
 export function mergeBusCandidateServices(candidates, busServices = [], isWindows = false) {

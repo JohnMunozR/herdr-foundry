@@ -1500,7 +1500,7 @@ export function normalizePendingFileOpenPath(filePath, isWin = false) {
 }
 
 /**
- * Build the canonical cross-mod key for `foundry.pendingFileOpens` deduplication.
+ * Build the canonical cross-mod key for `goddard.pendingFileOpens` deduplication.
  */
 export function buildPendingFileOpenKey(spaceId, absPath, isWin = false) {
   const sid = String(spaceId || "").trim();
@@ -1526,7 +1526,7 @@ export function removePendingFileOpenByViewerId(rawMap, viewerId, now = Date.now
 }
 
 /**
- * Prune expired cross-mod pending file-open claims (`foundry.pendingFileOpens`).
+ * Prune expired cross-mod pending file-open claims (`goddard.pendingFileOpens`).
  */
 export function prunePendingFileOpens(rawMap, now = Date.now(), ttlMs = PENDING_FILE_OPEN_TTL_MS) {
   const out = {};

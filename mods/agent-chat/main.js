@@ -1,4 +1,4 @@
-// Native GPUI Agent Chat View for Herdr Foundry (Claude Code & Antigravity CLI first-class, generic fallback).
+// Native GPUI Agent Chat View for Herdr Goddard (Claude Code & Antigravity CLI first-class, generic fallback).
 import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import {
   v_flex,
@@ -351,7 +351,7 @@ const MAX_SHARED_AGENT_SESSIONS = 24;
 function publishAgentSessionPath(address, sessionPath, sessionId = "", cwd = "") {
   if (!address || !sessionPath) return;
   try {
-    const prev = safeSharedObj("foundry.agentSessions");
+    const prev = safeSharedObj("goddard.agentSessions");
     const existing = prev[address];
     if (existing && existing.path === sessionPath && (!cwd || existing.cwd === cwd)) return;
     const next = { ...prev };
@@ -368,7 +368,7 @@ function publishAgentSessionPath(address, sessionPath, sessionId = "", cwd = "")
         .slice(0, keys.length - MAX_SHARED_AGENT_SESSIONS)
         .forEach((k) => { delete next[k]; });
     }
-    setShared("foundry.agentSessions", next);
+    setShared("goddard.agentSessions", next);
   } catch {
     // ignore shared bus errors
   }
@@ -551,13 +551,13 @@ export default class AgentChat extends View {
     if (!this.isCheckMode && cx?.spawn) {
       cx.spawn(async (spawnCx) => {
         try {
-          const cur = safeSharedObj("foundry.layoutSettings");
+          const cur = safeSharedObj("goddard.layoutSettings");
           if (Array.isArray(cur.sendActions)) return;
-          const raw = await fs.readFile(`${appHome()}/foundry/layout-settings.json`, "utf8").catch(() => null);
+          const raw = await fs.readFile(`${appHome()}/goddard/layout-settings.json`, "utf8").catch(() => null);
           if (!raw) return;
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            setShared("foundry.layoutSettings", { ...parsed, ...safeSharedObj("foundry.layoutSettings") });
+            setShared("goddard.layoutSettings", { ...parsed, ...safeSharedObj("goddard.layoutSettings") });
             spawnCx.notify();
           }
         } catch {}
@@ -818,7 +818,7 @@ export default class AgentChat extends View {
     const allAgents = agents() ?? [];
     const allTerminals = terminals() ?? [];
     const overrides = safeSharedObj(CHAT_VIEW_KEY);
-    const openFileTabs = safeSharedObj("foundry.openFileTabs");
+    const openFileTabs = safeSharedObj("goddard.openFileTabs");
     const resolved = resolveMainStackTarget({
       activeTab,
       panes: allPanes,
@@ -2509,7 +2509,7 @@ export default class AgentChat extends View {
    */
   async handleComposerPasteOther(cx) {
     const plat = typeof window === "function" ? window()?.platform : (this.isWindows ? "windows" : "linux");
-    const dir = `${appHome()}/foundry/attachments`;
+    const dir = `${appHome()}/goddard/attachments`;
 
     if (plat === "windows" || this.isWindows) {
       // 1. Copied files from Windows Explorer (Clipboard FileDropList)
@@ -2629,7 +2629,7 @@ export default class AgentChat extends View {
   }
 
   getSendActions() {
-    const custom = safeSharedObj("foundry.layoutSettings");
+    const custom = safeSharedObj("goddard.layoutSettings");
     if (Array.isArray(custom.sendActions)) {
       return normalizeSendActions(custom.sendActions);
     }
@@ -3384,7 +3384,7 @@ export default class AgentChat extends View {
       const rawOpts = typeof layoutOptions === "function" ? layoutOptions() : null;
       if (rawOpts && typeof rawOpts === "object") opts = rawOpts;
     } catch {}
-    const custom = safeSharedObj("foundry.layoutSettings");
+    const custom = safeSharedObj("goddard.layoutSettings");
     const previewFont = typeof props?.()?.previewChatFont === "string" ? props().previewChatFont.trim() : "";
     const customFont = typeof custom.chatFont === "string" ? custom.chatFont.trim() : "";
     const chatFont = previewFont || customFont;
@@ -6694,7 +6694,7 @@ export default class AgentChat extends View {
                   this.activeQuickMenu = null;
                   clickCx.notify();
                   openOverlay({
-                    mod: "foundry-modals",
+                    mod: "goddard-modals",
                     kind: "dialog",
                     frame: "none",
                     width: 520,

@@ -406,11 +406,11 @@ describe("files-search search-logic", () => {
 
     // Windows drive and UNC paths normalize to forward slashes and resolve dot segments cleanly
     assert.equal(
-      resolveViewerFilePath("C:\\work\\foundry\\", "auth-service\\src\\..\\Main.java"),
-      "C:/work/foundry/auth-service/Main.java"
+      resolveViewerFilePath("C:\\work\\goddard\\", "auth-service\\src\\..\\Main.java"),
+      "C:/work/goddard/auth-service/Main.java"
     );
     assert.equal(
-      resolveViewerFilePath("C:/work/foundry", "D:\\elsewhere\\config.yml"),
+      resolveViewerFilePath("C:/work/goddard", "D:\\elsewhere\\config.yml"),
       "D:/elsewhere/config.yml"
     );
     assert.equal(
@@ -420,23 +420,23 @@ describe("files-search search-logic", () => {
   });
 
   test("buildFileViewerKey normalizes equivalent targets and respects case sensitivity", () => {
-    const k1 = buildFileViewerKey("/work/foundry", "auth-service/src/AuthController.java", false);
-    const k2 = buildFileViewerKey("/work/foundry/auth-service", "src/./AuthController.java", false);
-    const k3 = buildFileViewerKey("", "/work/foundry/auth-service/src/AuthController.java", false);
-    assert.equal(k1, "/work/foundry/auth-service/src/AuthController.java");
+    const k1 = buildFileViewerKey("/work/goddard", "auth-service/src/AuthController.java", false);
+    const k2 = buildFileViewerKey("/work/goddard/auth-service", "src/./AuthController.java", false);
+    const k3 = buildFileViewerKey("", "/work/goddard/auth-service/src/AuthController.java", false);
+    assert.equal(k1, "/work/goddard/auth-service/src/AuthController.java");
     assert.equal(k2, k1);
     assert.equal(k3, k1);
 
     // POSIX preserves case while Windows folds case for deduplication
     assert.notEqual(
-      buildFileViewerKey("/work/foundry", "src/Main.java", false),
-      buildFileViewerKey("/work/foundry", "src/main.java", false)
+      buildFileViewerKey("/work/goddard", "src/Main.java", false),
+      buildFileViewerKey("/work/goddard", "src/main.java", false)
     );
     assert.equal(
-      buildFileViewerKey("C:\\Work\\Foundry", "Src\\Main.Java", true),
-      buildFileViewerKey("C:/work/foundry", "src/main.java", true)
+      buildFileViewerKey("C:\\Work\\Goddard", "Src\\Main.Java", true),
+      buildFileViewerKey("C:/work/goddard", "src/main.java", true)
     );
-    assert.equal(buildFileViewerKey("/work/foundry", "   ", false), "");
+    assert.equal(buildFileViewerKey("/work/goddard", "   ", false), "");
   });
 
   test("formatFileTabTitle keeps concise basenames and disambiguates duplicate tab titles", () => {
@@ -509,23 +509,23 @@ describe("files-search search-logic", () => {
       "tab-space1-auth": {
         tabId: "tab-space1-auth",
         spaceId: "space-1",
-        root: "/workspace/foundry",
+        root: "/workspace/goddard",
         path: "auth-service/src/AuthController.java",
-        absPath: "/workspace/foundry/auth-service/src/AuthController.java",
+        absPath: "/workspace/goddard/auth-service/src/AuthController.java",
       },
       "tab-space2-auth": {
         tabId: "tab-space2-auth",
         spaceId: "space-2",
-        root: "/workspace/foundry",
+        root: "/workspace/goddard",
         path: "auth-service/src/AuthController.java",
-        absPath: "/workspace/foundry/auth-service/src/AuthController.java",
+        absPath: "/workspace/goddard/auth-service/src/AuthController.java",
       },
       "tab-win": {
         tabId: "tab-win",
         spaceId: "space-1",
-        root: "C:\\Work\\Foundry",
+        root: "C:\\Work\\Goddard",
         path: "gateway\\App.ts",
-        absPath: "C:/Work/Foundry/gateway/App.ts",
+        absPath: "C:/Work/Goddard/gateway/App.ts",
       },
     };
 
@@ -534,7 +534,7 @@ describe("files-search search-logic", () => {
       openTabs,
       ["tab-space1-auth", "tab-win"],
       ["tab-space1-auth", "tab-space2-auth", "tab-win"],
-      "/workspace/foundry/auth-service",
+      "/workspace/goddard/auth-service",
       "src/AuthController.java",
       false
     );
@@ -545,7 +545,7 @@ describe("files-search search-logic", () => {
       openTabs,
       ["tab-space3-term"],
       ["tab-space1-auth", "tab-space2-auth"],
-      "/workspace/foundry",
+      "/workspace/goddard",
       "auth-service/src/AuthController.java",
       false
     );
@@ -556,7 +556,7 @@ describe("files-search search-logic", () => {
       openTabs,
       ["tab-space1-auth"],
       ["tab-win"],
-      "/workspace/foundry",
+      "/workspace/goddard",
       "auth-service/src/AuthController.java",
       false
     );
@@ -567,7 +567,7 @@ describe("files-search search-logic", () => {
       openTabs,
       ["tab-space1-auth", "tab-win"],
       ["tab-space1-auth", "tab-win"],
-      "c:/work/foundry",
+      "c:/work/goddard",
       "GATEWAY/app.ts",
       true
     );

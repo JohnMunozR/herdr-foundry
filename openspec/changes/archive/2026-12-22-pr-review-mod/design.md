@@ -31,7 +31,7 @@
 - `pr-review.selection`: `Record<spaceId, { repoRoot, baseRef, prRef, ts }>`
 - `pr-review.reviewed`: `Record<pairKey, Record<filePath, { reviewed: true, fp, reviewedAt }>>`
 - `pr-review.notes`: `Record<pairKey, Array<PrReviewNote>>`
-- `foundry.spaceAgentTabs`: read & deferred-write to preserve active terminal tab identity.
+- `goddard.spaceAgentTabs`: read & deferred-write to preserve active terminal tab identity.
 
 ## Lock-Free Git & Performance Safeguards
 

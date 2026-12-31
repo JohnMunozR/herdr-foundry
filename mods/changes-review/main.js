@@ -248,7 +248,7 @@ async function getDiskBaselineMtimeMs(appHomeDir, tabId) {
 
 function safeReadFlows() {
   try {
-    return readPlainObject(shared("foundry.flows"));
+    return readPlainObject(shared("goddard.flows"));
   } catch (err) {
     const msg = String(err?.message || err || "");
     if (!err || /out of memory/i.test(msg)) {
@@ -299,7 +299,7 @@ function mergeSessionBaselineIntoFlow(tabId, baseline, sessionRepos = null, forc
       delete updatedEntry.worktreeBindings;
     }
   }
-  setShared("foundry.flows", {
+  setShared("goddard.flows", {
     ...flows,
     [tabId]: updatedEntry,
   });
@@ -319,7 +319,7 @@ function persistFlowWorktreeBindings(tabId, nextBindings) {
   } else {
     delete updated.worktreeBindings;
   }
-  setShared("foundry.flows", { ...flows, [tabId]: updated });
+  setShared("goddard.flows", { ...flows, [tabId]: updated });
 }
 
 function getLiveTabIdsSet() {
@@ -467,7 +467,7 @@ function location() {
   const space = (spaces() || []).find((s) => s.active) || null;
   const f = focused();
   const allPanes = panes() || [];
-  const storedAgentTabs = readPlainObject(safeShared("foundry.spaceAgentTabs", {}));
+  const storedAgentTabs = readPlainObject(safeShared("goddard.spaceAgentTabs", {}));
   const sessionTabId = resolveSessionAgentTabId(space, allPanes, storedAgentTabs);
   const spaceTabs = new Set((space?.tabs ?? []).map((t) => t.id));
   const spacePanes = allPanes.filter((p) => spaceTabs.has(p.tab));
@@ -892,7 +892,7 @@ function getActiveSpaceAndTab() {
   const allPanes = panes() || [];
   const activeSpace = allSpaces.find((s) => s.active) || null;
   const activeTab = activeSpace?.tabs?.find((t) => t.active) || null;
-  const storedAgentTabs = readPlainObject(safeShared("foundry.spaceAgentTabs", {}));
+  const storedAgentTabs = readPlainObject(safeShared("goddard.spaceAgentTabs", {}));
   const sessionTabId = resolveSessionAgentTabId(activeSpace, allPanes, storedAgentTabs);
   return { activeSpace, activeTab, activeTabId: activeTab?.id || null, sessionTabId };
 }
@@ -920,7 +920,7 @@ function updateTabFlow(tabId, mutator, workspaceRoot = "") {
     workspaceRoot: prev.workspaceRoot || workspaceRoot || "",
     updatedAt: Date.now(),
   };
-  setShared("foundry.flows", { ...flows, [tabId]: nextFlow });
+  setShared("goddard.flows", { ...flows, [tabId]: nextFlow });
   return nextFlow;
 }
 
@@ -937,7 +937,7 @@ export default class ChangesReview extends View {
         if (!flowsBusOomDetected) return;
         flowsBusOomDetected = false;
         try {
-          setShared("foundry.flows", {});
+          setShared("goddard.flows", {});
         } catch {}
       });
     }
@@ -955,7 +955,7 @@ export default class ChangesReview extends View {
     this.focusCommentTask = null;
     this.handle = cx.focus_handle();
     this.bottomTab = "review"; // "review" | "commit"
-    this.reviews = []; // Cached mirror of shared("foundry.reviewNotes")[sessionKey]
+    this.reviews = []; // Cached mirror of shared("goddard.reviewNotes")[sessionKey]
     this.activeComment = null; // { fileKey, serviceId, serviceName, repoRoot, file, displayPath, line, side, baseRef, snippet }
     this.commentText = "";
     this.sendingReview = false;
@@ -1193,7 +1193,7 @@ export default class ChangesReview extends View {
     const vp = props() || this.viewerProps || {};
     const allSpaces = spaces() || [];
     const allPanes = panes() || [];
-    const storedAgentTabs = readPlainObject(safeShared("foundry.spaceAgentTabs", {}));
+    const storedAgentTabs = readPlainObject(safeShared("goddard.spaceAgentTabs", {}));
 
     if (this.isViewerMode()) {
       const targetSpaceId = vp.spaceId || null;
@@ -1236,9 +1236,9 @@ export default class ChangesReview extends View {
     if (!activeTab?.id) return;
     const hasTerminal = allPanes.some((p) => p.tab === activeTab.id && Boolean(p.terminal));
     if (!hasTerminal) return;
-    const prev = readPlainObject(safeShared("foundry.spaceAgentTabs", {}));
+    const prev = readPlainObject(safeShared("goddard.spaceAgentTabs", {}));
     if (prev[activeSpace.id] === activeTab.id) return;
-    setShared("foundry.spaceAgentTabs", { ...prev, [activeSpace.id]: activeTab.id });
+    setShared("goddard.spaceAgentTabs", { ...prev, [activeSpace.id]: activeTab.id });
   }
 
   scheduleAgentTabSync(cx) {
@@ -1273,17 +1273,17 @@ export default class ChangesReview extends View {
 
   getSessionReviews(ctx = null) {
     const c = ctx || this.getSessionContext();
-    const allNotes = readPlainObject(safeShared("foundry.reviewNotes", {}));
+    const allNotes = readPlainObject(safeShared("goddard.reviewNotes", {}));
     const list = allNotes[c.notesKey];
     return Array.isArray(list) ? list : [];
   }
 
   saveSessionReviews(nextReviews, ctx = null) {
     const c = ctx || this.getSessionContext();
-    const prevAll = readPlainObject(safeShared("foundry.reviewNotes", {}));
+    const prevAll = readPlainObject(safeShared("goddard.reviewNotes", {}));
     const safeList = Array.isArray(nextReviews) ? nextReviews : [];
     this.reviews = safeList;
-    setShared("foundry.reviewNotes", { ...prevAll, [c.notesKey]: safeList });
+    setShared("goddard.reviewNotes", { ...prevAll, [c.notesKey]: safeList });
     return safeList;
   }
 
@@ -1757,9 +1757,9 @@ export default class ChangesReview extends View {
     const termMap = new Map(allTerminals.map((t) => [t.address, t]));
 
     const isRunner = (addr, pane) => {
-      if (pane?.labels?.foundryRunner === "true") return true;
+      if (pane?.labels?.goddardRunner === "true") return true;
       const term = addr ? termMap.get(addr) : null;
-      return term?.labels?.foundryRunner === "true";
+      return term?.labels?.goddardRunner === "true";
     };
 
     const toTerminalAgent = (term, fallbackTabId) => {
@@ -1773,7 +1773,7 @@ export default class ChangesReview extends View {
       };
     };
 
-    // 1. foundry.flows[targetTabId]?.leadTerminal -> match in agents() or terminals() (excluding runners)
+    // 1. goddard.flows[targetTabId]?.leadTerminal -> match in agents() or terminals() (excluding runners)
     if (targetTabId) {
       const flows = readFlows();
       const leadAddr = flows[targetTabId]?.leadTerminal || null;
@@ -1785,13 +1785,13 @@ export default class ChangesReview extends View {
       }
     }
 
-    // 2. focused()?.agent -> match in agents() (excluding foundryRunner=true)
+    // 2. focused()?.agent -> match in agents() (excluding goddardRunner=true)
     if (f?.agent && !isRunner(f.agent, null)) {
       const focusedAgent = agentMap.get(f.agent);
       if (focusedAgent) return focusedAgent;
     }
 
-    // 3. Non-runner agent in targetTabId (panes() + terminals() + agents(), excluding labels?.foundryRunner === "true")
+    // 3. Non-runner agent in targetTabId (panes() + terminals() + agents(), excluding labels?.goddardRunner === "true")
     if (targetTabId) {
       const tabPanes = allPanes.filter((p) => p.tab === targetTabId && p.terminal && !isRunner(p.terminal, p));
       const sortedTabPanes = [...tabPanes].sort((a, b) => Number(Boolean(b.focused)) - Number(Boolean(a.focused)));
@@ -2328,7 +2328,7 @@ export default class ChangesReview extends View {
         }
         const liveAgentSig = this.getLiveAgentActivitySig();
         const { sessionTabId: nextTabId } = getActiveSpaceAndTab();
-        const busNow = safeShared("foundry.services", null);
+        const busNow = safeShared("goddard.services", null);
         const busInfo = this.getMatchingBusInfo(busNow, workspaceRoot, nextTabId);
         const decision = shouldRefreshReviewOnContextSwitch({
           hasCachedSnapshot: true,
@@ -2402,7 +2402,7 @@ export default class ChangesReview extends View {
     const { activeSpace, sessionTabId } = getActiveSpaceAndTab();
     const normWs = normPathStr(workspaceRoot);
     const cmpWs = normCmpStr(workspaceRoot, this.isWindows);
-    const bus = !force ? safeShared("foundry.services", null) : null;
+    const bus = !force ? safeShared("goddard.services", null) : null;
     const matchingBus = this.getMatchingBusInfo(bus, workspaceRoot, sessionTabId);
     if (matchingBus.matches) {
       if (typeof bus?.ts === "number") this.lastConsumedBusTs = bus.ts;
@@ -2500,7 +2500,7 @@ export default class ChangesReview extends View {
       ? Array.from(
           new Set([
             ...(tabFlowObj?.leadTerminal ? [tabFlowObj.leadTerminal] : []),
-            ...allPanesList.filter((p) => p.tab === sessionTabId && p.terminal && p.labels?.foundryRunner !== "true").map((p) => p.terminal),
+            ...allPanesList.filter((p) => p.tab === sessionTabId && p.terminal && p.labels?.goddardRunner !== "true").map((p) => p.terminal),
             ...(agents() || []).filter((a) => a.tab === sessionTabId).map((a) => a.address),
           ])
         )
@@ -2613,7 +2613,7 @@ export default class ChangesReview extends View {
             return { editedPaths: [], worktreeAddTargets: [], commandText: "", jsonlCount: 0, subagentJsonlCount: 0 };
           }
           const addrs = tabTermAddrs.slice(0, 3);
-          const sharedAgentSessions = readPlainObject(safeShared("foundry.agentSessions"));
+          const sharedAgentSessions = readPlainObject(safeShared("goddard.agentSessions"));
           const parentPaths = [];
           const seenJsonl = new Set();
           const unresolvedAddrs = [];
@@ -3731,9 +3731,9 @@ export default class ChangesReview extends View {
         this.services = services;
         this.root = services[0]?.root || this.activeWorkspaceWorktree?.root || workspaceRoot;
 
-        // Only publish foundry.services when sessionTabId is resolved (never wipe bus on null tab).
+        // Only publish goddard.services when sessionTabId is resolved (never wipe bus on null tab).
         if (sessionTabId) {
-          const existingBus = safeShared("foundry.services", null);
+          const existingBus = safeShared("goddard.services", null);
           const sameBusWorkspace = Boolean(existingBus && normCmpStr(existingBus.workspaceRoot, isWindows) === cmpWs);
           const candidateList = candidateServices.map((s) => ({
             id: s.id,
@@ -3763,7 +3763,7 @@ export default class ChangesReview extends View {
             const pubTs = Date.now();
             this.lastConsumedBusTs = pubTs;
             this.lastConsumedBusSig = servicesSig;
-            setShared("foundry.services", {
+            setShared("goddard.services", {
               tabId: sessionTabId,
               workspaceRoot,
               on,
@@ -4903,7 +4903,7 @@ export default class ChangesReview extends View {
     );
     const spaceTabIds = new Set((targetSpace.tabs || []).map((t) => t?.id).filter(Boolean));
 
-    const rawOpenTabs = shared("foundry.openFileTabs");
+    const rawOpenTabs = shared("goddard.openFileTabs");
     const openTabs = rawOpenTabs && typeof rawOpenTabs === "object" && !Array.isArray(rawOpenTabs)
       ? { ...rawOpenTabs }
       : {};
@@ -4929,7 +4929,7 @@ export default class ChangesReview extends View {
         serviceName: serviceName ?? match.entry.serviceName ?? null,
         updatedAt: Date.now(),
       };
-      setShared("foundry.openFileTabs", openTabs);
+      setShared("goddard.openFileTabs", openTabs);
       run("tab.select", { id: match.tabId });
       return { reused: true, tabId: match.tabId, absPath };
     }
@@ -4937,12 +4937,12 @@ export default class ChangesReview extends View {
     const viewerKey = normCmpStr(absPath, isWin);
     const pendingKey = buildPendingFileOpenKey(resolvedSpaceId, absPath, isWin);
     const now = Date.now();
-    const rawPending = shared("foundry.pendingFileOpens");
+    const rawPending = shared("goddard.pendingFileOpens");
     const { pending: prunedPending, changed: pendingChanged } = prunePendingFileOpens(rawPending, now);
     const activePending = findActivePendingFileOpen(prunedPending, pendingKey, now);
     if (activePending && isPendingFileOpenInFlight(activePending, now)) {
       if (pendingChanged) {
-        setShared("foundry.pendingFileOpens", prunedPending);
+        setShared("goddard.pendingFileOpens", prunedPending);
       }
       return { reused: true, pending: true, absPath };
     }
@@ -4951,7 +4951,7 @@ export default class ChangesReview extends View {
     const tabTitle = serviceName ? `${baseName} · ${serviceName}` : baseName;
     const viewerId = `fv-rev-${now.toString(36)}-${Math.floor(Math.random() * 10000).toString(36)}`;
 
-    setShared("foundry.pendingFileOpens", recordPendingFileOpen(prunedPending, pendingKey, {
+    setShared("goddard.pendingFileOpens", recordPendingFileOpen(prunedPending, pendingKey, {
       viewerId,
       spaceId: resolvedSpaceId,
       key: viewerKey,
@@ -4986,7 +4986,7 @@ export default class ChangesReview extends View {
   }
 
   collectReviewNavServices(activeDiff = null) {
-    const bus = readPlainObject(safeShared("foundry.services", null));
+    const bus = readPlainObject(safeShared("goddard.services", null));
     const merged = [];
     const seen = new Set();
     const addList = (list) => {
@@ -6505,7 +6505,7 @@ export default class ChangesReview extends View {
     const nextContext = key();
     const loc = location();
     const { sessionTabId: curSessionTabId } = getActiveSpaceAndTab();
-    const bus = safeShared("foundry.services", null);
+    const bus = safeShared("goddard.services", null);
     const busInfo = this.getMatchingBusInfo(bus, loc.cwd, curSessionTabId);
     const liveAgentSig = this.getLiveAgentActivitySig();
     const becameVisible = visible && !this.wasVisible;
@@ -6606,7 +6606,7 @@ export default class ChangesReview extends View {
     const curSpace = allSpaces.find((s) => s.active);
     const curTab = (curSpace?.tabs || []).find((t) => t.active);
     if (curSpace?.id && curTab?.id && allPanes.some((p) => p.tab === curTab.id && Boolean(p.terminal))) {
-      const storedAgentTabs = readPlainObject(safeShared("foundry.spaceAgentTabs", {}));
+      const storedAgentTabs = readPlainObject(safeShared("goddard.spaceAgentTabs", {}));
       if (storedAgentTabs[curSpace.id] !== curTab.id) {
         this.scheduleAgentTabSync(cx);
       }

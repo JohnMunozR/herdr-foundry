@@ -164,7 +164,7 @@ export class OverlayController {
     syncSpaceAgentTabs();
     const loc = location();
     this.searchSpaceId = p?.spaceId || loc.space || spaces().find(s => s.active)?.id || null;
-    this.searchRoot = p?.root || loc.cwd || shared("foundry.services")?.workspaceRoot;
+    this.searchRoot = p?.root || loc.cwd || shared("goddard.services")?.workspaceRoot;
     this.searchOn = p?.on ?? loc.on ?? null;
     this.searchIsWindows = !this.searchOn && window()?.platform === "windows";
     this._overlayClosed = false;
@@ -1335,7 +1335,7 @@ export class OverlayController {
                 parseSearchOutputLines(gitRes.stdout, q, "", MAX_TEXT_RESULTS, results);
               }
             } else {
-              const bus = shared("foundry.services");
+              const bus = shared("goddard.services");
               const hasBusCandidates = Boolean(
                 bus &&
                 normPathStr(bus.workspaceRoot) === normPathStr(root) &&
@@ -1346,7 +1346,7 @@ export class OverlayController {
               const services = hasBusCandidates ? bus.candidates : await discoverRepos(root, on, isWindows);
               if (this._overlayClosed || seq !== this.searchSeq) return;
               if (services && services.length > 0) {
-                const activeId = shared("foundry.activeService")?.serviceId;
+                const activeId = shared("goddard.activeService")?.serviceId;
                 const ordered = activeId
                   ? [...services].sort((a, b) => (b.id === activeId ? 1 : 0) - (a.id === activeId ? 1 : 0))
                   : services;
@@ -2070,14 +2070,14 @@ export class OverlayController {
 
     const visible = (start, end) => !fixed || (end > this.scroll && start < this.scroll + listH);
 
-    const foundryInfo = shared("foundry.services");
-    const foundryServices = foundryInfo?.services || [];
-    const hasMultipleServices = foundryServices.length > 1;
+    const goddardInfo = shared("goddard.services");
+    const goddardServices = goddardInfo?.services || [];
+    const hasMultipleServices = goddardServices.length > 1;
 
     const findServiceForPath = (filePath) => {
       if (!hasMultipleServices || !filePath) return null;
       let best = null;
-      for (const s of foundryServices) {
+      for (const s of goddardServices) {
         if (s.relPath && (filePath === s.relPath || filePath.startsWith(s.relPath + "/"))) {
           if (!best || s.relPath.length > best.relPath.length) {
             best = s;

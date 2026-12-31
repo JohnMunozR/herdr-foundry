@@ -1019,7 +1019,7 @@ describe("ChangesReview end-to-end functional flows", () => {
         paneCwd: wallet.repoDir,
         tabId,
       });
-      mockState.sharedData["foundry.flows"] = {
+      mockState.sharedData["goddard.flows"] = {
         [tabId]: { createdAt: Date.now() - 10_000 },
       };
       mockState.hcImpl = async (args) => {
@@ -1121,8 +1121,8 @@ describe("ChangesReview end-to-end functional flows", () => {
         paneCwd: svc.repoDir,
         tabId,
       });
-      // Anchor session start prior to agent writing dev-wip.js (as foundry-tabs does when creating the tab)
-      mockState.sharedData["foundry.flows"] = {
+      // Anchor session start prior to agent writing dev-wip.js (as goddard-tabs does when creating the tab)
+      mockState.sharedData["goddard.flows"] = {
         [tabId]: { createdAt: Date.now() - 10_000 },
       };
       mockState.hcImpl = async (args) => {
@@ -1199,7 +1199,7 @@ describe("ChangesReview end-to-end functional flows", () => {
         { address: "t-a", app: "claude", status: "idle", turn: 1, title: "Claude A" },
         { address: "t-b", app: "claude", status: "working", turn: 1, title: "Claude B" },
       ];
-      mockState.sharedData["foundry.flows"] = {
+      mockState.sharedData["goddard.flows"] = {
         [tabA]: { createdAt: Date.now() - 10_000 },
         [tabB]: { createdAt: Date.now() - 10_000 },
       };

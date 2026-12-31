@@ -1,7 +1,7 @@
 // Pure logic for mods/agent-chat: auto-switch resolution, tool grouping, row-height estimation, slash commands, and file path extraction.
 // Zero gpui-kit, gpui-base, or herdr imports so Node --test exercises it directly.
 
-export const CHAT_VIEW_KEY = "foundry.chatView";
+export const CHAT_VIEW_KEY = "goddard.chatView";
 export const HERDR_SEEN_LABEL = "herdr.seen";
 export const MAX_PREVIEW_CHARS = 4000;
 export const DEFAULT_INITIAL_WINDOW = 24;
@@ -59,10 +59,10 @@ export function truncatePreview(text, maxChars = MAX_PREVIEW_CHARS) {
 
 export function isRunnerAgent(agent, terminalsByAddr = null) {
   if (!agent) return true;
-  if (agent.labels?.foundryRunner === "true") return true;
+  if (agent.labels?.goddardRunner === "true") return true;
   if (terminalsByAddr && agent.address) {
     const term = terminalsByAddr.get(agent.address);
-    if (term?.labels?.foundryRunner === "true") return true;
+    if (term?.labels?.goddardRunner === "true") return true;
   }
   return false;
 }

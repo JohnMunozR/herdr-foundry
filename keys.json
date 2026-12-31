@@ -2,6 +2,6 @@
   "global": {
     "ctrl-p": "mod.open:files-search",
     "alt-f": "mod.open:files-search",
-    "ctrl-t": "foundry-tabs.toggle_chat"
+    "ctrl-t": "goddard-tabs.toggle_chat"
   }
 }

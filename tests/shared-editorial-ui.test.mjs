@@ -29,17 +29,17 @@ const ALL_MODS = [
   "files-search",
   "changes-review",
   "git-history",
-  "foundry-tabs",
-  "foundry-status",
-  "foundry-sidebar",
-  "foundry-modals",
+  "goddard-tabs",
+  "goddard-status",
+  "goddard-sidebar",
+  "goddard-modals",
   "agent-chat",
 ];
 
 const PET_MODS = [
   "agent-chat",
-  "foundry-sidebar",
-  "foundry-status",
+  "goddard-sidebar",
+  "goddard-status",
   "files-search",
   "changes-review",
   "git-history",
@@ -66,9 +66,9 @@ test("shared editorial-ui modules and Nodo Antena SVGs stay byte-identical acros
   }
 });
 
-test("foundry themes match Open Factory Obsidian Chassis Dark & Field Chalk Light specification", () => {
-  const dark = JSON.parse(readFileSync(resolve(ROOT, "themes/foundry-editorial-dark.json"), "utf8"));
-  const light = JSON.parse(readFileSync(resolve(ROOT, "themes/foundry-editorial-light.json"), "utf8"));
+test("goddard themes match Open Factory Obsidian Chassis Dark & Field Chalk Light specification", () => {
+  const dark = JSON.parse(readFileSync(resolve(ROOT, "themes/goddard-editorial-dark.json"), "utf8"));
+  const light = JSON.parse(readFileSync(resolve(ROOT, "themes/goddard-editorial-light.json"), "utf8"));
 
   assert.equal(dark.colors.canvas, "#111110");
   assert.equal(dark.colors.background, "#191918");
@@ -234,10 +234,10 @@ test("regression: no mod or shared UI file passes CSS transparent string to GPUI
     "shared/dropdown.js",
     "shared/markdown-view.js",
     "shared/diagnostics.js",
-    "mods/foundry-tabs/main.js",
-    "mods/foundry-sidebar/main.js",
-    "mods/foundry-status/main.js",
-    "mods/foundry-modals/main.js",
+    "mods/goddard-tabs/main.js",
+    "mods/goddard-sidebar/main.js",
+    "mods/goddard-status/main.js",
+    "mods/goddard-modals/main.js",
     "mods/agent-chat/main.js",
     "mods/files-search/overlay-controller.js",
     "mods/files-search/panel-controller.js",

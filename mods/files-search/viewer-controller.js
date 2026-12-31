@@ -249,7 +249,7 @@ export class ViewerController {
       allPanes.filter(p => p?.mod === "files-search" && p?.tab).map(p => p.tab)
     );
 
-    const rawOpenTabs = asPlainObject(shared("foundry.openFileTabs"));
+    const rawOpenTabs = asPlainObject(shared("goddard.openFileTabs"));
     const { tabs: nextTabs, changed: prunedChanged } = pruneOpenFileTabs(rawOpenTabs, allLiveTabIds, filePaneTabIds);
     let sharedChanged = prunedChanged;
     let dirty = false;
@@ -302,7 +302,7 @@ export class ViewerController {
     }
 
     if (!this.viewerTabId) {
-      if (sharedChanged) setShared("foundry.openFileTabs", nextTabs);
+      if (sharedChanged) setShared("goddard.openFileTabs", nextTabs);
       if (this.viewerClaimRetries < 12) {
         this.viewerClaimRetries++;
         this.scheduleViewerSync(cx, 35);
@@ -317,14 +317,14 @@ export class ViewerController {
         PENDING_VIEWER_OPENS.delete(k);
       }
     }
-    const rawPendingShared = shared("foundry.pendingFileOpens");
+    const rawPendingShared = shared("goddard.pendingFileOpens");
     if (rawPendingShared && typeof rawPendingShared === "object") {
       const { pending: cleanedPending, changed: pendingCleaned } = removePendingFileOpenByViewerId(
         rawPendingShared,
         this.viewerId,
       );
       if (pendingCleaned) {
-        setShared("foundry.pendingFileOpens", cleanedPending);
+        setShared("goddard.pendingFileOpens", cleanedPending);
       }
     }
 
@@ -443,7 +443,7 @@ export class ViewerController {
       sharedChanged = true;
     }
     if (sharedChanged) {
-      setShared("foundry.openFileTabs", nextTabs);
+      setShared("goddard.openFileTabs", nextTabs);
     }
 
     const syntaxCfg = getEditorSyntaxConfig(t);
@@ -1492,7 +1492,7 @@ export class ViewerController {
     const t = theme();
     const allSpaces = spaces() || [];
     const activeSpace = allSpaces.find(s => s.active) || null;
-    const openTabs = asPlainObject(shared("foundry.openFileTabs"));
+    const openTabs = asPlainObject(shared("goddard.openFileTabs"));
     const sharedEntry = this.viewerTabId ? openTabs[this.viewerTabId] : null;
     const isActiveNow = Boolean(
       this.viewerTabId && activeSpace && (activeSpace.tabs || []).some(tab => tab.id === this.viewerTabId && tab.active)

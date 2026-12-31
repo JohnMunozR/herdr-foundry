@@ -146,7 +146,7 @@ import {
   parseInstalledFontFamilies,
   filterFontFamilies,
   formatChatFontPillLabel,
-} from "../mods/foundry-modals/modals-logic.js";
+} from "../mods/goddard-modals/modals-logic.js";
 
 // ---------------------------------------------------------------------------
 // Auto-switch & override state machine
@@ -195,13 +195,13 @@ test("resolveMainStackTarget stays on main-terminal for shell, split, viewer, ru
     "main-terminal",
   );
 
-  // Foundry runner terminal excluded
+  // Goddard runner terminal excluded
   assert.equal(
     resolveMainStackTarget({
       activeTab: { id: "tb1", panes: 1 },
       panes: [{ tab: "tb1", terminal: "t9" }],
       agents: [{ address: "t9", tab: "tb1", app: "claude-code" }],
-      terminals: [{ address: "t9", labels: { foundryRunner: "true" } }],
+      terminals: [{ address: "t9", labels: { goddardRunner: "true" } }],
     }).target,
     "main-terminal",
   );
@@ -237,7 +237,7 @@ test("detectAgentKind identifies Claude Code, Antigravity, and generic agents", 
 // ---------------------------------------------------------------------------
 
 test("session-locator resolves Claude Code session via PID file and cwd fallback", async () => {
-  assert.equal(encodeClaudeProjectDir("/home/nmr/Projects/herdr-foundry"), "-home-nmr-Projects-herdr-foundry");
+  assert.equal(encodeClaudeProjectDir("/home/nmr/Projects/herdr-goddard"), "-home-nmr-Projects-herdr-goddard");
   assert.deepEqual(extractPidsFromHcGet({ pid: 100, foreground: { pid: 205 } }), [205, 100]);
 
   const parsed = parseClaudePidSession(JSON.stringify({ pid: 205, sessionId: "sess-abc", cwd: "/repo" }));
@@ -672,9 +672,9 @@ test("model presets, usage summary, and resume transcript title extraction work 
   assert.equal(extractFirstPromptFromTranscriptHead(claudeHead), "Fix sidebar layout");
 
   const agyHead = JSON.stringify({
-    parts: [{ text: "<USER_REQUEST>\nRedesign Foundry\n</USER_REQUEST>" }],
+    parts: [{ text: "<USER_REQUEST>\nRedesign Goddard\n</USER_REQUEST>" }],
   });
-  assert.equal(extractFirstPromptFromTranscriptHead(agyHead), "Redesign Foundry");
+  assert.equal(extractFirstPromptFromTranscriptHead(agyHead), "Redesign Goddard");
 
   const now = 20_000_000;
   assert.equal(formatRelativeAge(now - 30_000, now), "just now");
@@ -1182,7 +1182,7 @@ test("regression: agent-chat renders inline selectable TextView.markdown while k
   assert.equal(/settings\?\.\(\)/.test(renderRowSlice), false, "renderRow/renderItemBody must not call settings() per row");
   // Composer must let Textarea handle Ctrl+V / Cmd+V natively (no secondary-v hijack) and handle paste_other cross-platform
   assert.equal(/secondary-v/.test(mainSrc), false, "composer must not hijack secondary-v from native Textarea paste");
-  assert.equal(/foundry_chat_paste/.test(mainSrc), false, "PASTE_ACTION override must stay removed");
+  assert.equal(/goddard_chat_paste/.test(mainSrc), false, "PASTE_ACTION override must stay removed");
   assert.match(mainSrc, /on\("paste_other"/);
   assert.match(mainSrc, /handleComposerPasteOther/);
   assert.match(mainSrc, /powershell\.exe/);
@@ -2551,10 +2551,10 @@ test("Ctrl+T chat/terminal toggle command parser and keys.json / install.sh regi
   assert.equal(isToggleChatViewCommand(""), false);
 
   const keysCfg = JSON.parse(fs.readFileSync(path.resolve("keys.json"), "utf8"));
-  assert.equal(keysCfg.global["ctrl-t"], "foundry-tabs.toggle_chat");
+  assert.equal(keysCfg.global["ctrl-t"], "goddard-tabs.toggle_chat");
 
   const installSh = fs.readFileSync(path.resolve("install.sh"), "utf8");
-  assert.match(installSh, /setdefault\("ctrl-t",\s*"foundry-tabs\.toggle_chat"\)/);
+  assert.match(installSh, /setdefault\("ctrl-t",\s*"goddard-tabs\.toggle_chat"\)/);
 });
 
 test("reading-first scroll anchoring helpers handle GPUI negative offsets, zero metrics, top-anchor stability, and Latest pill", () => {

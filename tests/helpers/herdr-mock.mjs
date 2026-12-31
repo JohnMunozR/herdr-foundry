@@ -113,7 +113,7 @@ export function installHerdrHooks() {
   });
 }
 
-export async function createTempDir(prefix = "herdr-foundry-test-") {
+export async function createTempDir(prefix = "herdr-goddard-test-") {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
 

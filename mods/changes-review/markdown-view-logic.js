@@ -1,5 +1,5 @@
 // Pure dependency-free Markdown preview preparation, link validation, and diff planning engine
-// shared across herdr-foundry mods. Keep free of gpui-kit, gpui-base, herdr, and Node imports.
+// shared across herdr-goddard mods. Keep free of gpui-kit, gpui-base, herdr, and Node imports.
 import {
   isMarkdownExt,
   isFrontmatterDelimiter,

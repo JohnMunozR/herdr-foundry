@@ -1,4 +1,4 @@
-// Pure dependency-free, single-pass O(n) Markdown syntax tokenizer shared across herdr-foundry mods.
+// Pure dependency-free, single-pass O(n) Markdown syntax tokenizer shared across herdr-goddard mods.
 
 const FENCE_LANG_ALIASES = {
   javascript: "js",

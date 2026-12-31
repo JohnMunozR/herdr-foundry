@@ -37,7 +37,7 @@ const AUTO_CRASH_EXPORT_THROTTLE_MS = 60_000;
 const SPAWN_STORM_WARN_THROTTLE_MS = 15_000;
 const WATCHER_HIGH_WARN_THROTTLE_MS = 30_000;
 const OOM_CORRELATION_WINDOW_MS = 30_000;
-const FOUNDRY_VERSION = "1.0.0";
+const GODDARD_VERSION = "1.0.0";
 
 function safeAppHome(getAppHomeFn) {
   try {
@@ -75,10 +75,10 @@ function buildDefaultStateSnapshot(sharedFn, spacesFn) {
   let panelsBus = null;
   let diagBus = null;
   try {
-    servicesBus = getShared("foundry.services");
-    flowsBus = getShared("foundry.flows");
-    panelsBus = getShared("foundry.spacePanels");
-    diagBus = getShared("foundry.diagnostics");
+    servicesBus = getShared("goddard.services");
+    flowsBus = getShared("goddard.flows");
+    panelsBus = getShared("goddard.spacePanels");
+    diagBus = getShared("goddard.diagnostics");
   } catch {
     // non-fatal
   }
@@ -114,7 +114,7 @@ function buildDefaultStateSnapshot(sharedFn, spacesFn) {
           return "unknown";
         }
       })(),
-      foundryVersion: FOUNDRY_VERSION,
+      goddardVersion: GODDARD_VERSION,
       activeSpaceId: activeSpace?.id || null,
       activeTabId: activeTab?.id || null,
       workspaceRoot: servicesBus?.workspaceRoot || activeSpace?.folder || null,
@@ -187,7 +187,7 @@ export function createModLogger(modName, opts = {}) {
   function getLogsDir() {
     const home = safeAppHome(getAppHomeFn);
     if (!home) return "";
-    return join(home, "foundry", "logs");
+    return join(home, "goddard", "logs");
   }
 
   function getModLogPath() {
@@ -283,7 +283,7 @@ export function createModLogger(modName, opts = {}) {
       exportReport({
         trigger: "auto-crash",
         silent: true,
-        filenamePrefix: "foundry-crash",
+        filenamePrefix: "goddard-crash",
         extraState: { perf: getPerfStats(), crashEvent: event, probableOom },
       }).catch(() => {});
     };
@@ -384,8 +384,8 @@ export function createModLogger(modName, opts = {}) {
 
   function publishErrorBadge(event, errSummary) {
     try {
-      const prev = readPlainObj(sharedFn("foundry.diagnostics"));
-      setSharedFn("foundry.diagnostics", {
+      const prev = readPlainObj(sharedFn("goddard.diagnostics"));
+      setSharedFn("goddard.diagnostics", {
         ...prev,
         errorCount: (Number(prev.errorCount) || 0) + 1,
         lastErrorAt: Date.now(),
@@ -508,7 +508,7 @@ export function createModLogger(modName, opts = {}) {
     }
   }
 
-  async function exportReport({ trigger = "manual", extraState = null, silent = false, filenamePrefix = "foundry-report" } = {}) {
+  async function exportReport({ trigger = "manual", extraState = null, silent = false, filenamePrefix = "goddard-report" } = {}) {
     await flushNow();
     const logsDir = getLogsDir();
     if (!logsDir) {
@@ -556,8 +556,8 @@ export function createModLogger(modName, opts = {}) {
 
     if (!silent) {
       try {
-        const prev = readPlainObj(sharedFn("foundry.diagnostics"));
-        setSharedFn("foundry.diagnostics", {
+        const prev = readPlainObj(sharedFn("goddard.diagnostics"));
+        setSharedFn("goddard.diagnostics", {
           ...prev,
           errorCount: 0,
           lastExportPath: reportPath,
@@ -575,7 +575,7 @@ export function createModLogger(modName, opts = {}) {
           level: "success",
           timeout: 10000,
           action: {
-            name: "foundry.openFolder",
+            name: "goddard.openFolder",
             args: { path: diagDir, label: "Open folder" },
           },
         });

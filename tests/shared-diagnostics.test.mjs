@@ -32,8 +32,8 @@ const ACTIVE_MODS = [
   "files-search",
   "changes-review",
   "git-history",
-  "foundry-tabs",
-  "foundry-status",
+  "goddard-tabs",
+  "goddard-status",
 ];
 
 describe("shared diagnostics engine & cross-mod sync parity", () => {
@@ -143,16 +143,16 @@ describe("shared diagnostics engine & cross-mod sync parity", () => {
       ],
     };
     const s2 = {
-      mod: "foundry-tabs",
+      mod: "goddard-tabs",
       entries: [
-        normalizeLogEntry({ ts: 1500, seq: 1, level: "action", event: "tabs.switchPanel", data: { panel: "changes" } }, "foundry-tabs"),
+        normalizeLogEntry({ ts: 1500, seq: 1, level: "action", event: "tabs.switchPanel", data: { panel: "changes" } }, "goddard-tabs"),
       ],
     };
 
     const merged = mergeDiagnosticStreams([s1, s2]);
     assert.deepEqual(
       merged.map((e) => `${e.mod}:${e.event}`),
-      ["changes-review:review.toggleShowAll", "foundry-tabs:tabs.switchPanel", "changes-review:render.failed"],
+      ["changes-review:review.toggleShowAll", "goddard-tabs:tabs.switchPanel", "changes-review:render.failed"],
     );
 
     const report = buildDiagnosticReport({
@@ -168,28 +168,28 @@ describe("shared diagnostics engine & cross-mod sync parity", () => {
     assert.equal(report.environment.workspaceRoot, "~\\ms-card");
     assert.equal(report.summary.totalEvents, 3);
     assert.equal(report.summary.errorCount, 1);
-    assert.deepEqual(report.summary.modsIncluded, ["changes-review", "foundry-tabs"]);
+    assert.deepEqual(report.summary.modsIncluded, ["changes-review", "goddard-tabs"]);
     assert.equal(report.errors.length, 1);
     assert.equal(report.errors[0].error.type, "null");
   });
 
   it("formatReportFilename and selectReportsToPrune enforce filename format and retention bounds", () => {
     const name = formatReportFilename(new Date(2026, 10, 23, 17, 5, 9));
-    assert.equal(name, "foundry-report-20261123-170509.json");
+    assert.equal(name, "goddard-report-20261123-170509.json");
 
     const now = 1795460000000;
     const day = 24 * 60 * 60 * 1000;
     const files = [
-      { name: "foundry-report-20261123-170000.json", mtimeMs: now - 1000 },
-      { name: "foundry-report-20261123-160000.json", mtimeMs: now - 2000 },
-      { name: "foundry-report-20261123-150000.json", mtimeMs: now - 3000 },
-      { name: "foundry-report-20261101-120000.json", mtimeMs: now - 20 * day },
+      { name: "goddard-report-20261123-170000.json", mtimeMs: now - 1000 },
+      { name: "goddard-report-20261123-160000.json", mtimeMs: now - 2000 },
+      { name: "goddard-report-20261123-150000.json", mtimeMs: now - 3000 },
+      { name: "goddard-report-20261101-120000.json", mtimeMs: now - 20 * day },
       { name: "unrelated.json", mtimeMs: now - 30 * day },
     ];
     const pruned = selectReportsToPrune(files, { maxFiles: 2, maxAgeMs: 7 * day, now });
     assert.deepEqual(pruned, [
-      "foundry-report-20261123-150000.json",
-      "foundry-report-20261101-120000.json",
+      "goddard-report-20261123-150000.json",
+      "goddard-report-20261101-120000.json",
     ]);
   });
 
@@ -269,22 +269,22 @@ describe("shared diagnostics engine & cross-mod sync parity", () => {
     assert.equal(report.performance.topSlowOps[0].event, "perf.discoverSlow");
     assert.equal(report.performance.topSlowOps[0].durationMs, 3200);
 
-    const crashName = formatReportFilename(new Date(2026, 11, 1, 14, 30, 5), "foundry-crash");
-    assert.equal(crashName, "foundry-crash-20261201-143005.json");
+    const crashName = formatReportFilename(new Date(2026, 11, 1, 14, 30, 5), "goddard-crash");
+    assert.equal(crashName, "goddard-crash-20261201-143005.json");
     const pruned = selectReportsToPrune(
       [
-        { name: "foundry-crash-20261201-143005.json", mtimeMs: 3000 },
-        { name: "foundry-report-20261201-140000.json", mtimeMs: 2000 },
-        { name: "foundry-crash-20261101-120000.json", mtimeMs: 1000 },
+        { name: "goddard-crash-20261201-143005.json", mtimeMs: 3000 },
+        { name: "goddard-report-20261201-140000.json", mtimeMs: 2000 },
+        { name: "goddard-crash-20261101-120000.json", mtimeMs: 1000 },
       ],
       { maxFiles: 2, maxAgeMs: 999999999, now: 4000 },
     );
-    assert.deepEqual(pruned, ["foundry-crash-20261101-120000.json"]);
+    assert.deepEqual(pruned, ["goddard-crash-20261101-120000.json"]);
   });
 
-  it("attaches foundry.openFolder action pointing to diagDir when exportReport notifies", () => {
+  it("attaches goddard.openFolder action pointing to diagDir when exportReport notifies", () => {
     const src = readFileSync(resolve(ROOT, "shared/diagnostics.js"), "utf8");
-    assert.match(src, /name:\s*"foundry\.openFolder"/);
+    assert.match(src, /name:\s*"goddard\.openFolder"/);
     assert.match(src, /args:\s*\{\s*path:\s*diagDir,\s*label:\s*"Open folder"\s*\}/);
   });
 

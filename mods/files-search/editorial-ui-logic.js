@@ -1,10 +1,10 @@
-// Pure design-system logic for Herdr Foundry (Open Factory / Teenage Engineering Instrument System).
+// Pure design-system logic for Herdr Goddard (Open Factory / Teenage Engineering Instrument System).
 // Four voices only: matte Black & White chassis punctuated by Signal Red and Instrument Green.
 // Zero host imports (no gpui-kit, gpui-base, or herdr) so Node --test exercises it cleanly.
 // Zero hardcoded hex colors: all palette tones derive from Herdr's active theme() tokens.
 
-export const EDITORIAL_THEME_DARK = "foundry-editorial-dark";
-export const EDITORIAL_THEME_LIGHT = "foundry-editorial-light";
+export const EDITORIAL_THEME_DARK = "goddard-editorial-dark";
+export const EDITORIAL_THEME_LIGHT = "goddard-editorial-light";
 
 export const RADIUS_XS = 3;
 export const RADIUS_SM = 4;
@@ -215,7 +215,7 @@ export function resolveEditorialPalette(t = {}) {
 }
 
 /**
- * Determine the next Foundry theme when toggling between Field Chalk (Light) and Obsidian Chassis (Dark).
+ * Determine the next Goddard theme when toggling between Field Chalk (Light) and Obsidian Chassis (Dark).
  */
 export function nextEditorialThemeName(t = {}) {
   const isDark = typeof t?.is_dark === "boolean"

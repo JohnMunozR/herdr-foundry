@@ -1,26 +1,26 @@
-# Herdr Foundry
+# Herdr Goddard
 
 > A unified **Multi-Microservice Agent Workspace** layout and 4-mod suite for the [Herdr](https://github.com/herdr-app) desktop application.
 
-Herdr Foundry adapts Herdr for modern multi-repository and microservice workflows without visual noise or heavyweight IDE chrome. Instead of listing unrelated clean repositories under `/Projects` or hiding sibling microservices edited by an agent started in a single folder, Herdr Foundry tracks session-attributed repositories per tab, auto-names agent tabs from Jira keys and prompts, provides service-by-service code review with per-service checklist tracking, and delivers cross-platform Search Everywhere navigation.
+Herdr Goddard adapts Herdr for modern multi-repository and microservice workflows without visual noise or heavyweight IDE chrome. Instead of listing unrelated clean repositories under `/Projects` or hiding sibling microservices edited by an agent started in a single folder, Herdr Goddard tracks session-attributed repositories per tab, auto-names agent tabs from Jira keys and prompts, provides service-by-service code review with per-service checklist tracking, and delivers cross-platform Search Everywhere navigation.
 
 ---
 
 ## Key Features & 4-Mod Suite
 
-- **Organic Tab Auto-Naming & Space Panel Memory (`mods/foundry-tabs`):**
+- **Organic Tab Auto-Naming & Space Panel Memory (`mods/goddard-tabs`):**
   - Automatically detects generic or unnamed tabs (`^tb\d+$`, numeric indices, `!tab.named`, bare program titles) and inspects `hc get <t> --json` / `hc read <t>` to extract Jira ticket keys (`[A-Z][A-Z0-9]{1,9}-\d+`) and summarize `first_message` (falling back to lock-free `git rev-parse --abbrev-ref HEAD`).
   - Applies concise titles via `run("tab.rename")` while strictly protecting manual user renames (`tab.named === true` or `manualTitle: true`).
-  - Supports double-click inline `InputState` tab renaming, panel drawer toggles (`Files`, `Review`), and per-space panel persistence via `shared("foundry.spacePanels")` with zero `localStorage`.
+  - Supports double-click inline `InputState` tab renaming, panel drawer toggles (`Files`, `Review`), and per-space panel persistence via `shared("goddard.spacePanels")` with zero `localStorage`.
 - **Session-Scoped Multi-Repo File Tree & Search Everywhere (`mods/files-search`):**
-  - Anchors the tree root to `space.folder`, discovers repositories (including parent siblings and extra pane `cwd`s), runs lock-free `git status --untracked-files=normal`, and exposes only session-attributed touched repositories via `foundry.services`.
+  - Anchors the tree root to `space.folder`, discovers repositories (including parent siblings and extra pane `cwd`s), runs lock-free `git status --untracked-files=normal`, and exposes only session-attributed touched repositories via `goddard.services`.
   - Uses debounced `watchFolder` (ignoring `target/`, `node_modules/`, internal `.git/` lock churn), cached repo discovery (`REPO_CACHE_TTL_MS = 60000`), incremental dirty-folder reloads, hidden-panel polling throttling, and native `fs/promises` local scans on Windows/Linux/macOS.
   - Multi-tab floating Search Everywhere overlay (`All`, `Files`, `Text`) with normalized ripgrep paths (`--path-separator /`), fixed-string `-F` retry on regex characters, exit-code-aware fallback, and clamped live code preview.
 - **Microservice-by-Microservice Review (`mods/changes-review`):**
-  - Consumes `foundry.services` (`sig`-gated, `BUS_MAX_AGE_MS = 90000`) to avoid duplicate scanning, displaying per-service Git branches, JetBrains Mono diffs, `git diff -U99999` hunk context expansion, and inline multi-line review notes.
-  - Maintains a tab-scoped per-service checklist (`pending | has_notes | approved`) in `foundry.flows[tabId].reviewedServices`; `Approve Service ✓` marks the current service approved and advances to the next unreviewed dirty microservice.
+  - Consumes `goddard.services` (`sig`-gated, `BUS_MAX_AGE_MS = 90000`) to avoid duplicate scanning, displaying per-service Git branches, JetBrains Mono diffs, `git diff -U99999` hunk context expansion, and inline multi-line review notes.
+  - Maintains a tab-scoped per-service checklist (`pending | has_notes | approved`) in `goddard.flows[tabId].reviewedServices`; `Approve Service ✓` marks the current service approved and advances to the next unreviewed dirty microservice.
   - Dispatches structured code review feedback directly to the tab's prioritized `leadTerminal` agent and supports sequential multi-repository commits.
-- **Workspace Telemetry Status Bar (`mods/foundry-status`):**
+- **Workspace Telemetry Status Bar (`mods/goddard-status`):**
   - Upgrades `#status` (`28px`) to display active host/machine, multi-service/dirty counts, active branch, live agent activity counters, and `app.palette` shortcut hint.
 - **Lock-Free & Native GPUI Guarantees:**
   - All read-only Git queries enforce `--no-optional-locks -c core.fsmonitor=false -c diff.autoRefreshIndex=false`, and all 4 active mods run purely on `gpui-kit` / `gpui-base` with zero `localStorage`, pure `render()` frames (no synchronous `cx.notify()`/`setShared()` during render), and dynamic `theme()` colors.
@@ -29,25 +29,25 @@ Herdr Foundry adapts Herdr for modern multi-repository and microservice workflow
 
 ## Spec-Graph & Architecture Overview
 
-Herdr Foundry is structured using the **Fractal Spec-Graph** paired with **OpenSpec**:
+Herdr Goddard is structured using the **Fractal Spec-Graph** paired with **OpenSpec**:
 
-- [`goal-and-requirements.md`](file:///home/nmr/Projects/herdr-foundry/goal-and-requirements.md): Product vision, user personas, value drivers, principles, capabilities, and non-goals.
-- [`architecture.md`](file:///home/nmr/Projects/herdr-foundry/architecture.md): Top-level system topology, 4-mod catalog, cross-mod shared state bus contracts, and repo-wide invariants.
-- [`openspec/specs/lifecycle/spec.md`](file:///home/nmr/Projects/herdr-foundry/openspec/specs/lifecycle/spec.md): Authoritative Agent IDE domain specification (`spec-lifecycle`).
-- [`AGENTS.md`](file:///home/nmr/Projects/herdr-foundry/AGENTS.md): Repository instructions and boundary rules for AI execution workers.
-- [`openspec/config.yaml`](file:///home/nmr/Projects/herdr-foundry/openspec/config.yaml): OpenSpec SDD configuration for proposed architectural changes and delta specs.
-- [`.atl/skill-registry.md`](file:///home/nmr/Projects/herdr-foundry/.atl/skill-registry.md): Skill registry indexing Spec-Graph and OpenSpec conventions.
+- [`goal-and-requirements.md`](file:///home/nmr/Projects/herdr-goddard/goal-and-requirements.md): Product vision, user personas, value drivers, principles, capabilities, and non-goals.
+- [`architecture.md`](file:///home/nmr/Projects/herdr-goddard/architecture.md): Top-level system topology, 4-mod catalog, cross-mod shared state bus contracts, and repo-wide invariants.
+- [`openspec/specs/lifecycle/spec.md`](file:///home/nmr/Projects/herdr-goddard/openspec/specs/lifecycle/spec.md): Authoritative Agent IDE domain specification (`spec-lifecycle`).
+- [`AGENTS.md`](file:///home/nmr/Projects/herdr-goddard/AGENTS.md): Repository instructions and boundary rules for AI execution workers.
+- [`openspec/config.yaml`](file:///home/nmr/Projects/herdr-goddard/openspec/config.yaml): OpenSpec SDD configuration for proposed architectural changes and delta specs.
+- [`.atl/skill-registry.md`](file:///home/nmr/Projects/herdr-goddard/.atl/skill-registry.md): Skill registry indexing Spec-Graph and OpenSpec conventions.
 
 ```text
 goal-and-requirements.md (Root requirements)
    └── architecture.md (System topology, shared bus & invariants)
          ├── openspec/specs/lifecycle/spec.md (Agent IDE spec)
-         ├── layouts/SPEC.md (Layout module & layouts/foundry.json)
+         ├── layouts/SPEC.md (Layout module & layouts/goddard.json)
          └── mods/SPEC.md (4-mod active suite catalog)
                ├── mods/files-search/SPEC.md (Search Everywhere & session file tree)
                ├── mods/changes-review/SPEC.md (Per-service diff review & checklist)
-               ├── mods/foundry-tabs/SPEC.md (Organic auto-naming & foundry.spacePanels)
-               └── mods/foundry-status/SPEC.md (Workspace status telemetry bar)
+               ├── mods/goddard-tabs/SPEC.md (Organic auto-naming & goddard.spacePanels)
+               └── mods/goddard-status/SPEC.md (Workspace status telemetry bar)
 ```
 
 ---
@@ -72,10 +72,10 @@ goal-and-requirements.md (Root requirements)
 
 ### Automated Installer
 
-Run the included installer to install the 4 active mods (`files-search`, `changes-review`, `foundry-tabs`, `foundry-status`), clean up legacy `foundry-flow` / `foundry-test` / `foundry-ship` directories if present, copy `layouts/foundry.json`, validate each mod with `herdr-app check`, register global keyboard shortcuts safely, and activate the `foundry` layout:
+Run the included installer to install the 4 active mods (`files-search`, `changes-review`, `goddard-tabs`, `goddard-status`), clean up legacy `goddard-flow` / `goddard-test` / `goddard-ship` directories if present, copy `layouts/goddard.json`, validate each mod with `herdr-app check`, register global keyboard shortcuts safely, and activate the `goddard` layout:
 
 ```bash
-# Install Herdr Foundry layout, 4 mods, and shortcuts
+# Install Herdr Goddard layout, 4 mods, and shortcuts
 ./install.sh
 
 # Target a custom Herdr config directory or custom binary
@@ -87,8 +87,8 @@ Run the included installer to install the 4 active mods (`files-search`, `change
 
 ### Manual Installation
 
-1. Copy the 4 active mod directories (`files-search`, `changes-review`, `foundry-tabs`, `foundry-status`) from `mods/` into `~/.config/herdr-app/mods/` (excluding `SPEC.md`, `jsconfig.json`, and `gpui-kit.d.ts` if you want minimal runtime directories).
-2. Copy `layouts/foundry.json` to `~/.config/herdr-app/layouts/foundry.json` and remove any cached `~/.config/herdr-app/layouts/.state/foundry.json`.
+1. Copy the 4 active mod directories (`files-search`, `changes-review`, `goddard-tabs`, `goddard-status`) from `mods/` into `~/.config/herdr-app/mods/` (excluding `SPEC.md`, `jsconfig.json`, and `gpui-kit.d.ts` if you want minimal runtime directories).
+2. Copy `layouts/goddard.json` to `~/.config/herdr-app/layouts/goddard.json` and remove any cached `~/.config/herdr-app/layouts/.state/goddard.json`.
 3. Merge keybindings from `keys.json` into `~/.config/herdr-app/keys.json` without overwriting existing user bindings:
    ```json
    {
@@ -98,16 +98,16 @@ Run the included installer to install the 4 active mods (`files-search`, `change
      }
    }
    ```
-4. Activate the **Foundry** layout in Herdr:
+4. Activate the **Goddard** layout in Herdr:
    ```bash
-   herdr-app do layout.switch '{"name":"foundry"}'
+   herdr-app do layout.switch '{"name":"goddard"}'
    ```
 
 ---
 
 ## Development & Verification
 
-Herdr Foundry views are written in native JavaScript using `gpui-kit` and `gpui-base`, with pure business logic decoupled into intra-mod helper modules (`indexer.js`, `*-logic.js`) so core rules can be unit-tested with Node's native test runner (`node --test`). Every feature or bug fix is expected to add or update unit tests in `tests/*.test.mjs`.
+Herdr Goddard views are written in native JavaScript using `gpui-kit` and `gpui-base`, with pure business logic decoupled into intra-mod helper modules (`indexer.js`, `*-logic.js`) so core rules can be unit-tested with Node's native test runner (`node --test`). Every feature or bug fix is expected to add or update unit tests in `tests/*.test.mjs`.
 
 Verify unit tests, mods, scripts, JSON files, and runtime invariants before delivery:
 
@@ -122,7 +122,7 @@ for d in mods/*/; do herdr-app check "$d" || exit 1; done
 for f in mods/*/*.js; do node --check "$f" || exit 1; done
 
 # Verify JSON schema integrity
-node -e 'for (const p of ["package.json", "layouts/foundry.json", "keys.json"]) JSON.parse(require("fs").readFileSync(p, "utf8"));'
+node -e 'for (const p of ["package.json", "layouts/goddard.json", "keys.json"]) JSON.parse(require("fs").readFileSync(p, "utf8"));'
 
 # Verify zero localStorage usage across all mod implementations
 ! rg -n "localStorage" mods/*/*.js
@@ -135,4 +135,4 @@ bash -n install.sh && ./install.sh --help
 
 ## License
 
-This project is licensed under the Apache License 2.0. See [LICENSE](file:///home/nmr/Projects/herdr-foundry/LICENSE) for details.
+This project is licensed under the Apache License 2.0. See [LICENSE](file:///home/nmr/Projects/herdr-goddard/LICENSE) for details.

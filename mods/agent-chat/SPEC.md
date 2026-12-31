@@ -14,7 +14,7 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 
 ## Exported Surface
 
-- **GPUI View (`main.js`):** Default export `AgentChat extends View` mounted inside `#main-chat` (`layouts/foundry.json`).
+- **GPUI View (`main.js`):** Default export `AgentChat extends View` mounted inside `#main-chat` (`layouts/goddard.json`).
 - **Pure Logic Modules (zero GPUI/Herdr imports, tested via `tests/agent-chat-logic.test.mjs`):**
   - `chat-logic.js`: `resolveMainStackTarget`, `toggleTabChatMode`, `detectAgentKind`, `detectModelProviderKind`, `groupChatItems`, `estimateChatRowHeight`, `filterSlashCommands`, `extractToolFilePath`, `formatTokenCount`, `formatWorkingElapsed`, `formatRunningToolAction`, `computeTextShimmerColors`, `describeWorkingActivity`, `formatCheckpointPreview`, `computeChatScrollbarMetrics`, `computePromptCheckpoints`, `computeCheckpointPopoverTop`, `parseNonNegativeInt`, `shouldMarkAgentSeen`, `planSeenLabelUpdate`, `createSeenMarkerTracker`, `buildChatDraftKey`, `clampSelectionRange`, `computePasteCaretTarget`, `OPTIMISTIC_USER_TTL_MS`, `createOptimisticUserMessage`, `reconcileOptimisticMessages`, `createChatDraftStore`, `decodeBase64Utf8`, `parseClaudeModelCatalog`, `parseClaudeAdditionalModels`, `parseOpenCodeModelsOutput`, `parsePiModelsOutput`, `parseTomlStringValue`, `parseCodexModelsCache`, `findMatchingCatalogModel`, `extractModelFromTerminalLines`, `detectModelSwitchRejection`, `mergeModelCatalog`, `resolveActiveModelState`, `buildModelDropdownEntries`, `buildModelSwitchCommand`, `unwrapPastedContentTags`, `DEFAULT_SEND_ACTIONS`, `normalizeSendActions`, `isFirstChatInteraction`, `composeActionMessage`, `formatQuotaBucketShortLabel`, `summarizeQuotaButton`, `EFFORT_OPTIONS`, `MODE_OPTIONS`, `formatEffortLabel`, `getModeOption`, `splitModelAndEffort`, `groupModelsByFamily`, `parseMcpServersFromConfig`, `buildEffortSwitchCommand`, `buildModeSwitchCommand`, `inferContextWindowLimit`, `estimateApiCostUsd`, `summarizeContextWindow`, `buildPieWedgePoints`.
   - `session-locator.js`: `encodeClaudeProjectDir`, `parseClaudePidSession`, `extractAgyConversationIdFromPath`, `resolveClaudeSessionFile`, `resolveAgySessionFile`.
@@ -23,7 +23,7 @@ tags: [mod, agent-chat, gpui-kit, claude-code, antigravity]
 
 ## Shared State Keys
 
-- **Reads & Writes:** `foundry.chatView` (`Record<tabId, { mode: "auto" | "chat" | "terminal", updatedAt: number }>`).
+- **Reads & Writes:** `goddard.chatView` (`Record<tabId, { mode: "auto" | "chat" | "terminal", updatedAt: number }>`).
 - **Emits:** `files-search.select` (clicking a read/file tool chip) and `changes-review.focus` (clicking an edit tool chip).
 
 ## Seen Acknowledgment (Chat Mode)
@@ -40,7 +40,7 @@ Because `#main-stack` hides `#main-terminal` whenever `#main-chat` is active, He
 
 ## Always-Available Split Send Button & Action Prompts
 
-The composer's `#agent-chat-send-group` always renders an icon-only Send/Stop button (`#agent-chat-send`, showing `ICON.send` or `ICON.stop` with no `"Send"` or `"Stop"` text; `"Queue"` only when queueing while working) paired with a chevron trigger (`#agent-chat-send-menu`). Clicking the chevron toggles the `"send-actions"` quick menu floating above the Send button, listing user-configured actions from `foundry.layoutSettings.sendActions` (hydrated from `${appHome()}/foundry/layout-settings.json` with `DEFAULT_SEND_ACTIONS` fallback). Selecting an action combines its prompt with the current composer input and attachments via `composeActionMessage` (dispatching immediately when idle or queueing when the agent is working), and `Manage actions…` opens `foundry-modals` (`role: "layout-settings", tab: "actions"`). All composer popovers (`send-actions`, `model`, `usage`, `resume`, `slash`) mount as `.absolute()` floating overlays on `#agent-chat-root` with zero inline layout shift inside `#agent-chat-composer-shell`; quick menus dismiss on outside click via `#agent-chat-popover-backdrop`.
+The composer's `#agent-chat-send-group` always renders an icon-only Send/Stop button (`#agent-chat-send`, showing `ICON.send` or `ICON.stop` with no `"Send"` or `"Stop"` text; `"Queue"` only when queueing while working) paired with a chevron trigger (`#agent-chat-send-menu`). Clicking the chevron toggles the `"send-actions"` quick menu floating above the Send button, listing user-configured actions from `goddard.layoutSettings.sendActions` (hydrated from `${appHome()}/goddard/layout-settings.json` with `DEFAULT_SEND_ACTIONS` fallback). Selecting an action combines its prompt with the current composer input and attachments via `composeActionMessage` (dispatching immediately when idle or queueing when the agent is working), and `Manage actions…` opens `goddard-modals` (`role: "layout-settings", tab: "actions"`). All composer popovers (`send-actions`, `model`, `usage`, `resume`, `slash`) mount as `.absolute()` floating overlays on `#agent-chat-root` with zero inline layout shift inside `#agent-chat-composer-shell`; quick menus dismiss on outside click via `#agent-chat-popover-backdrop`.
 
 ## Invariants & Forbidden Reaches
 

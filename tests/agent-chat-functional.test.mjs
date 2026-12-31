@@ -447,7 +447,7 @@ function setWorld({
   mockState.spaces = [
     {
       id: "sp-1",
-      name: "herdr-foundry",
+      name: "herdr-goddard",
       folder: "/repo",
       active: true,
       tabs: tabs.map((t) => ({ ...t, active: t.id === activeTabId })),
@@ -2105,10 +2105,10 @@ describe("AgentChat end-to-end functional flows", () => {
       await Promise.resolve();
     };
 
-    // 1. Ctrl+T in Chat mode -> switches to Terminal mode, writes foundry.chatView override, focuses pane p1
+    // 1. Ctrl+T in Chat mode -> switches to Terminal mode, writes goddard.chatView override, focuses pane p1
     mockState.runCalls = [];
     await deliverCommand("toggle");
-    assert.equal(mockState.sharedData["foundry.chatView"]?.["tb-a"]?.mode, "terminal");
+    assert.equal(mockState.sharedData["goddard.chatView"]?.["tb-a"]?.mode, "terminal");
     assert.deepEqual(mockState.runCalls, [
       { cmd: "layout.select", args: { stack: "main-stack", child: "main-terminal" } },
       { cmd: "pane.focus", args: { pane: "p1" } },
@@ -2120,7 +2120,7 @@ describe("AgentChat end-to-end functional flows", () => {
     view.composer.blur();
     mockState.runCalls = [];
     await deliverCommand("agent-chat.toggle");
-    assert.equal(mockState.sharedData["foundry.chatView"]?.["tb-a"]?.mode, "chat");
+    assert.equal(mockState.sharedData["goddard.chatView"]?.["tb-a"]?.mode, "chat");
     assert.deepEqual(mockState.runCalls, [
       { cmd: "layout.select", args: { stack: "main-stack", child: "main-chat" } },
     ]);
@@ -3165,14 +3165,14 @@ describe("AgentChat end-to-end functional flows", () => {
     assert.equal(view.messageQueue.count("tb-a::t1"), 1, "expected queued action message");
     assert.equal(view.composer.value(), "", "composer should clear after queueing action");
 
-    // 7. Clicking Manage Actions… closes popover and opens foundry-modals layout-settings on actions tab
+    // 7. Clicking Manage Actions… closes popover and opens goddard-modals layout-settings on actions tab
     tree = view.render(cx);
     findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
     tree = view.render(cx);
     findById(tree, "quick-manage-send-actions")._handlers.click({}, cx);
     assert.equal(view.activeQuickMenu, null);
     assert.equal(mockState.overlayCalls.length, 1);
-    assert.equal(mockState.overlayCalls[0].mod, "foundry-modals");
+    assert.equal(mockState.overlayCalls[0].mod, "goddard-modals");
     assert.deepEqual(mockState.overlayCalls[0].props, { role: "layout-settings", tab: "actions" });
 
     view.close();

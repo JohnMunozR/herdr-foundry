@@ -246,7 +246,7 @@ export class PanelController {
       this.refresh(cx, { gitOnly: true });
     }
 
-    const activeReq = shared("foundry.activeService");
+    const activeReq = shared("goddard.activeService");
     if (activeReq && activeReq.ts && activeReq.ts > (this.lastActiveServiceTs || 0)) {
       this.lastActiveServiceTs = activeReq.ts;
       const isWin = Boolean(this.context?.isWindows);
@@ -296,7 +296,7 @@ export class PanelController {
     if (isFilesVisible()) {
       const activeSpace = (spaces() || []).find(s => s.active) || null;
       const activeTab = (activeSpace?.tabs || []).find(t => t.active) || null;
-      const openFileTabs = asPlainObject(shared("foundry.openFileTabs"));
+      const openFileTabs = asPlainObject(shared("goddard.openFileTabs"));
       const activeViewerEntry = activeTab?.id ? openFileTabs[activeTab.id] : null;
       if (activeViewerEntry && activeViewerEntry.tabId !== this.lastSyncedViewerTabId) {
         this.lastSyncedViewerTabId = activeViewerEntry.tabId;
@@ -344,7 +344,7 @@ export class PanelController {
       }
     }
     this.lastActiveServiceTs = Date.now();
-    setShared("foundry.activeService", {
+    setShared("goddard.activeService", {
       workspaceRoot: this.root,
       serviceId: this.serviceFilter,
       ts: this.lastActiveServiceTs,
@@ -356,7 +356,7 @@ export class PanelController {
     this.serviceFilter = "all";
     this.markTreeDirty();
     this.lastActiveServiceTs = Date.now();
-    setShared("foundry.activeService", {
+    setShared("goddard.activeService", {
       workspaceRoot: this.root,
       serviceId: "all",
       ts: this.lastActiveServiceTs,
@@ -726,7 +726,7 @@ export class PanelController {
       ? Array.from(
           new Set([
             ...(tabFlowObj?.leadTerminal ? [tabFlowObj.leadTerminal] : []),
-            ...allPanesList.filter(p => p.tab === activeTabId && p.terminal && p.labels?.foundryRunner !== "true").map(p => p.terminal),
+            ...allPanesList.filter(p => p.tab === activeTabId && p.terminal && p.labels?.goddardRunner !== "true").map(p => p.terminal),
             ...(agents() || []).filter(a => a.tab === activeTabId).map(a => a.address),
           ])
         )
@@ -958,7 +958,7 @@ export class PanelController {
 
         const validStatusResults = [...primaryStatusResults, ...deferredStatusResults].filter(Boolean);
 
-        const prevBus = shared("foundry.services");
+        const prevBus = shared("goddard.services");
         const normBusRoot = prevBus?.workspaceRoot ? normPathStr(prevBus.workspaceRoot) : "";
         const prevByRoot = new Map();
         if (prevBus && normBusRoot === normCwd && Array.isArray(prevBus.services)) {
@@ -1238,7 +1238,7 @@ export class PanelController {
           const reposChanged = prevRepos.length !== sessionRepos.length || prevRepos.some((r, idx) => r !== sessionRepos[idx]);
 
           if (hadLegacyBaseline || prunedTabs || reposChanged || curFlow.sessionStartedAt !== sessionBaseline.startedAt) {
-            setShared("foundry.flows", {
+            setShared("goddard.flows", {
               ...latestFlows,
               [activeTabId]: {
                 ...curFlow,
@@ -1295,7 +1295,7 @@ export class PanelController {
         const busStale = !prevBus || !prevBus.ts || (Date.now() - prevBus.ts) >= 45000;
         if (servicesSig !== this.lastPublishedServicesSig || servicesSig !== busSig || busStale) {
           this.lastPublishedServicesSig = servicesSig;
-          setShared("foundry.services", {
+          setShared("goddard.services", {
             tabId: activeTabId || null,
             workspaceRoot: cwd,
             on: on || null,
@@ -1753,7 +1753,7 @@ export class PanelController {
     const becameVisible = visible && !this.wasVisible;
     this.wasVisible = visible;
 
-    const activeReq = shared("foundry.activeService");
+    const activeReq = shared("goddard.activeService");
     const hasActiveReq = Boolean(activeReq && activeReq.ts && activeReq.ts > (this.lastActiveServiceTs || 0));
     const selectReq = shared("files-search.select");
     const hasSelectReq = Boolean(selectReq && selectReq.ts && selectReq.ts > (this.lastSelectedTs || 0));
@@ -1768,13 +1768,13 @@ export class PanelController {
     const activeSpace = (spaces() || []).find(s => s.active) || null;
     const activeTab = (activeSpace?.tabs || []).find(t => t.active) || null;
     if (activeSpace?.id && activeTab?.id) {
-      const storedAgentTab = asPlainObject(shared("foundry.spaceAgentTabs"))[activeSpace.id];
+      const storedAgentTab = asPlainObject(shared("goddard.spaceAgentTabs"))[activeSpace.id];
       if (storedAgentTab !== activeTab.id) {
         const activeTabHasTerminal = (panes() || []).some(p => p.tab === activeTab.id && Boolean(p.terminal));
         needsAgentAnchorSync = activeTabHasTerminal;
       }
       if (visible) {
-        const openFileTabs = asPlainObject(shared("foundry.openFileTabs"));
+        const openFileTabs = asPlainObject(shared("goddard.openFileTabs"));
         const activeViewerEntry = openFileTabs[activeTab.id] || null;
         needsViewerSelectionSync = Boolean(
           (activeViewerEntry && activeViewerEntry.tabId !== this.lastSyncedViewerTabId) ||

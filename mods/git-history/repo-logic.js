@@ -131,8 +131,8 @@ export function parseBranchesOutput(stdout) {
   return branches;
 }
 
-export function mergeDiscoveredWithServices(discoveredRoots, foundryServices, spaceId = undefined) {
-  let bus = foundryServices;
+export function mergeDiscoveredWithServices(discoveredRoots, goddardServices, spaceId = undefined) {
+  let bus = goddardServices;
   if (
     spaceId &&
     bus &&
