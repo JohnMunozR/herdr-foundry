@@ -210,6 +210,13 @@ for mod in "${MODS[@]}"; do
     if [ -f "$pkg_root/shared/icons/refresh.svg" ] && { [ "$mod" = "agent-chat" ] || [ "$mod" = "files-search" ] || [ "$mod" = "git-history" ] || [ "$mod" = "changes-review" ]; }; then
       cp "$pkg_root/shared/icons/refresh.svg" "$target_mods/$mod/icons/refresh.svg"
     fi
+    if [ -f "$pkg_root/shared/icons/spinner.svg" ]; then
+      if [ "$mod" = "files-search" ]; then
+        cp "$pkg_root/shared/icons/spinner.svg" "$target_mods/$mod/spinner.svg"
+      elif [ "$mod" = "agent-chat" ] || [ "$mod" = "foundry-sidebar" ] || [ "$mod" = "foundry-tabs" ] || [ "$mod" = "changes-review" ] || [ "$mod" = "git-history" ]; then
+        cp "$pkg_root/shared/icons/spinner.svg" "$target_mods/$mod/icons/spinner.svg"
+      fi
+    fi
   fi
   if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
     for shared_file in code-wrap.js code-syntax.js markdown-syntax.js markdown-view-logic.js markdown-view.js; do

@@ -200,6 +200,17 @@ const SHARED_TARGETS = [
       "mods/changes-review/icons/refresh.svg",
     ],
   },
+  {
+    source: "shared/icons/spinner.svg",
+    targets: [
+      "mods/agent-chat/icons/spinner.svg",
+      "mods/foundry-sidebar/icons/spinner.svg",
+      "mods/foundry-tabs/icons/spinner.svg",
+      "mods/files-search/spinner.svg",
+      "mods/changes-review/icons/spinner.svg",
+      "mods/git-history/icons/spinner.svg",
+    ],
+  },
 ];
 
 const checkOnly = process.argv.includes("--check");

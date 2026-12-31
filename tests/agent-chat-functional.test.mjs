@@ -187,6 +187,7 @@ moduleApi.registerHooks({
               _kind: kind,
               _arg: arg,
               _id: null,
+              _spin: undefined,
               _children: [],
               _handlers: {},
               _styles: {},
@@ -211,6 +212,7 @@ moduleApi.registerHooks({
                 if (prop === "on_scroll_wheel") return (fn) => { target._handlers.scroll_wheel = fn; return proxy; };
                 if (prop === "on_mouse_down") return (_btn, fn) => { target._handlers.mouse_down = fn; return proxy; };
                 if (prop === "mode") return (v) => { target._mode = v; return proxy; };
+                if (prop === "spin") return (ms) => { target._spin = ms; return proxy; };
                 return () => proxy;
               },
             });
@@ -2575,7 +2577,21 @@ describe("AgentChat end-to-end functional flows", () => {
     assert.equal(findById(claudePopover, "agent-usage-close"), null, "minimal popover must not render close X button");
     assert.equal(findById(claudePopover, "agent-usage-terminal-cmd"), null, "minimal popover must not render redundant /usage button");
 
-    // 3. Refresh button forces fresh fetch; clicking backdrop hides popover
+    // 3. Refresh button renders working-agent ring spinner while loading and restores circular refresh icon when idle
+    view.loadingQuota = true;
+    const refreshingBtn = findById(view.render(cx), "agent-usage-refresh");
+    const refreshingSvg = refreshingBtn?._children?.find((c) => c?._kind === "svg");
+    assert.equal(refreshingSvg?._arg, "mods/agent-chat/icons/spinner.svg");
+    assert.equal(refreshingSvg?._spin, 900);
+    assert.ok(refreshingSvg?._styles?.text_color, "spinner must set signalRed text_color");
+
+    view.loadingQuota = false;
+    const idleBtn = findById(view.render(cx), "agent-usage-refresh");
+    const idleSvg = idleBtn?._children?.find((c) => c?._kind === "svg");
+    assert.equal(idleSvg?._arg, "mods/agent-chat/icons/refresh.svg");
+    assert.equal(idleSvg?._spin, undefined);
+
+    // 4. Refresh button forces fresh fetch; clicking backdrop hides popover
     findById(claudePopover, "agent-usage-refresh")._handlers.click({ stop_propagation() {} }, cx);
     await cx.flush();
     assert.equal(claudeCalls, 2);

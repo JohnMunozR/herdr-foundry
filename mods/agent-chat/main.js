@@ -6120,10 +6120,9 @@ export default class AgentChat extends View {
                     clickCx.spawn((sCx) => this.loadMcpServers(agent, cwd, sCx, { force: true, machine }));
                   })
                   .child(
-                    svg(ICON.refresh)
-                      .size(12)
-                      .flex_none()
-                      .when(this.loadingMcp, (el) => el.spin(900)),
+                    this.loadingMcp
+                      ? svg(ICON.spinner).size(12).flex_none().text_color(p.signalRed).spin(900)
+                      : svg(ICON.refresh).size(12).flex_none(),
                   )
                   .child(div().font_family(fonts.sans).text_size(12).font_medium().child("Refresh servers")),
               ),
@@ -6361,18 +6360,16 @@ export default class AgentChat extends View {
                 .rounded(RADIUS_SM)
                 .cursor_pointer()
                 .tooltip("Refresh usage")
-                .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+                .hover((s) => (isRefreshing ? s.bg(p.hover) : s.bg(p.hover).text_color(p.inkPrimary)))
                 .on_click((_e, clickCx) => {
                   if (agent) {
                     clickCx.spawn((sCx) => this.loadAccountQuota(agent, sCx, { force: true, allowTerminalProbe: true }));
                   }
                 })
                 .child(
-                  svg(ICON.refresh)
-                    .size(12.5)
-                    .flex_none()
-                    .text_color(isRefreshing ? p.inkMuted : p.inkSecondary)
-                    .when(isRefreshing, (el) => el.spin(900)),
+                  isRefreshing
+                    ? svg(ICON.spinner).size(12).flex_none().text_color(p.signalRed).spin(900)
+                    : svg(ICON.refresh).size(12.5).flex_none().text_color(p.inkSecondary),
                 )
             )
         );

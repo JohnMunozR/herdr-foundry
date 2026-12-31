@@ -1813,7 +1813,7 @@ export class ViewerController {
               .hover(s => s.border_color(p.lineInk).bg(p.surface))
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => this.loadViewerFile(cx, { silent: false, forceRecreate: true }))
-              .child(this.viewerLoading ? svg("mods/files-search/spinner.svg").size(11).spin(900) : svg("mods/files-search/icons/refresh.svg").size(11.5))
+              .child(this.viewerLoading ? svg("mods/files-search/spinner.svg").size(12).flex_none().text_color(p.signalRed).spin(900) : svg("mods/files-search/icons/refresh.svg").size(11.5))
               .child(div().child("Reload"))
           )
       )
