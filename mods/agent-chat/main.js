@@ -1,5 +1,5 @@
 // Native GPUI Agent Chat View for Herdr Foundry (Claude Code & Antigravity CLI first-class, generic fallback).
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image, PathBuilder } from "gpui-kit";
 import {
   v_flex,
   h_flex,
@@ -43,13 +43,18 @@ import {
   CHAT_VIEW_KEY,
   DEFAULT_INITIAL_WINDOW,
   DEFAULT_SEND_ACTIONS,
+  EFFORT_OPTIONS,
   LOADING_INDICATOR_DELAY_MS,
+  MODE_OPTIONS,
   agentDisplayName,
   basenameOf,
   buildChatDraftKey,
+  buildEffortSwitchCommand,
   buildFencedCodeMarkdown,
+  buildModeSwitchCommand,
   buildModelDropdownEntries,
   buildModelSwitchCommand,
+  buildPieWedgePoints,
   buildScopedTextViewId,
   canAutoFlushQueuedMessage,
   clampSelectionRange,
@@ -86,18 +91,23 @@ import {
   filterSlashCommands,
   findMatchingCatalogModel,
   formatMessageWithAttachments,
+  formatEffortLabel,
   formatQueuedMessagePreview,
+  formatQuotaBucketShortLabel,
   formatRelativeAge,
   formatSubagentUsage,
   formatTokenCount,
+  getModeOption,
   getModelPresetsForAgent,
   groupChatItems,
+  groupModelsByFamily,
   groupQuotaBuckets,
   isSlashCommandMessage,
   isToggleChatViewCommand,
   mergeModelCatalog,
   normalizeAttachedPaths,
   normalizeSendActions,
+  summarizeQuotaButton,
   parseAgyModelsOutput,
   parseAgyUsageJson,
   parseAgyUsageOutput,
@@ -107,6 +117,7 @@ import {
   parseClipboardFileUris,
   parseCodexModelsCache,
   parseCodexUsageOutput,
+  parseMcpServersFromConfig,
   parseNonNegativeInt,
   parseOpenCodeModelsOutput,
   parsePiModelsOutput,
@@ -127,7 +138,9 @@ import {
   shouldMarkAgentSeen,
   shouldQueueComposerMessage,
   shouldShowJumpToLatest,
+  splitModelAndEffort,
   stripSubmitNewline,
+  summarizeContextWindow,
   summarizeSessionUsage,
   toggleTabChatMode,
 } from "./chat-logic.js";
@@ -180,10 +193,108 @@ const ICON = {
   copy: "mods/agent-chat/icons/copy.svg",
   spinner: "mods/agent-chat/icons/spinner.svg",
   plus: "mods/agent-chat/icons/plus.svg",
+  paperclip: "mods/agent-chat/icons/paperclip.svg",
   close: "mods/agent-chat/icons/close.svg",
   usage: "mods/agent-chat/icons/usage.svg",
+  pieChart: "mods/agent-chat/icons/pie-chart.svg",
   settings: "mods/agent-chat/icons/settings.svg",
+  refresh: "mods/agent-chat/icons/refresh.svg",
+  providerClaude: "mods/agent-chat/icons/provider-claude.svg",
+  providerAgy: "mods/agent-chat/icons/provider-agy.svg",
+  providerGemini: "mods/agent-chat/icons/provider-gemini.svg",
+  providerOpenai: "mods/agent-chat/icons/provider-openai.svg",
+  providerGeneric: "mods/agent-chat/icons/provider-generic.svg",
 };
+
+function providerIconForKind(kind) {
+  switch (kind) {
+    case "claude":
+      return ICON.providerClaude;
+    case "agy":
+      return ICON.providerAgy;
+    case "gemini":
+      return ICON.providerGemini;
+    case "codex":
+      return ICON.providerOpenai;
+    default:
+      return ICON.providerGeneric;
+  }
+}
+
+function renderProviderIcon(agent, terminal, providerKind, size, color) {
+  const program = agent?.program?.icon
+    ? agent.program
+    : (terminal?.program?.icon ? terminal.program : null);
+  if (program?.icon) {
+    return program.tint
+      ? svg(program.icon).size(size).flex_none().text_color(color)
+      : image(program.icon).w(size).h(size).flex_none();
+  }
+  return svg(providerIconForKind(providerKind)).size(size).flex_none().text_color(color);
+}
+
+const CONTEXT_PIE_PATH_CACHE = new Map();
+const MAX_CONTEXT_PIE_CACHE = 96;
+
+function getContextPiePath(pct) {
+  const key = Math.max(4, Math.min(99, Math.round(Number(pct) || 0)));
+  if (CONTEXT_PIE_PATH_CACHE.has(key)) {
+    return CONTEXT_PIE_PATH_CACHE.get(key);
+  }
+  const pts = buildPieWedgePoints(key, 12, 6);
+  if (pts.length < 3) return null;
+  const built = PathBuilder.fill().add_polygon(pts, true).build();
+  if (CONTEXT_PIE_PATH_CACHE.size >= MAX_CONTEXT_PIE_CACHE) {
+    const oldest = CONTEXT_PIE_PATH_CACHE.keys().next().value;
+    if (oldest !== undefined) CONTEXT_PIE_PATH_CACHE.delete(oldest);
+  }
+  CONTEXT_PIE_PATH_CACHE.set(key, built);
+  return built;
+}
+
+function renderContextPie(usedPct, hasData, p) {
+  const numPct = Math.max(0, Math.min(100, Math.round(Number(usedPct) || 0)));
+  const fillColor = numPct >= 85
+    ? p.signalRed
+    : numPct >= 65
+      ? p.signalRedInk
+      : p.instrumentGreen;
+
+  if (!hasData || numPct <= 0) {
+    return div()
+      .w(12)
+      .h(12)
+      .flex_none()
+      .rounded_full()
+      .bg(p.recessed)
+      .border_1()
+      .border_color(p.lineStrong);
+  }
+  if (numPct >= 100) {
+    return div()
+      .w(12)
+      .h(12)
+      .flex_none()
+      .rounded_full()
+      .bg(fillColor);
+  }
+  const paintPath = globalThis.window?.paint_path;
+  if (typeof paintPath === "function") {
+    const piePath = getContextPiePath(numPct);
+    if (piePath) {
+      return div()
+        .w(12)
+        .h(12)
+        .flex_none()
+        .relative()
+        .rounded_full()
+        .bg(p.recessed)
+        .overflow_hidden()
+        .child(paintPath(piePath, fillColor).absolute().inset_0());
+    }
+  }
+  return svg(ICON.pieChart).size(12).flex_none().text_color(fillColor);
+}
 
 const WATCH_DEBOUNCE_MS = 120;
 const WORKING_POLL_MS = 750;
@@ -468,6 +579,12 @@ export default class AgentChat extends View {
     this.terminalModelProbeAt = new Map();
     this.modelConfirmTasks = [];
     this.loadingModels = false;
+    this.modelSubmenu = "model"; // "model" | "effort" | "mode" | "mcp"
+    this.selectedEffortByChat = new Map();
+    this.selectedModeByChat = new Map();
+    this.mcpServersCache = new Map();
+    this.loadingMcp = false;
+    this.mcpScrollHandle = ScrollHandle.new();
     this.accountQuota = [];
     this.accountQuotaCache = new Map();
     this.accountQuotaInFlight = new Set();
@@ -1218,6 +1335,17 @@ export default class AgentChat extends View {
       if (this.activeAgent) {
         cx.spawn((sCx) =>
           this.loadModelCatalog(this.activeAgent, this.activeSpaceFolder, sCx, {
+            machine: this.activeSpaceMachine,
+          }),
+        );
+        cx.spawn((sCx) =>
+          this.loadAccountQuota(this.activeAgent, sCx, {
+            force: false,
+            allowTerminalProbe: false,
+          }),
+        );
+        cx.spawn((sCx) =>
+          this.loadMcpServers(this.activeAgent, this.activeSpaceFolder, sCx, {
             machine: this.activeSpaceMachine,
           }),
         );
@@ -4297,7 +4425,7 @@ export default class AgentChat extends View {
       .pl(pad)
       .pr(pad)
       .pt(4)
-      .pb(2)
+      .pb(4)
       .flex_none()
       .child(
         h_flex()
@@ -5095,6 +5223,116 @@ export default class AgentChat extends View {
     }
   }
 
+  getMcpCacheKey(agent, cwd = "", machine = null) {
+    const providerKind = detectModelProviderKind(agent);
+    return `${providerKind}::${machine || ""}::${cwd || ""}`;
+  }
+
+  getCachedMcpServers(agent, cwd = "", machine = null) {
+    const key = this.getMcpCacheKey(agent, cwd, machine);
+    return this.mcpServersCache?.get(key) || [];
+  }
+
+  async loadMcpServers(agent, cwd = "", cx, { force = false, machine = null } = {}) {
+    if (!agent || this.closed || machine) return;
+    const providerKind = detectModelProviderKind(agent);
+    const cacheKey = this.getMcpCacheKey(agent, cwd, machine);
+    if (!force && this.mcpServersCache.has(cacheKey)) return;
+    const userHome = typeof home === "function" ? (home() || "") : "";
+    const scopeCwd = String(cwd || "").trim().replace(/[\\/]+$/, "");
+    const files = [];
+    if (providerKind === "claude") {
+      if (scopeCwd) {
+        files.push(`${scopeCwd}/.mcp.json`);
+        files.push(`${scopeCwd}/.claude/settings.local.json`);
+        files.push(`${scopeCwd}/.claude/settings.json`);
+      }
+      if (userHome) {
+        files.push(`${userHome}/.claude.json`);
+        files.push(`${userHome}/.claude/settings.json`);
+      }
+    } else if (providerKind === "agy") {
+      if (userHome) {
+        files.push(`${userHome}/.gemini/antigravity-cli/settings.json`);
+        files.push(`${userHome}/.gemini/antigravity/mcp_config.json`);
+      }
+    } else if (providerKind === "opencode") {
+      if (scopeCwd) files.push(`${scopeCwd}/opencode.json`);
+      if (userHome) files.push(`${userHome}/.config/opencode/opencode.json`);
+    } else if (providerKind === "gemini") {
+      if (scopeCwd) files.push(`${scopeCwd}/.gemini/settings.json`);
+      if (userHome) files.push(`${userHome}/.gemini/settings.json`);
+    }
+    this.loadingMcp = true;
+    try {
+      const merged = [];
+      const seen = new Set();
+      for (const fp of files) {
+        const raw = await this.readLocalJson(fp);
+        if (!raw) continue;
+        for (const srv of parseMcpServersFromConfig(raw, fp)) {
+          const k = srv.name.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          merged.push(srv);
+        }
+      }
+      merged.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+      this.mcpServersCache.set(cacheKey, merged);
+    } catch {}
+    finally {
+      this.loadingMcp = false;
+      if (!this.closed) cx?.notify?.();
+    }
+  }
+
+  async selectEffort(effortId, variantModelId, agent, cx) {
+    if (!agent?.address) return;
+    const { activeTab } = this.resolveCurrentContext();
+    const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
+    const providerKind = detectModelProviderKind(agent);
+    if (chatKey) {
+      if (!effortId || effortId === "default") this.selectedEffortByChat.delete(chatKey);
+      else this.selectedEffortByChat.set(chatKey, effortId);
+    }
+    this.activeQuickMenu = null;
+    cx?.notify?.();
+    const cmd = buildEffortSwitchCommand(providerKind, effortId, variantModelId);
+    if (cmd) {
+      if (variantModelId && chatKey) {
+        const { catalogModels } = this.getActiveModelInfo(agent);
+        const target = catalogModels.find((m) => m.id === variantModelId) || { id: variantModelId, label: variantModelId };
+        await this.selectModel(target, agent, cx);
+        return;
+      }
+      try {
+        await hc(["send", "--force", "--json", agent.address, cmd]);
+      } catch (err) {
+        this.logger?.error?.("select-effort", err);
+      }
+    }
+  }
+
+  async selectMode(modeId, agent, cx) {
+    if (!agent?.address) return;
+    const { activeTab } = this.resolveCurrentContext();
+    const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
+    const providerKind = detectModelProviderKind(agent);
+    if (chatKey) {
+      this.selectedModeByChat.set(chatKey, modeId || "manual");
+    }
+    this.activeQuickMenu = null;
+    cx?.notify?.();
+    const cmd = buildModeSwitchCommand(providerKind, modeId);
+    if (cmd) {
+      try {
+        await hc(["send", "--force", "--json", agent.address, cmd]);
+      } catch (err) {
+        this.logger?.error?.("select-mode", err);
+      }
+    }
+  }
+
   async selectModel(modelEntry, agent, cx) {
     if (!agent?.address || !modelEntry?.id || this.closed) return;
     const { activeTab, pane, space } = this.resolveCurrentContext();
@@ -5249,8 +5487,11 @@ export default class AgentChat extends View {
     const cwd = pane?.cwd || space?.folder || this.activeSpaceFolder || "";
     const cacheKey = this.getQuotaCacheKey(agent, space);
     const existing = this.accountQuotaCache?.get(cacheKey) || null;
+    const existingHasBuckets = Array.isArray(existing?.buckets) && existing.buckets.length > 0;
     if (!force && existing && Date.now() - (existing.fetchedAt || 0) < 60_000) {
-      return;
+      if (existingHasBuckets || !allowTerminalProbe || existing.source === "terminal") {
+        return;
+      }
     }
     if (this.accountQuotaInFlight.has(cacheKey)) return;
     this.accountQuotaInFlight.add(cacheKey);
@@ -5371,7 +5612,7 @@ export default class AgentChat extends View {
   }
 
   toggleQuickMenu(menuName, agent, cx) {
-    if (menuName !== "model" && menuName !== "usage" && menuName !== "send-actions") return;
+    if (menuName !== "model" && menuName !== "usage" && menuName !== "context" && menuName !== "send-actions") return;
     if (this.activeQuickMenu === menuName) {
       this.activeQuickMenu = null;
       if (menuName === "model") {
@@ -5383,11 +5624,12 @@ export default class AgentChat extends View {
     }
     this.activeQuickMenu = menuName;
     this.slashOpen = false;
-    if (menuName === "send-actions") {
+    if (menuName === "send-actions" || menuName === "context") {
       cx.notify();
       return;
     }
     if (menuName === "model") {
+      this.modelSubmenu = "model";
       this.modelFilterQuery = "";
       try { this.modelFilterInput?.set_value?.(""); } catch {}
       cx.notify();
@@ -5397,6 +5639,7 @@ export default class AgentChat extends View {
       const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
       const { catalogModels } = this.getActiveModelInfo(agent, pane, space);
       cx.spawn((sCx) => this.loadModelCatalog(agent, cwd, sCx, { machine }));
+      cx.spawn((sCx) => this.loadMcpServers(agent, cwd, sCx, { machine }));
       if (chatKey) {
         cx.spawn((sCx) => this.probeTerminalModel(agent, chatKey, catalogModels, sCx));
       }
@@ -5415,16 +5658,14 @@ export default class AgentChat extends View {
     const fonts = resolveEditorialFonts(settings?.());
     const kind = detectAgentKind(agent);
 
-    const headerRow = (title, terminalCmd, terminalLabel, extraEl = null) =>
+    const headerRow = (title, _terminalCmd, _terminalLabel, extraEl = null) =>
       h_flex()
-        .h(34)
         .px(12)
+        .pt(10)
+        .pb(6)
         .gap(8)
         .items_center()
         .justify_between()
-        .bg(p.canvas)
-        .border_b(1)
-        .border_color(p.line)
         .child(
           div()
             .font_family(fonts.sans)
@@ -5433,279 +5674,468 @@ export default class AgentChat extends View {
             .text_color(p.inkPrimary)
             .child(title)
         )
-        .child(
-          h_flex()
-            .gap(6)
-            .items_center()
-            .when(Boolean(extraEl), (el) => el.child(extraEl))
-            .child(
-              h_flex()
-                .id(`quick-open-term-${menu}`)
-                .h(22)
-                .px(8)
-                .gap(4)
-                .items_center()
-                .rounded(RADIUS_SM)
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.lineStrong)
-                .cursor_pointer()
-                .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
-                .on_click((_e, clickCx) => clickCx.spawn((sCx) => this.runCommandInTerminal(terminalCmd, sCx, { switchView: true })))
-                .child(svg(ICON.terminal).size(10.5).text_color(p.inkSecondary))
-                .child(div().font_family(fonts.sans).text_size(10.5).font_medium().text_color(p.inkPrimary).child(terminalLabel))
-            )
-            .child(
-              h_flex()
-                .id(`quick-close-${menu}`)
-                .w(22)
-                .h(22)
-                .items_center()
-                .justify_center()
-                .rounded(RADIUS_SM)
-                .cursor_pointer()
-                .text_color(p.inkMuted)
-                .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
-                .on_click((_e, clickCx) => {
-                  this.activeQuickMenu = null;
-                  clickCx.notify();
-                })
-                .child(svg(ICON.close).size(10))
-            )
+        .when(Boolean(extraEl), (el) =>
+          el.child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(extraEl)
+          )
         );
 
     if (menu === "model") {
-      const { catalogModels, defaultModel, activeState, cwd, machine } = this.getActiveModelInfo(agent);
-      const entries = buildModelDropdownEntries(catalogModels, {
-        query: this.modelFilterQuery,
+      const { activeTab, pane, space } = this.resolveCurrentContext();
+      const { catalogModels, defaultModel, activeState, cwd, machine } = this.getActiveModelInfo(agent, pane, space);
+      const providerKind = detectModelProviderKind(agent);
+      const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
+      const families = groupModelsByFamily(catalogModels, {
         activeModelId: activeState.id,
         defaultModelId: defaultModel,
       });
-      const showFilter = catalogModels.length > 6;
-      const metricItems = entries.map((entry) =>
-        entry.type === "section"
-          ? { type: "section", label: entry.label, height: 24 }
-          : {
-              type: "option",
-              label: entry.label,
-              rightText: entry.isActive ? "Active" : entry.isDefault ? "Default" : "",
-              height: 30,
-            },
-      );
-      const metrics = computeDropdownMetrics({
-        items: metricItems,
-        maxHeight: 320,
-        headerHeight: 24,
-        defaultRowHeight: 30,
-        itemGap: 2,
-        padding: 6,
-      });
+      const activeFamily = families.find((f) => f.isActive) || families.find((f) => f.isDefault) || families[0] || null;
+      const splitActive = splitModelAndEffort(activeState.displayLabel, activeState.id);
+      const chosenEffort = (chatKey && this.selectedEffortByChat.get(chatKey)) || "";
+      const effectiveEffort = chosenEffort || splitActive.effort || activeFamily?.defaultEffort || "default";
+      const effortSummary = effectiveEffort && effectiveEffort !== "default"
+        ? (chosenEffort ? formatEffortLabel(chosenEffort) : `Default · ${formatEffortLabel(effectiveEffort)}`)
+        : "Default";
+      const currentModeId = (chatKey && this.selectedModeByChat.get(chatKey)) || "manual";
+      const currentMode = getModeOption(currentModeId);
+      const mcpList = this.getCachedMcpServers(agent, cwd, machine);
+      const mcpEnabledCount = mcpList.filter((s) => s.enabled).length;
+      const mcpSummary = mcpList.length > 0 ? `${mcpEnabledCount} of ${mcpList.length} enabled` : "None";
+      const submenu = this.modelSubmenu || "model";
 
-      const refreshBtn = h_flex()
-        .id("quick-refresh-models")
-        .h(22)
-        .px(7)
-        .items_center()
-        .rounded(RADIUS_SM)
-        .bg(p.surface)
-        .border_1()
-        .border_color(p.line)
-        .cursor_pointer()
-        .hover((s) => s.bg(p.recessed).border_color(p.lineStrong))
-        .on_click((_e, clickCx) => {
-          clickCx.spawn((sCx) => this.loadModelCatalog(agent, cwd, sCx, { force: true, machine }));
-        })
-        .child(
-          div()
-            .font_family(fonts.sans)
-            .text_size(10.5)
-            .font_medium()
-            .text_color(p.inkSecondary)
-            .child(this.loadingModels ? "Syncing…" : "Refresh")
-        );
-
-      const renderModelItem = (entry) => {
-        if (entry.type === "section") {
-          return div()
-            .id(`quick-model-sec-${entry.id}`)
-            .h(24)
-            .px(10)
-            .flex()
-            .items_center()
-            .font_family(fonts.sans)
-            .text_size(10.5)
-            .font_semibold()
-            .text_color(p.inkMuted)
-            .child(entry.label);
-        }
+      const menuRow = (id, key, label, valueText, opts = {}) => {
+        const isActive = submenu === key;
         return h_flex()
-          .id(`quick-model-${entry.id}`)
-          .h(30)
+          .id(id)
+          .w_full()
+          .h(32)
           .px(10)
-          .gap(8)
-          .flex_none()
+          .gap(10)
           .items_center()
           .justify_between()
           .rounded(RADIUS_SM)
           .cursor_pointer()
-          .bg(entry.isActive ? p.recessed : p.surface)
-          .when(entry.isActive, (el) => el.border_1().border_color(p.line))
-          .hover((s) => s.bg(p.recessed))
+          .when(isActive, (el) => el.bg(p.hover))
+          .hover((s) => s.bg(p.hover))
           .on_click((_e, clickCx) => {
-            clickCx.spawn((sCx) => this.selectModel(entry, agent, sCx));
+            this.modelSubmenu = key;
+            clickCx.notify();
           })
           .child(
+            div()
+              .flex_none()
+              .font_family(fonts.sans)
+              .text_size(12)
+              .font_medium()
+              .text_color(p.inkPrimary)
+              .child(label),
+          )
+          .child(
             h_flex()
-              .gap(8)
+              .gap(6)
               .items_center()
               .min_w(0)
-              .flex_1()
+              .when(Boolean(opts.icon), (el) => el.child(svg(opts.icon).size(11.5).flex_none().text_color(p.inkSecondary)))
               .child(
                 div()
-                  .font_family(fonts.sans)
-                  .text_size(12)
-                  .font_medium()
-                  .text_color(p.inkPrimary)
-                  .flex_none()
-                  .child(entry.label)
-              )
-              .child(
-                div()
-                  .font_family(fonts.mono)
-                  .text_size(10)
-                  .text_color(p.inkMuted)
+                  .min_w(0)
                   .truncate()
-                  .child(entry.desc)
+                  .font_family(fonts.sans)
+                  .text_size(11.5)
+                  .text_color(p.inkMuted)
+                  .child(valueText),
               )
-          )
-          .when(entry.isDefault && !entry.isActive, (el) =>
-            el.child(
-              div()
-                .font_family(fonts.sans)
-                .text_size(10)
-                .font_medium()
-                .text_color(p.inkMuted)
-                .flex_none()
-                .child("Default")
-            )
-          )
-          .when(entry.isActive, (el) =>
-            el.child(
-              div()
-                .font_family(fonts.sans)
-                .text_size(10.5)
-                .font_medium()
-                .text_color(p.instrumentGreenInk)
-                .flex_none()
-                .child("Active")
-            )
+              .child(svg(ICON.chevRight).size(10).flex_none().text_color(p.inkMuted)),
           );
       };
 
-      const rows = entries.length > 0
-        ? entries.map(renderModelItem)
-        : [
-            div()
-              .id("quick-model-empty")
-              .h(30)
-              .px(10)
-              .flex()
-              .items_center()
-              .font_family(fonts.sans)
-              .text_size(11.5)
-              .text_color(p.inkMuted)
-              .child("No models match filter"),
-          ];
-
-      return v_flex()
-        .w(360)
-        .max_w(400)
+      const mainCard = v_flex()
+        .id("agent-chat-model-menu")
+        .w(248)
+        .p(5)
+        .gap(1)
+        .flex_none()
         .rounded(RADIUS_MD)
         .bg(p.popover)
         .border_1()
         .border_color(p.lineStrong)
         .shadow_lg()
-        .overflow_hidden()
-        .child(
-          headerRow(
-            this.loadingModels && catalogModels.length <= 1
-              ? "Loading models…"
-              : `Models (${catalogModels.length})`,
-            "/model",
-            "Open /model",
-            refreshBtn,
-          ),
-        )
-        .when(showFilter, (el) =>
-          el.child(
-            h_flex()
-              .id("quick-model-filter-bar")
-              .h(34)
-              .px(8)
-              .py(5)
-              .items_center()
-              .bg(p.canvas)
-              .border_b(1)
-              .border_color(p.line)
+        .child(menuRow("model-nav-model", "model", "Model", splitActive.baseLabel || activeState.displayLabel || "Model"))
+        .child(menuRow("model-nav-effort", "effort", "Effort", effortSummary))
+        .child(menuRow("model-nav-mode", "mode", "Mode", currentMode.label))
+        .child(menuRow("model-nav-mcp", "mcp", "MCP servers", mcpSummary));
+
+      let subCard = null;
+      if (submenu === "model") {
+        const qTokens = String(this.modelFilterQuery || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+        const filteredFamilies = qTokens.length === 0
+          ? families
+          : families.filter((f) => {
+              const hay = `${f.id} ${f.label} ${f.desc}`.toLowerCase();
+              return qTokens.every((tok) => hay.includes(tok));
+            });
+        const metrics = computeDropdownMetrics({
+          items: filteredFamilies.map((f) => ({ type: "option", label: f.label, height: 34 })),
+          maxHeight: 280,
+          defaultRowHeight: 34,
+          itemGap: 1,
+          padding: 10,
+        });
+        const modelRows = filteredFamilies.length > 0
+          ? filteredFamilies.map((fam) => {
+              const pickTarget = () => {
+                if (fam.variants.length > 0 && chosenEffort) {
+                  const matchVar = fam.variants.find((v) => v.effort === chosenEffort);
+                  if (matchVar) return { id: matchVar.id, label: `${fam.label} (${matchVar.label})` };
+                }
+                return { id: fam.id, label: fam.label };
+              };
+              return h_flex()
+                .id(`quick-model-${fam.id}`)
+                .w_full()
+                .h(34)
+                .px(8)
+                .gap(8)
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .when(fam.isActive, (el) => el.bg(p.recessed))
+                .hover((s) => s.bg(p.hover))
+                .on_click((_e, clickCx) => {
+                  clickCx.spawn((sCx) => this.selectModel(pickTarget(), agent, sCx));
+                })
+                .child(
+                  h_flex()
+                    .gap(8)
+                    .items_center()
+                    .min_w(0)
+                    .flex_1()
+                    .child(
+                      div()
+                        .flex_none()
+                        .font_family(fonts.sans)
+                        .text_size(12)
+                        .font_medium()
+                        .text_color(p.inkPrimary)
+                        .child(fam.label),
+                    )
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .font_family(fonts.sans)
+                        .text_size(11)
+                        .text_color(p.inkMuted)
+                        .child(fam.desc || ""),
+                    ),
+                )
+                .when(fam.isActive, (el) =>
+                  el.child(
+                    div()
+                      .flex_none()
+                      .font_family(fonts.sans)
+                      .text_size(11)
+                      .font_medium()
+                      .text_color(p.instrumentGreenInk)
+                      .child("✓"),
+                  ),
+                );
+            })
+          : [
+              div()
+                .id("quick-model-empty")
+                .h(32)
+                .px(8)
+                .flex()
+                .items_center()
+                .font_family(fonts.sans)
+                .text_size(11.5)
+                .text_color(p.inkMuted)
+                .child(this.loadingModels ? "Loading models…" : "No matching models"),
+            ];
+
+        const listEl = v_flex()
+          .w_full()
+          .p(5)
+          .gap(1)
+          .children(modelRows);
+
+        subCard = v_flex()
+          .id("model-submenu-model")
+          .w(320)
+          .rounded(RADIUS_MD)
+          .bg(p.popover)
+          .border_1()
+          .border_color(p.lineStrong)
+          .shadow_lg()
+          .overflow_hidden()
+          .when(families.length > 5, (el) =>
+            el
               .child(
                 h_flex()
-                  .w_full()
-                  .h(24)
-                  .px(8)
+                  .id("quick-model-filter-bar")
+                  .h(34)
+                  .px(10)
                   .gap(6)
                   .items_center()
-                  .rounded(RADIUS_SM)
-                  .bg(p.surface)
-                  .border_1()
-                  .border_color(p.lineStrong)
-                  .child(svg(ICON.search).size(11).flex_none().text_color(p.inkMuted))
+                  .child(svg(ICON.search).size(11.5).flex_none().text_color(p.inkMuted))
                   .child(
                     Input.new(this.modelFilterInput)
                       .w_full()
                       .min_w(0)
                       .font_family(fonts.sans)
-                      .text_size(11.5)
-                      .text_color(p.inkPrimary)
-                  )
+                      .text_size(12)
+                      .text_color(p.inkPrimary),
+                  ),
               )
+              .child(div().w_full().h(1).bg(p.line)),
           )
-        )
-        .child(
-          metrics.shouldScroll === true
-            ? div()
-                .relative()
+          .child(
+            metrics.shouldScroll === true
+              ? div()
+                  .relative()
+                  .w_full()
+                  .h(metrics.bodyHeight)
+                  .overflow_hidden()
+                  .on_scroll_wheel((_e, scx) => scx.stop_propagation())
+                  .child(
+                    v_flex()
+                      .id("agent-chat-model-list")
+                      .size_full()
+                      .overflow_y_scroll()
+                      .track_scroll(this.modelScrollHandle)
+                      .pr(8)
+                      .child(listEl),
+                  )
+                  .child(
+                    div()
+                      .absolute()
+                      .top(4)
+                      .bottom(4)
+                      .right(2)
+                      .w(6)
+                      .child(Scrollbar.vertical("agent-chat-model-list").absolute().inset_0()),
+                  )
+              : listEl,
+          );
+      } else if (submenu === "effort") {
+        const variants = activeFamily?.variants || [];
+        const options = variants.length > 0
+          ? variants.map((v) => ({ id: v.effort, label: v.label, variantId: v.id }))
+          : EFFORT_OPTIONS.map((e) => ({ id: e.id, label: e.label, variantId: "" }));
+        const defaultHint = activeFamily?.defaultEffort
+          ? `${formatEffortLabel(activeFamily.defaultEffort)} for this model`
+          : "Use model default";
+        const isDefaultSelected = !chosenEffort && (!splitActive.effort || splitActive.effort === activeFamily?.defaultEffort);
+        subCard = v_flex()
+          .id("model-submenu-effort")
+          .w(216)
+          .p(5)
+          .gap(1)
+          .rounded(RADIUS_MD)
+          .bg(p.popover)
+          .border_1()
+          .border_color(p.lineStrong)
+          .shadow_lg()
+          .child(
+            h_flex()
+              .id("quick-effort-default")
+              .w_full()
+              .px(8)
+              .py(6)
+              .gap(8)
+              .items_center()
+              .rounded(RADIUS_SM)
+              .cursor_pointer()
+              .when(isDefaultSelected, (el) => el.bg(p.recessed))
+              .hover((s) => s.bg(p.hover))
+              .on_click((_e, clickCx) => {
+                clickCx.spawn((sCx) => this.selectEffort("default", "", agent, sCx));
+              })
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(1)
+                  .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child("Default"))
+                  .child(div().font_family(fonts.sans).text_size(10.5).text_color(p.inkMuted).truncate().child(defaultHint)),
+              )
+              .when(isDefaultSelected, (el) =>
+                el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
+              ),
+          )
+          .child(div().w_full().h(1).my(3).bg(p.line))
+          .children(
+            options.map((opt) => {
+              const isSel = chosenEffort
+                ? chosenEffort === opt.id
+                : (variants.length > 0 && splitActive.effort === opt.id && !isDefaultSelected);
+              return h_flex()
+                .id(`quick-effort-${opt.id}`)
                 .w_full()
-                .h(metrics.bodyHeight)
-                .overflow_hidden()
-                .on_scroll_wheel((_e, scx) => scx.stop_propagation())
+                .h(30)
+                .px(8)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .when(isSel, (el) => el.bg(p.recessed))
+                .hover((s) => s.bg(p.hover))
+                .on_click((_e, clickCx) => {
+                  clickCx.spawn((sCx) => this.selectEffort(opt.id, opt.variantId, agent, sCx));
+                })
+                .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child(opt.label))
+                .when(isSel, (el) =>
+                  el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
+                );
+            }),
+          );
+      } else if (submenu === "mode") {
+        subCard = v_flex()
+          .id("model-submenu-mode")
+          .w(256)
+          .p(5)
+          .gap(1)
+          .rounded(RADIUS_MD)
+          .bg(p.popover)
+          .border_1()
+          .border_color(p.lineStrong)
+          .shadow_lg()
+          .children(
+            MODE_OPTIONS.map((m) => {
+              const isSel = currentModeId === m.id;
+              return h_flex()
+                .id(`quick-mode-${m.id}`)
+                .w_full()
+                .px(8)
+                .py(6)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .when(isSel, (el) => el.bg(p.recessed))
+                .hover((s) => s.bg(p.hover))
+                .on_click((_e, clickCx) => {
+                  clickCx.spawn((sCx) => this.selectMode(m.id, agent, sCx));
+                })
                 .child(
                   v_flex()
-                    .id("agent-chat-model-list")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(this.modelScrollHandle)
-                    .pt(6)
-                    .pb(6)
-                    .pl(6)
-                    .pr(13)
-                    .gap(2)
-                    .children(rows)
+                    .flex_1()
+                    .min_w(0)
+                    .gap(1)
+                    .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child(m.label))
+                    .child(div().font_family(fonts.sans).text_size(10.5).text_color(p.inkMuted).truncate().child(m.desc)),
                 )
-                .child(
+                .when(isSel, (el) =>
+                  el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
+                );
+            }),
+          );
+      } else if (submenu === "mcp") {
+        subCard = v_flex()
+          .id("model-submenu-mcp")
+          .w(248)
+          .rounded(RADIUS_MD)
+          .bg(p.popover)
+          .border_1()
+          .border_color(p.lineStrong)
+          .shadow_lg()
+          .overflow_hidden()
+          .child(
+            v_flex()
+              .w_full()
+              .p(5)
+              .gap(1)
+              .when(mcpList.length === 0, (el) =>
+                el.child(
                   div()
-                    .absolute()
-                    .top(4)
-                    .bottom(4)
-                    .right(3)
-                    .w(8)
-                    .child(Scrollbar.vertical("agent-chat-model-list").absolute().inset_0())
-                )
-            : v_flex()
-                .w_full()
-                .p(6)
-                .gap(2)
-                .children(rows)
-        );
+                    .h(32)
+                    .px(8)
+                    .flex()
+                    .items_center()
+                    .font_family(fonts.sans)
+                    .text_size(11.5)
+                    .text_color(p.inkMuted)
+                    .child(this.loadingMcp ? "Loading MCP servers…" : "No MCP servers found"),
+                ),
+              )
+              .children(
+                mcpList.map((srv) =>
+                  h_flex()
+                    .id(`quick-mcp-${srv.name}`)
+                    .w_full()
+                    .h(30)
+                    .px(8)
+                    .gap(8)
+                    .items_center()
+                    .rounded(RADIUS_SM)
+                    .tooltip(srv.source)
+                    .child(
+                      div()
+                        .w(12)
+                        .flex_none()
+                        .font_family(fonts.sans)
+                        .text_size(11)
+                        .text_color(srv.enabled ? p.instrumentGreenInk : p.inkMuted)
+                        .child(srv.enabled ? "✓" : "–"),
+                    )
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .font_family(fonts.sans)
+                        .text_size(12)
+                        .text_color(srv.enabled ? p.inkPrimary : p.inkMuted)
+                        .child(srv.name),
+                    ),
+                ),
+              ),
+          )
+          .child(div().w_full().h(1).bg(p.line))
+          .child(
+            div()
+              .p(5)
+              .child(
+                h_flex()
+                  .id("quick-mcp-refresh")
+                  .w_full()
+                  .h(30)
+                  .px(8)
+                  .gap(8)
+                  .items_center()
+                  .rounded(RADIUS_SM)
+                  .cursor_pointer()
+                  .text_color(p.inkSecondary)
+                  .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+                  .on_click((_e, clickCx) => {
+                    clickCx.spawn((sCx) => this.loadMcpServers(agent, cwd, sCx, { force: true, machine }));
+                  })
+                  .child(
+                    svg(ICON.refresh)
+                      .size(12)
+                      .flex_none()
+                      .when(this.loadingMcp, (el) => el.spin(900)),
+                  )
+                  .child(div().font_family(fonts.sans).text_size(12).font_medium().child("Refresh servers")),
+              ),
+          );
+      }
+
+      return h_flex()
+        .id("agent-quick-model-layout")
+        .gap(6)
+        .items_end()
+        .child(mainCard)
+        .when(Boolean(subCard), (el) => el.child(subCard));
     }
 
     if (menu === "usage") {
@@ -5720,12 +6150,11 @@ export default class AgentChat extends View {
         || (providerKind === "claude" ? "Claude" : providerKind === "agy" ? "Antigravity" : providerKind === "codex" ? "Codex" : providerKind === "gemini" ? "Gemini" : "Plan");
       const planBadge = cachedQuota?.planLabel || "";
       const isRefreshing = Boolean(this.loadingQuota);
-      const BAR_TRACK_PX = 336;
+      const BAR_TRACK_PX = 292;
 
       return v_flex()
         .id("agent-chat-usage-popover")
-        .w(360)
-        .max_w(380)
+        .w(320)
         .rounded(RADIUS_MD)
         .bg(p.popover)
         .border_1()
@@ -5734,325 +6163,353 @@ export default class AgentChat extends View {
         .overflow_hidden()
         .child(
           h_flex()
-            .h(34)
-            .px(12)
+            .px(14)
+            .pt(12)
+            .pb(10)
             .gap(8)
             .items_center()
             .justify_between()
-            .bg(p.canvas)
-            .border_b(1)
-            .border_color(p.line)
             .child(
-              h_flex()
-                    .gap(6)
-                    .items_center()
-                    .min_w(0)
-                    .child(svg(ICON.usage).size(12.5).flex_none().text_color(p.inkSecondary))
-                    .child(
-                      div()
-                        .font_family(fonts.sans)
-                        .text_size(12)
-                        .font_semibold()
-                        .text_color(p.inkPrimary)
-                        .truncate()
-                        .child(`${providerTitle} quota`)
-                    )
-                    .when(Boolean(planBadge), (el) =>
-                      el.child(
+              div()
+                .font_family(fonts.sans)
+                .text_size(12.5)
+                .font_semibold()
+                .text_color(p.inkPrimary)
+                .child("Plan usage")
+            )
+            .when(Boolean(planBadge), (el) =>
+              el.child(
+                div()
+                  .flex_none()
+                  .px(6)
+                  .py(1)
+                  .rounded(RADIUS_XS)
+                  .bg(p.recessed)
+                  .font_family(fonts.sans)
+                  .text_size(10.5)
+                  .font_medium()
+                  .text_color(p.inkSecondary)
+                  .child(planBadge)
+              )
+            )
+        )
+        .child(
+          v_flex()
+            .w_full()
+            .px(14)
+            .pb(12)
+            .gap(12)
+            .when(isRefreshing && quotaBuckets.length === 0, (el) =>
+              el.child(
+                div()
+                  .py(4)
+                  .font_family(fonts.sans)
+                  .text_size(12)
+                  .text_color(p.inkMuted)
+                  .child("Loading usage…")
+              )
+            )
+            .when(groupedQuota.length > 0, (el) =>
+              el.children(
+                groupedQuota.map((grp, gIdx) =>
+                  v_flex()
+                    .w_full()
+                    .gap(10)
+                    .when(gIdx > 0, (g) => g.pt(8).border_t(1).border_color(p.line))
+                    .when(Boolean(grp.name), (g) =>
+                      g.child(
                         div()
-                          .flex_none()
-                          .px(5)
-                          .py(1)
-                          .rounded(RADIUS_XS)
-                          .bg(p.recessed)
-                          .border_1()
-                          .border_color(p.line)
-                          .font_family(fonts.mono)
-                          .text_size(9.5)
-                          .text_color(p.inkSecondary)
-                          .child(planBadge)
+                          .font_family(fonts.sans)
+                          .text_size(11)
+                          .font_medium()
+                          .text_color(p.inkMuted)
+                          .truncate()
+                          .child(grp.name)
                       )
                     )
+                    .children(
+                      grp.buckets.map((b) => {
+                        const isCritical = b.usedPct >= 85;
+                        const isWarn = b.usedPct >= 65 && b.usedPct < 85;
+                        const barFill = isCritical ? p.signalRed : isWarn ? p.signalRedInk : p.instrumentGreen;
+                        const fillPx = b.usedPct <= 0 ? 0 : Math.max(4, Math.round((b.usedPct / 100) * BAR_TRACK_PX));
+                        const shortLabel = formatQuotaBucketShortLabel(b.label, b.id);
+                        return v_flex()
+                          .id(`agent-usage-bucket-${b.id}`)
+                          .w_full()
+                          .gap(5)
+                          .tooltip(`${b.label}: ${b.usedPct}% used (${b.remainingPct}% left)`)
+                          .child(
+                            h_flex()
+                              .w_full()
+                              .justify_between()
+                              .items_center()
+                              .gap(8)
+                              .child(
+                                h_flex()
+                                  .gap(5)
+                                  .items_center()
+                                  .min_w(0)
+                                  .child(
+                                    div()
+                                      .font_family(fonts.sans)
+                                      .text_size(12)
+                                      .font_medium()
+                                      .text_color(p.inkPrimary)
+                                      .truncate()
+                                      .child(shortLabel)
+                                  )
+                                  .child(
+                                    div()
+                                      .font_family(fonts.mono)
+                                      .text_size(11.5)
+                                      .font_semibold()
+                                      .text_color(isCritical ? p.signalRedInk : p.inkPrimary)
+                                      .child(`${b.usedPct}%`)
+                                  )
+                              )
+                              .when(Boolean(b.resetLabel), (r) =>
+                                r.child(
+                                  div()
+                                    .font_family(fonts.sans)
+                                    .text_size(11)
+                                    .text_color(p.inkMuted)
+                                    .truncate()
+                                    .child(`Resets ${b.resetLabel}`)
+                                )
+                              )
+                          )
+                          .child(
+                            div()
+                              .w_full()
+                              .h(5)
+                              .rounded_full()
+                              .bg(p.recessed)
+                              .overflow_hidden()
+                              .when(fillPx > 0, (track) =>
+                                track.child(
+                                  div()
+                                    .h_full()
+                                    .w(fillPx)
+                                    .rounded_full()
+                                    .bg(barFill)
+                                )
+                              )
+                          )
+                          .when(Boolean(b.spentText), (meta) =>
+                            meta.child(
+                              div()
+                                .font_family(fonts.mono)
+                                .text_size(10)
+                                .text_color(p.inkMuted)
+                                .truncate()
+                                .child(b.spentText)
+                            )
+                          );
+                      })
+                    )
+                )
+              )
+            )
+            .when(!isRefreshing && quotaBuckets.length === 0, (el) =>
+              el.child(
+                div()
+                  .py(2)
+                  .font_family(fonts.sans)
+                  .text_size(11.5)
+                  .text_color(p.inkMuted)
+                  .child(
+                    cachedQuota?.note
+                      || (agent?.status === "working"
+                        ? `${providerTitle} is busy — refresh when idle.`
+                        : `No usage data yet. Click refresh to check ${usageCmd}.`)
+                  )
+              )
+            )
+        )
+        .child(div().w_full().h(1).bg(p.line))
+        .child(
+          h_flex()
+            .w_full()
+            .px(14)
+            .py(8)
+            .gap(10)
+            .items_center()
+            .justify_between()
+            .child(
+              div()
+                .font_family(fonts.sans)
+                .text_size(11)
+                .text_color(p.inkMuted)
+                .truncate()
+                .child(
+                  cachedQuota?.fetchedAt
+                    ? `Updated ${formatRelativeAge(cachedQuota.fetchedAt)}`
+                    : (stats.totalTokens > 0
+                        ? `${formatTokenCount(stats.totalTokens)} tokens`
+                        : `${stats.userTurns} ${stats.userTurns === 1 ? "turn" : "turns"}`)
+                )
+            )
+            .child(
+              h_flex()
+                .id("agent-usage-refresh")
+                .w(24)
+                .h(24)
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .tooltip("Refresh usage")
+                .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+                .on_click((_e, clickCx) => {
+                  if (agent) {
+                    clickCx.spawn((sCx) => this.loadAccountQuota(agent, sCx, { force: true, allowTerminalProbe: true }));
+                  }
+                })
+                .child(
+                  svg(ICON.refresh)
+                    .size(12.5)
+                    .flex_none()
+                    .text_color(isRefreshing ? p.inkMuted : p.inkSecondary)
+                    .when(isRefreshing, (el) => el.spin(900)),
+                )
+            )
+        );
+    }
+
+    if (menu === "context") {
+      const { pane, space } = this.resolveCurrentContext();
+      const { activeState } = this.getActiveModelInfo(agent, pane, space);
+      const providerKind = detectModelProviderKind(agent);
+      const ctxInfo = summarizeContextWindow(this.parserState, {
+        modelId: activeState.id,
+        providerKind,
+      });
+      const BAR_TRACK_PX = 264;
+      const isCritical = ctxInfo.usedPct >= 85;
+      const isWarn = ctxInfo.usedPct >= 65 && ctxInfo.usedPct < 85;
+      const barFill = isCritical ? p.signalRed : isWarn ? p.signalRedInk : p.instrumentGreen;
+      const fillPx = ctxInfo.usedPct <= 0 ? 0 : Math.max(4, Math.round((ctxInfo.usedPct / 100) * BAR_TRACK_PX));
+      const cacheTone = ctxInfo.cacheState === "expired"
+        ? p.signalRedInk
+        : ctxInfo.cacheState === "active"
+          ? p.instrumentGreenInk
+          : p.inkMuted;
+
+      const kvRow = (label, value, valueColor = p.inkPrimary) =>
+        h_flex()
+          .w_full()
+          .justify_between()
+          .items_center()
+          .gap(10)
+          .child(
+            div()
+              .font_family(fonts.sans)
+              .text_size(12)
+              .text_color(p.inkSecondary)
+              .child(label),
+          )
+          .child(
+            div()
+              .font_family(fonts.mono)
+              .text_size(11.5)
+              .font_medium()
+              .text_color(valueColor)
+              .child(value),
+          );
+
+      return v_flex()
+        .id("agent-chat-context-popover")
+        .w(292)
+        .rounded(RADIUS_MD)
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.lineStrong)
+        .shadow_lg()
+        .overflow_hidden()
+        .child(
+          v_flex()
+            .w_full()
+            .px(14)
+            .py(12)
+            .gap(6)
+            .child(kvRow("Prompt cache", ctxInfo.cacheLabel, cacheTone))
+            .child(kvRow("Last prompt", ctxInfo.lastPromptCachedPct !== null ? `${ctxInfo.lastPromptCachedPct}% cached` : "—"))
+            .child(kvRow("This session", ctxInfo.sessionCachedPct !== null ? `${ctxInfo.sessionCachedPct}% cached` : "—"))
+            .when(ctxInfo.cacheExpired, (el) =>
+              el.child(
+                div()
+                  .pt(2)
+                  .font_family(fonts.sans)
+                  .text_size(11)
+                  .text_color(p.inkMuted)
+                  .child("The next message re-reads most of the context."),
+              ),
+            ),
+        )
+        .child(div().w_full().h(1).bg(p.line))
+        .child(
+          v_flex()
+            .w_full()
+            .px(14)
+            .py(12)
+            .gap(8)
+            .child(
+              h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(
+                  div()
+                    .font_family(fonts.sans)
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(p.inkPrimary)
+                    .child("Context window"),
                 )
                 .child(
-                  h_flex()
-                    .gap(5)
-                    .items_center()
-                    .flex_none()
-                    .child(
-                      h_flex()
-                        .id("agent-usage-refresh")
-                        .h(22)
-                        .px(6)
-                        .items_center()
-                        .justify_center()
-                        .rounded(RADIUS_XS)
-                        .border_1()
-                        .border_color(p.line)
-                        .bg(p.surface)
-                        .cursor_pointer()
-                        .tooltip("Refresh plan & model quota")
-                        .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
-                        .on_click((_e, clickCx) => {
-                          if (agent) {
-                            clickCx.spawn((sCx) => this.loadAccountQuota(agent, sCx, { force: true, allowTerminalProbe: true }));
-                          }
-                        })
-                        .child(
-                          div()
-                            .font_family(fonts.mono)
-                            .text_size(10.5)
-                            .text_color(isRefreshing ? p.inkMuted : p.inkSecondary)
-                            .child(isRefreshing ? "…" : "↻")
-                        )
-                    )
-                    .child(
-                      h_flex()
-                        .id("agent-usage-terminal-cmd")
-                        .h(22)
-                        .px(7)
-                        .items_center()
-                        .rounded(RADIUS_XS)
-                        .border_1()
-                        .border_color(p.line)
-                        .bg(p.surface)
-                        .cursor_pointer()
-                        .tooltip(`Run ${usageCmd} in agent terminal`)
-                        .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
-                        .on_click((_e, clickCx) => {
-                          clickCx.spawn((sCx) => this.runCommandInTerminal(usageCmd, sCx, { switchView: true }));
-                        })
-                        .child(
-                          div()
-                            .font_family(fonts.mono)
-                            .text_size(10)
-                            .text_color(p.inkSecondary)
-                            .child(usageCmd)
-                        )
-                    )
-                    .child(
-                      h_flex()
-                        .id("agent-usage-close")
-                        .size(22)
-                        .items_center()
-                        .justify_center()
-                        .rounded(RADIUS_XS)
-                        .cursor_pointer()
-                        .text_color(p.inkMuted)
-                        .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
-                        .on_click((_e, clickCx) => {
-                          this.activeQuickMenu = null;
-                          clickCx.notify();
-                        })
-                        .child(svg(ICON.close).size(10.5))
-                    )
-                )
+                  div()
+                    .font_family(fonts.mono)
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(isCritical ? p.signalRedInk : p.inkPrimary)
+                    .child(`${ctxInfo.usedPct}%`),
+                ),
+            )
+            .child(
+              div()
+                .w_full()
+                .h(5)
+                .rounded_full()
+                .bg(p.recessed)
+                .overflow_hidden()
+                .when(fillPx > 0, (track) =>
+                  track.child(div().h_full().w(fillPx).rounded_full().bg(barFill)),
+                ),
             )
             .child(
               v_flex()
                 .w_full()
-                .p(12)
-                .gap(10)
-                .when(isRefreshing && quotaBuckets.length === 0, (el) =>
-                  el.child(
-                    div()
-                      .py(6)
-                      .font_family(fonts.sans)
-                      .text_size(11.5)
-                      .text_color(p.inkMuted)
-                      .child(`Checking ${providerTitle} subscription quota…`)
-                  )
-                )
-                .when(groupedQuota.length > 0, (el) =>
-                  el.children(
-                    groupedQuota.map((grp, gIdx) =>
-                      v_flex()
-                        .w_full()
-                        .gap(6)
-                        .when(gIdx > 0, (g) => g.pt(6).border_t(1).border_color(p.line))
-                        .when(Boolean(grp.name), (g) =>
-                          g.child(
-                            v_flex()
-                              .w_full()
-                              .gap(1)
-                              .child(
-                                div()
-                                  .font_family(fonts.sans)
-                                  .text_size(11)
-                                  .font_semibold()
-                                  .text_color(p.inkPrimary)
-                                  .child(grp.name)
-                              )
-                              .when(Boolean(grp.hint), (h) =>
-                                h.child(
-                                  div()
-                                    .font_family(fonts.sans)
-                                    .text_size(10)
-                                    .text_color(p.inkMuted)
-                                    .truncate()
-                                    .child(grp.hint)
-                                )
-                              )
-                          )
-                        )
-                        .children(
-                          grp.buckets.map((b) => {
-                            const isCritical = b.usedPct >= 85;
-                            const isWarn = b.usedPct >= 65 && b.usedPct < 85;
-                            const barFill = isCritical ? p.signalRed : isWarn ? p.signalRedInk : p.instrumentGreen;
-                            const pctInk = isCritical ? p.signalRedInk : isWarn ? p.inkPrimary : p.instrumentGreenInk;
-                            const fillPx = b.usedPct <= 0 ? 0 : Math.max(4, Math.round((b.usedPct / 100) * BAR_TRACK_PX));
-                            return v_flex()
-                              .id(`agent-usage-bucket-${b.id}`)
-                              .w_full()
-                              .gap(5)
-                              .px(10)
-                              .py(7)
-                              .rounded(RADIUS_SM)
-                              .bg(p.canvas)
-                              .border_1()
-                              .border_color(p.line)
-                              .child(
-                                h_flex()
-                                  .w_full()
-                                  .justify_between()
-                                  .items_center()
-                                  .gap(8)
-                                  .child(
-                                    div()
-                                      .font_family(fonts.sans)
-                                      .text_size(11.5)
-                                      .font_medium()
-                                      .text_color(p.inkPrimary)
-                                      .truncate()
-                                      .child(b.label)
-                                  )
-                                  .child(
-                                    h_flex()
-                                      .gap(5)
-                                      .items_center()
-                                      .flex_none()
-                                      .child(
-                                        div()
-                                          .font_family(fonts.mono)
-                                          .text_size(11)
-                                          .font_semibold()
-                                          .text_color(pctInk)
-                                          .child(`${b.usedPct}% used`)
-                                      )
-                                      .child(
-                                        div()
-                                          .font_family(fonts.mono)
-                                          .text_size(10)
-                                          .text_color(p.inkMuted)
-                                          .child(`(${b.remainingPct}% left)`)
-                                      )
-                                  )
-                              )
-                              .child(
-                                div()
-                                  .w_full()
-                                  .h(5)
-                                  .rounded(RADIUS_XS)
-                                  .bg(p.recessed)
-                                  .overflow_hidden()
-                                  .when(fillPx > 0, (track) =>
-                                    track.child(
-                                      div()
-                                        .h_full()
-                                        .w(fillPx)
-                                        .rounded(RADIUS_XS)
-                                        .bg(barFill)
-                                    )
-                                  )
-                              )
-                              .when(Boolean(b.resetLabel || b.spentText), (meta) =>
-                                meta.child(
-                                  h_flex()
-                                    .w_full()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap(8)
-                                    .child(
-                                      div()
-                                        .font_family(fonts.mono)
-                                        .text_size(9.5)
-                                        .text_color(p.inkMuted)
-                                        .truncate()
-                                        .child(b.spentText || "")
-                                    )
-                                    .when(Boolean(b.resetLabel), (r) =>
-                                      r.child(
-                                        div()
-                                          .font_family(fonts.mono)
-                                          .text_size(9.5)
-                                          .text_color(p.inkMuted)
-                                          .truncate()
-                                          .child(`Resets ${b.resetLabel}`)
-                                      )
-                                    )
-                                )
-                              );
-                          })
-                        )
-                    )
-                  )
-                )
-                .when(!isRefreshing && quotaBuckets.length === 0, (el) =>
-                  el.child(
-                    div()
-                      .px(10)
-                      .py(8)
-                      .rounded(RADIUS_SM)
-                      .bg(p.canvas)
-                      .border_1()
-                      .border_color(p.line)
-                      .font_family(fonts.sans)
-                      .text_size(11)
-                      .text_color(p.inkSecondary)
-                      .child(
-                        cachedQuota?.note
-                          || (agent?.status === "working"
-                            ? `${providerTitle} is busy — click ↻ when idle or run ${usageCmd}.`
-                            : `No live subscription quota reported yet. Click ↻ or ${usageCmd}.`)
-                      )
-                  )
-                )
-            )
+                .pt(2)
+                .gap(5)
+                .child(kvRow("Used", `${formatTokenCount(ctxInfo.usedTokens)} tokens`))
+                .child(kvRow("Available", `${formatTokenCount(ctxInfo.availableTokens)} tokens`))
+                .child(kvRow("Total", `${formatTokenCount(ctxInfo.totalTokens)} tokens`))
+                .child(kvRow("Compacts at", `${formatTokenCount(ctxInfo.compactsAtTokens)} tokens`)),
+            ),
+        )
+        .when(Boolean(ctxInfo.estimatedCostLabel), (el) =>
+          el
+            .child(div().w_full().h(1).bg(p.line))
             .child(
-              h_flex()
+              div()
                 .w_full()
-                .px(12)
-                .py(7)
-                .gap(10)
-                .items_center()
-                .justify_between()
-                .bg(p.canvas)
-                .border_t(1)
-                .border_color(p.line)
-                .child(
-                  div()
-                    .font_family(fonts.mono)
-                    .text_size(10)
-                    .text_color(p.inkMuted)
-                    .truncate()
-                    .child(
-                      stats.totalTokens > 0
-                        ? `Session: ${formatTokenCount(stats.totalTokens)} tok · ${stats.userTurns} ${stats.userTurns === 1 ? "turn" : "turns"}`
-                        : `Session: ${stats.userTurns} ${stats.userTurns === 1 ? "turn" : "turns"}`
-                    )
-                )
-                .when(Boolean(cachedQuota?.fetchedAt), (el) =>
-                  el.child(
-                    div()
-                      .flex_none()
-                      .font_family(fonts.mono)
-                      .text_size(9.5)
-                      .text_color(p.inkMuted)
-                      .child(formatRelativeAge(cachedQuota.fetchedAt))
-                  )
-                )
-            );
+                .px(14)
+                .py(10)
+                .child(kvRow("Estimated cost at API rates", ctxInfo.estimatedCostLabel)),
+            ),
+        );
     }
 
     if (menu === "resume") {
@@ -6492,7 +6949,6 @@ export default class AgentChat extends View {
     });
     const canSend = hasInput && (willQueue || !this.sending);
     const isFocused = Boolean(this.composer?.is_focused?.());
-    const cwdLabel = basenameOf(pane?.cwd || this.activeSpaceFolder || "");
     const pad = this.columnPad();
     const { chatFont, chatFontSize } = this.getLayoutSettings();
     const bodyFont = chatFont || fonts.sans;
@@ -6510,7 +6966,7 @@ export default class AgentChat extends View {
         .rounded(RADIUS_SM)
         .border_1()
         .border_color(on ? p.lineInk : p.line)
-        .bg(on ? p.recessed : p.canvas)
+        .bg(on ? p.recessed : p.surface)
         .cursor_pointer()
         .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
         .on_click((_e, clickCx) => this.toggleQuickMenu(menuName, agent, clickCx))
@@ -6535,12 +6991,10 @@ export default class AgentChat extends View {
       .w_full()
       .pl(pad)
       .pr(pad)
-      .pt(8)
+      .pt(6)
       .pb(14)
       .flex_none()
-      .bg(p.canvas)
-      .border_t(1)
-      .border_color(p.line)
+      .bg(p.surface)
       .font_family(bodyFont)
       .on_size_change((size, sCx) => {
         const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
@@ -6555,7 +7009,7 @@ export default class AgentChat extends View {
       .child(
         v_flex()
           .w_full()
-          .gap(6)
+          .gap(4)
           .child(
             v_flex()
               .w_full()
@@ -6664,13 +7118,11 @@ export default class AgentChat extends View {
                 h_flex()
                   .w_full()
                   .px(10)
-                  .py(6)
+                  .pt(2)
+                  .pb(8)
                   .gap(8)
                   .items_center()
                   .justify_between()
-                  .bg(p.canvas)
-                  .border_t(1)
-                  .border_color(p.line)
                   .child(
                     h_flex()
                       .gap(6)
@@ -6693,56 +7145,172 @@ export default class AgentChat extends View {
                           .tooltip("Attach files (or drag & drop files / paste image)")
                           .hover((s) => s.bg(p.recessed).border_color(p.lineInk).text_color(p.inkPrimary))
                           .on_click((_e, pickCx) => pickCx.spawn((sCx) => this.pickFilesToAttach(sCx)))
-                          .child(svg(ICON.plus).size(12)),
-                      )
-                      .child(quickKey("agent-quick-model", "model", `${modelShort} ▾`))
-                      .child((() => {
-                        const usageOpen = this.activeQuickMenu === "usage";
-                        const cachedQuota = this.getCachedAccountQuota(agent);
-                        const sev = computeQuotaSeverity(cachedQuota?.buckets);
-                        const isCrit = sev.tone === "critical";
-                        const usageTooltip = sev.maxUsedPct !== null
-                          ? `Subscription & model quota (peak ${sev.maxUsedPct}% used)`
-                          : "Subscription & model quota";
-                        return h_flex()
-                          .id("agent-quick-usage")
-                          .w(24)
-                          .h(24)
-                          .flex_none()
-                          .items_center()
-                          .justify_center()
-                          .rounded(RADIUS_SM)
-                          .border_1()
-                          .border_color(
-                            usageOpen
-                              ? p.lineInk
-                              : isCrit
-                                ? withHexAlpha(p.signalRed, "66")
-                                : p.line,
-                          )
-                          .bg(usageOpen ? p.recessed : p.canvas)
-                          .cursor_pointer()
-                          .text_color(usageOpen ? p.inkPrimary : isCrit ? p.signalRedInk : p.inkSecondary)
-                          .tooltip(usageTooltip)
-                          .hover((s) => s.bg(p.recessed).border_color(p.lineInk).text_color(p.inkPrimary))
-                          .on_click((_e, clickCx) => this.toggleQuickMenu("usage", agent, clickCx))
-                          .child(svg(ICON.usage).size(13));
-                      })())
-                      .when(Boolean(cwdLabel), (el) =>
-                        el.child(
-                          div()
-                            .pl(4)
-                            .text_size(10)
-                            .font_family(fonts.mono)
-                            .text_color(p.inkMuted)
-                            .truncate()
-                            .child(cwdLabel)
-                        )
+                          .child(svg(ICON.paperclip).size(12.5)),
                       )
                   )
                   .child(
                     h_flex()
-                      .id("agent-chat-send-group")
+                      .gap(6)
+                      .items_center()
+                      .min_w(0)
+                      .child((() => {
+                        const modelOpen = this.activeQuickMenu === "model";
+                        const providerKind = detectModelProviderKind(agent);
+                        const splitPill = splitModelAndEffort(activeState.displayLabel, activeState.id);
+                        const { activeTab, terminal } = this.resolveCurrentContext();
+                        const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
+                        const chosenEffort = (chatKey && this.selectedEffortByChat.get(chatKey)) || "";
+                        const effLabel = chosenEffort
+                          ? formatEffortLabel(chosenEffort)
+                          : (splitPill.effort ? formatEffortLabel(splitPill.effort) : "");
+                        const modeId = (chatKey && this.selectedModeByChat.get(chatKey)) || "manual";
+                        const modeOpt = getModeOption(modeId);
+                        const showModeBadge = modeId !== "manual";
+                        return h_flex()
+                          .id("agent-quick-model")
+                          .h(24)
+                          .px(8)
+                          .gap(6)
+                          .items_center()
+                          .rounded(RADIUS_SM)
+                          .border_1()
+                          .border_color(modelOpen ? p.lineInk : p.line)
+                          .bg(modelOpen ? p.recessed : p.surface)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
+                          .on_click((_e, clickCx) => this.toggleQuickMenu("model", agent, clickCx))
+                          .child(renderProviderIcon(agent, terminal, providerKind, 13, p.inkSecondary))
+                          .child(
+                            div()
+                              .font_family(fonts.sans)
+                              .text_size(11.5)
+                              .font_medium()
+                              .text_color(p.inkPrimary)
+                              .truncate()
+                              .max_w(160)
+                              .child(splitPill.baseLabel || modelShort),
+                          )
+                          .when(Boolean(effLabel), (el) =>
+                            el.child(
+                              div()
+                                .font_family(fonts.sans)
+                                .text_size(10.5)
+                                .text_color(p.inkMuted)
+                                .flex_none()
+                                .child(effLabel),
+                            ),
+                          )
+                          .when(showModeBadge, (el) =>
+                            el.child(
+                              div()
+                                .flex_none()
+                                .px(5)
+                                .py(0.5)
+                                .rounded(RADIUS_XS)
+                                .bg(p.recessed)
+                                .font_family(fonts.sans)
+                                .text_size(10)
+                                .font_medium()
+                                .text_color(p.inkSecondary)
+                                .child(modeOpt.shortLabel),
+                            ),
+                          );
+                      })())
+                      .child((() => {
+                        const ctxOpen = this.activeQuickMenu === "context";
+                        const providerKind = detectModelProviderKind(agent);
+                        const ctxInfo = summarizeContextWindow(this.parserState, {
+                          modelId: activeState.id,
+                          providerKind,
+                        });
+                        const ctxLabel = ctxInfo.hasData ? `${ctxInfo.usedPct}%` : "—";
+                        const ctxTooltip = ctxInfo.hasData
+                          ? `Context window: ${ctxInfo.usedPct}% (${formatTokenCount(ctxInfo.usedTokens)} / ${formatTokenCount(ctxInfo.totalTokens)})`
+                          : "Context window";
+                        return h_flex()
+                          .id("agent-quick-context")
+                          .h(24)
+                          .px(7)
+                          .gap(5)
+                          .flex_none()
+                          .items_center()
+                          .rounded(RADIUS_SM)
+                          .border_1()
+                          .border_color(ctxOpen ? p.lineInk : p.line)
+                          .bg(ctxOpen ? p.recessed : p.surface)
+                          .cursor_pointer()
+                          .tooltip(ctxTooltip)
+                          .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
+                          .on_click((_e, clickCx) => this.toggleQuickMenu("context", agent, clickCx))
+                          .child(renderContextPie(ctxInfo.usedPct, ctxInfo.hasData, p))
+                          .child(
+                            div()
+                              .font_family(fonts.mono)
+                              .text_size(10.5)
+                              .font_medium()
+                              .text_color(ctxOpen ? p.inkPrimary : p.inkSecondary)
+                              .child(ctxLabel),
+                          );
+                      })())
+                      .child((() => {
+                        const usageOpen = this.activeQuickMenu === "usage";
+                        const cachedQuota = this.getCachedAccountQuota(agent);
+                        const summary = summarizeQuotaButton(cachedQuota?.buckets);
+                        const trackColor = (pct) => {
+                          if (pct === null) return p.lineStrong;
+                          if (pct >= 85) return p.signalRed;
+                          if (pct >= 65) return p.signalRedInk;
+                          return p.instrumentGreen;
+                        };
+                        const microLine = (pct) => {
+                          const wPx = pct === null ? 0 : Math.max(2, Math.round((pct / 100) * 12));
+                          return div()
+                            .w(12)
+                            .h(2.5)
+                            .rounded_full()
+                            .bg(p.recessed)
+                            .overflow_hidden()
+                            .when(wPx > 0, (track) =>
+                              track.child(div().h_full().w(wPx).rounded_full().bg(trackColor(pct)))
+                            );
+                        };
+                        const usageTooltip = summary.hasData
+                          ? `Plan usage (${summary.text})`
+                          : "Plan usage";
+                        return h_flex()
+                          .id("agent-quick-usage")
+                          .h(24)
+                          .px(7)
+                          .gap(6)
+                          .flex_none()
+                          .items_center()
+                          .rounded(RADIUS_SM)
+                          .border_1()
+                          .border_color(usageOpen ? p.lineInk : p.line)
+                          .bg(usageOpen ? p.recessed : p.surface)
+                          .cursor_pointer()
+                          .tooltip(usageTooltip)
+                          .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
+                          .on_click((_e, clickCx) => this.toggleQuickMenu("usage", agent, clickCx))
+                          .child(
+                            v_flex()
+                              .gap(2)
+                              .flex_none()
+                              .child(microLine(summary.shortPct))
+                              .child(microLine(summary.weeklyPct))
+                          )
+                          .child(
+                            div()
+                              .font_family(fonts.mono)
+                              .text_size(10.5)
+                              .font_medium()
+                              .text_color(usageOpen ? p.inkPrimary : p.inkSecondary)
+                              .child(summary.text)
+                          );
+                      })())
+                      .child(
+                        h_flex()
+                          .id("agent-chat-send-group")
                       .h(26)
                       .flex_none()
                       .items_center()
@@ -6807,6 +7375,7 @@ export default class AgentChat extends View {
                               .text_color(sendActive ? p.accentForeground : p.inkSecondary)
                           )
                       )
+                  )
                   ),
               ),
           )
@@ -6857,6 +7426,12 @@ export default class AgentChat extends View {
               machine: space?.machine || null,
             }),
           );
+          cx.spawn((sCx) =>
+            this.loadAccountQuota(agent, sCx, {
+              force: false,
+              allowTerminalProbe: false,
+            }),
+          );
           cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: !this.sessionPath }));
         });
       }
@@ -6903,7 +7478,7 @@ export default class AgentChat extends View {
       const slashPopover = this.slashOpen ? this.renderSlashPopover(agent, t, mono, cx) : null;
       const quickPopover = this.activeQuickMenu ? this.renderQuickActionPopover(agent, t, mono, cx) : null;
       const floatingBottom = Math.max(56, (this.composerShellHeight || 108) - 2);
-      const quickPopoverAlign = this.activeQuickMenu === "send-actions" ? "right" : "left";
+      const quickPopoverAlign = this.activeQuickMenu === "resume" ? "left" : "right";
 
       return v_flex()
         .id("agent-chat-root")

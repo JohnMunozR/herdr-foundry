@@ -191,6 +191,15 @@ const SHARED_TARGETS = [
       `mods/git-history/icons/${icon}`,
     ],
   })),
+  {
+    source: "shared/icons/refresh.svg",
+    targets: [
+      "mods/agent-chat/icons/refresh.svg",
+      "mods/files-search/icons/refresh.svg",
+      "mods/git-history/icons/refresh.svg",
+      "mods/changes-review/icons/refresh.svg",
+    ],
+  },
 ];
 
 const checkOnly = process.argv.includes("--check");

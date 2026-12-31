@@ -6050,7 +6050,7 @@ export default class ChangesReview extends View {
                 .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
                 .tooltip(markdownActive ? "Reload Markdown & diff" : "Reload diff")
                 .on_click((_e, cx) => this.loadViewerDiffNow(diff, cx, { forceReload: true }))
-                .child("↻")
+                .child(svg("mods/changes-review/icons/refresh.svg").size(12))
             )
             .child(
               h_flex()

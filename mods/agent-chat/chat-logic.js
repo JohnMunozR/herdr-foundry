@@ -2656,6 +2656,69 @@ export function computeQuotaSeverity(buckets) {
 }
 
 /**
+ * Condense verbose provider quota labels into compact tokens (`5h`, `7d`, `Fable`, etc.).
+ */
+export function formatQuotaBucketShortLabel(label, id = "") {
+  const raw = String(label || "").trim();
+  const lower = raw.toLowerCase();
+  const lowerId = String(id || "").toLowerCase();
+  const parenMatch = raw.match(/\(([^)]+)\)/);
+  if (parenMatch) {
+    const inner = parenMatch[1].trim();
+    if (/^all\s+models?$/i.test(inner)) return "7d";
+    if (inner.length <= 14) return inner;
+  }
+  if (/current\s+session|five\s*hour|\b5h\b|session/i.test(lower) || /\b5h\b|session/.test(lowerId)) {
+    return "5h";
+  }
+  if (/current\s+week|weekly|\b7d\b|week/i.test(lower) || /\b7d\b|week/.test(lowerId)) {
+    return "7d";
+  }
+  if (raw.length <= 12) return raw;
+  return raw.slice(0, 11).trimEnd() + "…";
+}
+
+/**
+ * Summarize normalized quota buckets for the compact inline composer button:
+ * two vertical mini-bars (5h/session + 7d/weekly) and a short primary label (`5h 11%`).
+ */
+export function summarizeQuotaButton(buckets) {
+  if (!Array.isArray(buckets) || buckets.length === 0) {
+    return {
+      hasData: false,
+      shortPct: null,
+      weeklyPct: null,
+      primaryLabel: "",
+      primaryPct: null,
+      text: "—",
+    };
+  }
+  let shortBucket = null;
+  let weeklyBucket = null;
+  for (const b of buckets) {
+    if (!b) continue;
+    const tag = formatQuotaBucketShortLabel(b.label, b.id);
+    if (!shortBucket && tag === "5h") shortBucket = b;
+    else if (!weeklyBucket && tag === "7d") weeklyBucket = b;
+  }
+  const primary = shortBucket || weeklyBucket || buckets[0];
+  const secondary = primary === shortBucket ? weeklyBucket : (weeklyBucket || buckets[1] || null);
+  const clamp = (v) => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  const primaryPct = clamp(primary?.usedPct);
+  const primaryLabel = formatQuotaBucketShortLabel(primary?.label, primary?.id) || "Quota";
+  const shortPct = shortBucket ? clamp(shortBucket.usedPct) : primaryPct;
+  const weeklyPct = weeklyBucket ? clamp(weeklyBucket.usedPct) : (secondary ? clamp(secondary.usedPct) : null);
+  return {
+    hasData: true,
+    shortPct,
+    weeklyPct,
+    primaryLabel,
+    primaryPct,
+    text: `${primaryLabel} ${primaryPct}%`,
+  };
+}
+
+/**
  * Group normalized quota buckets by `group` preserving provider order.
  */
 export function groupQuotaBuckets(buckets) {
@@ -3974,6 +4037,318 @@ export function buildModelSwitchCommand(_providerKind, modelId) {
   const id = typeof modelId === "string" ? modelId.trim() : "";
   if (!id) return "";
   return `/model ${id}`;
+}
+
+export const EFFORT_OPTIONS = Object.freeze([
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Xhigh" },
+  { id: "max", label: "Max" },
+]);
+
+export const MODE_OPTIONS = Object.freeze([
+  { id: "manual", label: "Manual", shortLabel: "Manual", desc: "Always ask before making changes", command: "" },
+  { id: "accept-edits", label: "Accept edits", shortLabel: "Accept edits", desc: "Automatically accept all file edits", command: "" },
+  { id: "plan", label: "Plan", shortLabel: "Plan", desc: "Create a plan before making changes", command: "/plan" },
+  { id: "auto", label: "Auto", shortLabel: "Auto", desc: "Handle permission decisions automatically", command: "" },
+  { id: "bypass", label: "Bypass permissions", shortLabel: "Bypass permissions", desc: "Accept all permissions", command: "" },
+]);
+
+const EFFORT_RANK = new Map([
+  ["low", 1],
+  ["medium", 2],
+  ["high", 3],
+  ["xhigh", 4],
+  ["max", 5],
+]);
+
+export function formatEffortLabel(effortId) {
+  const k = String(effortId || "").trim().toLowerCase();
+  if (!k || k === "default") return "Default";
+  const found = EFFORT_OPTIONS.find((e) => e.id === k);
+  return found ? found.label : k.charAt(0).toUpperCase() + k.slice(1);
+}
+
+export function getModeOption(modeId) {
+  const k = String(modeId || "").trim().toLowerCase();
+  return MODE_OPTIONS.find((m) => m.id === k) || MODE_OPTIONS[0];
+}
+
+/**
+ * Strip trailing effort suffixes like `(Medium)` or `-xhigh` from a model label/id.
+ */
+export function splitModelAndEffort(label = "", id = "") {
+  const rawLabel = String(label || "").trim();
+  const rawId = String(id || "").trim();
+  const labelMatch = /^(.*?)\s*\(\s*(low|medium|high|xhigh|max)\s*\)\s*$/i.exec(rawLabel);
+  const idMatch = /^(.+?)[-_](low|medium|high|xhigh|max)$/i.exec(rawId);
+  const effort = (labelMatch?.[2] || idMatch?.[2] || "").toLowerCase();
+  const baseLabel = (labelMatch?.[1] || rawLabel || idMatch?.[1] || rawId).trim();
+  const baseId = (idMatch?.[1] || rawId || baseLabel).trim();
+  return { baseLabel, baseId, effort };
+}
+
+/**
+ * Group effort-suffixed model variants (e.g. Gemini Helium Low/Medium/High/Xhigh)
+ * into clean deduplicated model families while keeping non-variant models intact.
+ */
+export function groupModelsByFamily(models = [], { activeModelId = "", defaultModelId = "" } = {}) {
+  const list = Array.isArray(models) ? models : [];
+  const activeLower = String(activeModelId || "").trim().toLowerCase();
+  const defaultLower = String(defaultModelId || "").trim().toLowerCase();
+  const families = [];
+  const byKey = new Map();
+
+  for (const m of list) {
+    if (!m || !m.id) continue;
+    const { baseLabel, baseId, effort } = splitModelAndEffort(m.label, m.id);
+    const key = effort ? baseId.toLowerCase() : String(m.id).trim().toLowerCase();
+    let fam = byKey.get(key);
+    if (!fam) {
+      fam = {
+        key,
+        id: m.id,
+        label: baseLabel || m.label || m.id,
+        desc: m.desc || m.id,
+        section: m.section || "",
+        defaultEffort: typeof m.defaultEffort === "string" ? m.defaultEffort.trim().toLowerCase() : "",
+        variants: [],
+        isActive: false,
+        isDefault: false,
+      };
+      byKey.set(key, fam);
+      families.push(fam);
+    }
+    if (effort) {
+      if (!fam.variants.some((v) => v.effort === effort)) {
+        fam.variants.push({
+          effort,
+          label: formatEffortLabel(effort),
+          id: m.id,
+          desc: m.desc || m.id,
+        });
+      }
+      if (String(m.id).trim().toLowerCase() === defaultLower) {
+        fam.isDefault = true;
+        fam.id = m.id;
+        fam.defaultEffort = effort;
+      }
+      if (String(m.id).trim().toLowerCase() === activeLower) {
+        fam.isActive = true;
+        fam.id = m.id;
+      }
+    } else {
+      if (String(m.id).trim().toLowerCase() === defaultLower) fam.isDefault = true;
+      if (String(m.id).trim().toLowerCase() === activeLower) fam.isActive = true;
+    }
+  }
+
+  for (const fam of families) {
+    if (fam.variants.length > 0) {
+      fam.variants.sort((a, b) => (EFFORT_RANK.get(a.effort) || 99) - (EFFORT_RANK.get(b.effort) || 99));
+      if (!fam.isActive && !fam.isDefault) {
+        const med = fam.variants.find((v) => v.effort === "medium");
+        fam.id = (med || fam.variants[0]).id;
+      }
+    }
+  }
+  return families;
+}
+
+/**
+ * Parse MCP server entries from common CLI JSON configs (`mcpServers` or `mcp`).
+ */
+export function parseMcpServersFromConfig(rawJson, source = "") {
+  if (!rawJson) return [];
+  let doc;
+  try {
+    doc = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    return [];
+  }
+  if (!doc || typeof doc !== "object") return [];
+  const maps = [doc.mcpServers, doc.mcp];
+  const disabledSet = new Set(
+    Array.isArray(doc.disabledMcpjsonServers)
+      ? doc.disabledMcpjsonServers.map((s) => String(s).trim().toLowerCase())
+      : [],
+  );
+  const out = [];
+  const seen = new Set();
+  for (const map of maps) {
+    if (!map || typeof map !== "object" || Array.isArray(map)) continue;
+    for (const [rawName, cfg] of Object.entries(map)) {
+      const name = String(rawName || "").trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const explicitDisabled =
+        (cfg && typeof cfg === "object" && (cfg.disabled === true || cfg.enabled === false)) ||
+        disabledSet.has(key);
+      out.push({ name, enabled: !explicitDisabled, source });
+    }
+  }
+  return out;
+}
+
+export function buildEffortSwitchCommand(providerKind, effortId, variantModelId = "") {
+  if (variantModelId) return `/model ${variantModelId}`;
+  const eff = String(effortId || "").trim().toLowerCase();
+  if (!eff || eff === "default") return "";
+  if (providerKind === "claude") return `/effort ${eff}`;
+  return "";
+}
+
+export function buildModeSwitchCommand(_providerKind, modeId) {
+  return getModeOption(modeId).command || "";
+}
+
+/**
+ * Infer approximate context window limit in tokens for the active model/provider.
+ */
+export function inferContextWindowLimit(modelId = "", providerKind = "") {
+  const m = String(modelId || "").toLowerCase();
+  const p = String(providerKind || "").toLowerCase();
+  if (m.includes("1m") || m.includes("fable") || m.includes("gemini") || p === "agy" || p === "gemini") {
+    return 1_000_000;
+  }
+  return 200_000;
+}
+
+/**
+ * Estimate cumulative session API cost in USD from token usage counters.
+ */
+export function estimateApiCostUsd(usage, modelId = "") {
+  if (!usage || typeof usage !== "object") return null;
+  const inTok = Number(usage.totalInputTokens ?? usage.inputTokens) || 0;
+  const outTok = Number(usage.totalOutputTokens ?? usage.outputTokens) || 0;
+  const cacheRead = Number(usage.totalCacheReadTokens ?? usage.cacheReadTokens) || 0;
+  const cacheWrite = Number(usage.totalCacheCreationTokens ?? usage.cacheCreationTokens) || 0;
+  if (inTok + outTok + cacheRead + cacheWrite <= 0) return null;
+
+  const m = String(modelId || "").toLowerCase();
+  // Approximate per-1M-token rates (USD)
+  let inRate = 3;
+  let outRate = 15;
+  if (m.includes("opus") || m.includes("fable")) {
+    inRate = 15;
+    outRate = 75;
+  } else if (m.includes("haiku") || m.includes("flash") || m.includes("helium")) {
+    inRate = 0.8;
+    outRate = 4;
+  }
+  const cacheReadRate = inRate * 0.1;
+  const cacheWriteRate = inRate * 1.25;
+  const cost =
+    (inTok * inRate + outTok * outRate + cacheRead * cacheReadRate + cacheWrite * cacheWriteRate) /
+    1_000_000;
+  return Number.isFinite(cost) ? cost : null;
+}
+
+function formatShortDurationMs(ms) {
+  const abs = Math.max(0, Math.round(ms / 1000));
+  if (abs < 60) return `${abs}s`;
+  const mins = Math.round(abs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  return `${Math.round(hrs / 24)}d`;
+}
+
+/**
+ * Summarize prompt cache and context window telemetry for the composer button and popover.
+ */
+export function summarizeContextWindow(
+  parserState,
+  { modelId = "", providerKind = "", nowMs = Date.now(), cacheTtlMs = 5 * 60 * 1000 } = {},
+) {
+  const usage = parserState?.usage || {};
+  const lastIn = Number(usage.inputTokens) || 0;
+  const lastOut = Number(usage.outputTokens) || 0;
+  const lastCacheRead = Number(usage.cacheReadTokens) || 0;
+  const lastCacheCreate = Number(usage.cacheCreationTokens) || 0;
+
+  const totalIn = Number(usage.totalInputTokens ?? lastIn) || 0;
+  const totalCacheRead = Number(usage.totalCacheReadTokens ?? lastCacheRead) || 0;
+  const totalCacheCreate = Number(usage.totalCacheCreationTokens ?? lastCacheCreate) || 0;
+
+  const usedTokens = lastIn + lastCacheRead + lastCacheCreate + lastOut;
+  const resolvedModel = modelId || String(usage.model || "");
+  const totalTokens = inferContextWindowLimit(resolvedModel, providerKind);
+  const availableTokens = Math.max(0, totalTokens - usedTokens);
+  const compactsAtTokens = Math.round(totalTokens * 0.967);
+  const usedPct = totalTokens > 0 && usedTokens > 0
+    ? Math.min(100, Math.round((usedTokens / totalTokens) * 100))
+    : 0;
+  const hasData = usedTokens > 0 || totalIn + totalCacheRead + totalCacheCreate > 0;
+
+  const lastPromptTotal = lastIn + lastCacheRead + lastCacheCreate;
+  const lastPromptCachedPct = lastPromptTotal > 0
+    ? Math.round((lastCacheRead / lastPromptTotal) * 100)
+    : null;
+  const sessionPromptTotal = totalIn + totalCacheRead + totalCacheCreate;
+  const sessionCachedPct = sessionPromptTotal > 0
+    ? Math.round((totalCacheRead / sessionPromptTotal) * 100)
+    : null;
+
+  const lastUsageAt = Number(usage.lastUsageAt) || 0;
+  let cacheState = "none";
+  let cacheLabel = "Not active";
+  if (lastUsageAt > 0 && (lastCacheRead > 0 || lastCacheCreate > 0)) {
+    const ageMs = Math.max(0, nowMs - lastUsageAt);
+    if (ageMs < cacheTtlMs) {
+      cacheState = "active";
+      cacheLabel = `Active · ${formatShortDurationMs(cacheTtlMs - ageMs)} left`;
+    } else {
+      cacheState = "expired";
+      cacheLabel = `Expired ${formatShortDurationMs(ageMs - cacheTtlMs)} ago`;
+    }
+  }
+
+  const cost = estimateApiCostUsd(usage, resolvedModel);
+  const estimatedCostLabel = cost === null
+    ? ""
+    : cost >= 1
+      ? `$${Math.round(cost)}`
+      : `$${cost.toFixed(2)}`;
+
+  return {
+    hasData,
+    usedTokens,
+    availableTokens,
+    totalTokens,
+    compactsAtTokens,
+    usedPct,
+    lastPromptCachedPct,
+    sessionCachedPct,
+    cacheState,
+    cacheLabel,
+    cacheExpired: cacheState === "expired",
+    estimatedCostLabel,
+  };
+}
+
+/**
+ * Compute polygon vertices for a clockwise circular pie wedge starting at 12 o'clock.
+ */
+export function buildPieWedgePoints(pct, size = 12, radius = size / 2) {
+  const num = Number(pct);
+  if (!Number.isFinite(num) || num <= 0) return [];
+  const clamped = num >= 100 ? 100 : Math.max(4, Math.min(99, num));
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = Math.max(0.5, Number(radius) || size / 2);
+  const start = -Math.PI / 2;
+  const sweep = (clamped / 100) * Math.PI * 2;
+  const steps = Math.max(4, Math.ceil((clamped / 100) * 32));
+  const points = [[cx, cy]];
+  for (let i = 0; i <= steps; i += 1) {
+    const theta = start + (sweep * i) / steps;
+    points.push([cx + r * Math.cos(theta), cy + r * Math.sin(theta)]);
+  }
+  return points;
 }
 
 export const LOADING_INDICATOR_DELAY_MS = 150;

@@ -26,6 +26,12 @@ export function createParserState(kind = "claude") {
       inputTokens: 0,
       outputTokens: 0,
       cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadTokens: 0,
+      totalCacheCreationTokens: 0,
+      lastUsageAt: 0,
       model: "",
     },
     agy: {
@@ -622,11 +628,27 @@ function feedClaudeObject(state, obj) {
     state.usage.model = msg.model;
   }
   if (msg?.usage && typeof msg.usage === "object") {
-    if (typeof msg.usage.input_tokens === "number") state.usage.inputTokens = msg.usage.input_tokens;
-    if (typeof msg.usage.output_tokens === "number") state.usage.outputTokens = msg.usage.output_tokens;
-    if (typeof msg.usage.cache_read_input_tokens === "number") {
-      state.usage.cacheReadTokens = msg.usage.cache_read_input_tokens;
+    const inTok = typeof msg.usage.input_tokens === "number" ? msg.usage.input_tokens : 0;
+    const outTok = typeof msg.usage.output_tokens === "number" ? msg.usage.output_tokens : 0;
+    const cacheRead = typeof msg.usage.cache_read_input_tokens === "number" ? msg.usage.cache_read_input_tokens : 0;
+    const cacheCreate = typeof msg.usage.cache_creation_input_tokens === "number" ? msg.usage.cache_creation_input_tokens : 0;
+    if (typeof msg.usage.input_tokens === "number") {
+      state.usage.inputTokens = inTok;
+      state.usage.totalInputTokens = (state.usage.totalInputTokens || 0) + inTok;
     }
+    if (typeof msg.usage.output_tokens === "number") {
+      state.usage.outputTokens = outTok;
+      state.usage.totalOutputTokens = (state.usage.totalOutputTokens || 0) + outTok;
+    }
+    if (typeof msg.usage.cache_read_input_tokens === "number") {
+      state.usage.cacheReadTokens = cacheRead;
+      state.usage.totalCacheReadTokens = (state.usage.totalCacheReadTokens || 0) + cacheRead;
+    }
+    if (typeof msg.usage.cache_creation_input_tokens === "number") {
+      state.usage.cacheCreationTokens = cacheCreate;
+      state.usage.totalCacheCreationTokens = (state.usage.totalCacheCreationTokens || 0) + cacheCreate;
+    }
+    if (ts) state.usage.lastUsageAt = ts;
   }
 
   if (obj.type === "user" && msg) {

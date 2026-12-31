@@ -219,6 +219,8 @@ moduleApi.registerHooks({
           export class View {}
           export const div = () => makeEl("div");
           export const svg = (p) => makeEl("svg", p);
+          export const image = (p) => makeEl("image", p);
+          export const PathBuilder = { fill: () => ({ add_polygon() { return this; }, build() { return {}; } }) };
         `,
       };
     }
@@ -929,9 +931,9 @@ describe("AgentChat end-to-end functional flows", () => {
 
       const tree2 = view.render(cx);
       const pillText = collectText(findElById(tree2, "agent-quick-model")).join("");
-      assert.equal(pillText, "Opus 5.5 ▾");
+      assert.equal(pillText, "Opus 5.5");
 
-      // 2. Open model selector -> displays all 13 models across Recommended + More models
+      // 2. Open model selector -> displays all 13 models inside the cascading Model submenu
       findElById(tree2, "agent-quick-model")._handlers.click({}, cx);
       await cx.flush();
       const popoverTree = view.render(cx);
@@ -940,10 +942,10 @@ describe("AgentChat end-to-end functional flows", () => {
       );
       assert.equal(modelRows.length, 13);
 
-      // Only claude-opus-5-5 is marked Active (no collision with claude-opus-5)
-      const activeRows = modelRows.filter((row) => collectText(row).includes("Active"));
+      // Only claude-opus-5-5 is marked active with ✓ (no collision with claude-opus-5)
+      const activeRows = modelRows.filter((row) => collectText(row).includes("✓"));
       assert.deepEqual(activeRows.map((r) => r._id), ["quick-model-claude-opus-5-5"]);
-      assert.equal(collectText(findElById(popoverTree, "quick-model-claude-opus-5")).includes("Active"), false);
+      assert.equal(collectText(findElById(popoverTree, "quick-model-claude-opus-5")).includes("✓"), false);
 
       // 3. Switch to Sonnet 5.5 BEFORE sending any prompt
       findElById(popoverTree, "quick-model-claude-sonnet-5-5")._handlers.click({}, cx);
@@ -954,14 +956,14 @@ describe("AgentChat end-to-end functional flows", () => {
       );
 
       const afterSwitchTree = view.render(cx);
-      assert.equal(collectText(findElById(afterSwitchTree, "agent-quick-model")).join(""), "Sonnet 5.5 ▾");
+      assert.equal(collectText(findElById(afterSwitchTree, "agent-quick-model")).join(""), "Sonnet 5.5");
 
       // 4. Switching to a second brand-new Claude chat keeps default Opus 5.5 independently
       setWorld({ activeTabId: "tb-b" });
       view.render(cx);
       await cx.flush();
       const chatBTree = view.render(cx);
-      assert.equal(collectText(findElById(chatBTree, "agent-quick-model")).join(""), "Opus 5.5 ▾");
+      assert.equal(collectText(findElById(chatBTree, "agent-quick-model")).join(""), "Opus 5.5");
 
       view.close();
     } finally {
@@ -1099,7 +1101,7 @@ describe("AgentChat end-to-end functional flows", () => {
       await cx.flush();
 
       const t1 = view.render(cx);
-      assert.equal(collectText(findElById(t1, "agent-quick-model")).join(""), "Opus 5.5 ▾");
+      assert.equal(collectText(findElById(t1, "agent-quick-model")).join(""), "Opus 5.5");
 
       // User clicks Sonnet 5.5 before interacting
       findElById(t1, "agent-quick-model")._handlers.click({}, cx);
@@ -1113,7 +1115,7 @@ describe("AgentChat end-to-end functional flows", () => {
       await view.probeTerminalModel(view.activeAgent, "tb-a::t1", catalogModels, cx, { force: true });
 
       const rolledBackTree = view.render(cx);
-      assert.equal(collectText(findElById(rolledBackTree, "agent-quick-model")).join(""), "Opus 5.5 ▾");
+      assert.equal(collectText(findElById(rolledBackTree, "agent-quick-model")).join(""), "Opus 5.5");
       assert.equal(view.selectedModelByChat.has("tb-a::t1"), false);
       assert.equal(view.terminalModelByChat.get("tb-a::t1"), "claude-opus-5-5");
       assert.equal(mockState.notifyCalls.length, 1);
@@ -2550,59 +2552,57 @@ describe("AgentChat end-to-end functional flows", () => {
     const treeClosed = view.render(cx);
     await cx.flush();
 
-    // 1. Icon-only button exists next to model selector with zero text children
+    // 1. Quota preloads automatically on activation and button displays compact mini-bars + `5h 35%`
     const usageBtn = findById(treeClosed, "agent-quick-usage");
-    assert.ok(usageBtn, "icon-only quota button #agent-quick-usage must render in composer toolbar");
-    assert.equal(collectText(usageBtn).join("").trim(), "", "quota button must be icon-only with no text label");
+    assert.ok(usageBtn, "quota pill button #agent-quick-usage must render in composer toolbar");
     assert.equal(findById(treeClosed, "agent-chat-usage-popover"), null, "popover must stay closed initially");
+    assert.equal(claudeCalls, 1, "Claude quota must preload automatically before first click");
+    const treePreloaded = view.render(cx);
+    assert.match(collectText(findById(treePreloaded, "agent-quick-usage")).join(""), /5h 35%/);
 
-    // 2. Clicking button on Claude chat fetches Claude quota including independent Fable limit
-    usageBtn._handlers.click({ stop_propagation() {} }, cx);
+    // 2. Clicking button opens minimalist Plan usage popover immediately from cache
+    findById(treePreloaded, "agent-quick-usage")._handlers.click({ stop_propagation() {} }, cx);
     await cx.flush();
-    assert.equal(claudeCalls, 1);
 
     const treeClaude = view.render(cx);
     const claudePopover = findById(treeClaude, "agent-chat-usage-popover");
-    assert.ok(claudePopover, "clicking quota icon must open compact usage popover");
+    assert.ok(claudePopover, "clicking quota button must open compact Plan usage popover");
     const claudeText = collectText(claudePopover).join(" ");
-    assert.match(claudeText, /Claude quota/);
+    assert.match(claudeText, /Plan usage/);
     assert.match(claudeText, /Max/);
-    assert.match(claudeText, /Current session/);
-    assert.match(claudeText, /35% used/);
-    assert.match(claudeText, /Current week \(Fable\)/);
-    assert.match(claudeText, /88% used/);
-    assert.match(claudeText, /12% left/);
+    assert.match(claudeText, /5h 35%/);
+    assert.match(claudeText, /Fable 88%/);
+    assert.equal(findById(claudePopover, "agent-usage-close"), null, "minimal popover must not render close X button");
+    assert.equal(findById(claudePopover, "agent-usage-terminal-cmd"), null, "minimal popover must not render redundant /usage button");
 
-    // 3. Refresh button forces fresh fetch; Close button hides popover
+    // 3. Refresh button forces fresh fetch; clicking backdrop hides popover
     findById(claudePopover, "agent-usage-refresh")._handlers.click({ stop_propagation() {} }, cx);
     await cx.flush();
     assert.equal(claudeCalls, 2);
 
-    findById(claudePopover, "agent-usage-close")._handlers.click({ stop_propagation() {} }, cx);
+    findById(treeClaude, "agent-chat-popover-backdrop")._handlers.click({ stop_propagation() {} }, cx);
     assert.equal(findById(view.render(cx), "agent-chat-usage-popover"), null);
 
-    // 4. Switching to Antigravity chat adapts transparently to grouped Gemini + Claude/GPT quotas
+    // 4. Switching to Antigravity chat preloads and adapts transparently to grouped Gemini + Claude/GPT quotas
     setWorld({ activeTabId: "tb-b", mainStackActive: "main-chat", agentsList: mixedAgents });
     const treeBClosed = view.render(cx);
     await cx.flush();
+    assert.equal(agyCalls, 1, "Antigravity quota must preload automatically on chat switch");
     findById(treeBClosed, "agent-quick-usage")._handlers.click({ stop_propagation() {} }, cx);
     await cx.flush();
-    assert.equal(agyCalls, 1);
 
     const treeAgy = view.render(cx);
     const agyPopover = findById(treeAgy, "agent-chat-usage-popover");
     assert.ok(agyPopover, "Antigravity quota popover must open cleanly");
     const agyText = collectText(agyPopover).join(" ");
-    assert.match(agyText, /Antigravity quota/);
+    assert.match(agyText, /Plan usage/);
     assert.match(agyText, /Gemini Models/);
-    assert.match(agyText, /Gemini 4 Neon, Gemini 4 Carbon/);
-    assert.match(agyText, /66% used/);
+    assert.match(agyText, /66%/);
     assert.match(agyText, /Claude and GPT models/);
-    assert.match(agyText, /10% used/);
+    assert.match(agyText, /10%/);
 
     // 5. Regression: when `claude -p "/usage"` returns empty, Claude falls back to live idle terminal probe
-    //    using valid `hc send --force --json`, `cx.sleep`, bordered TUI parsing, and `hc keys ... esc`,
-    //    and clicking `/usage` button dispatches `runCommandInTerminal` cleanly.
+    //    using valid `hc send --force --json`, `cx.sleep`, bordered TUI parsing, and `hc keys ... esc`.
     let sentUsageToTerm = false;
     let dismissedEsc = false;
     let sleepCalls = 0;
@@ -2656,15 +2656,13 @@ describe("AgentChat end-to-end functional flows", () => {
     const treeTermParsed = view.render(cx);
     const termPopover = findById(treeTermParsed, "agent-chat-usage-popover");
     const termText = collectText(termPopover).join(" ");
-    assert.match(termText, /42% used/);
-    assert.match(termText, /Current week \(Fable\)/);
-    assert.match(termText, /19% used/);
+    assert.match(termText, /5h 42%/);
+    assert.match(termText, /Fable 19%/);
 
-    // Clicking `/usage` button in header must invoke runCommandInTerminal (no nonexistent executeSlashCommand)
-    const runCallsBefore = mockState.runCalls.length;
-    findById(termPopover, "agent-usage-terminal-cmd")._handlers.click({ stop_propagation() {} }, cx);
+    // Close popover cleanly before leaving test
+    findById(treeTermParsed, "agent-chat-popover-backdrop")._handlers.click({ stop_propagation() {} }, cx);
+    assert.equal(findById(view.render(cx), "agent-chat-usage-popover"), null);
     await cx.flush();
-    assert.ok(mockState.runCalls.length > runCallsBefore, "clicking /usage button must switch to terminal cleanly");
 
     view.close();
   });

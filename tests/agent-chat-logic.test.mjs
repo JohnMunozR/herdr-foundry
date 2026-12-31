@@ -8,9 +8,12 @@ import {
   resolveMainStackTarget,
   toggleTabChatMode,
   buildChatDraftKey,
+  buildEffortSwitchCommand,
   buildFencedCodeMarkdown,
+  buildModeSwitchCommand,
   buildModelDropdownEntries,
   buildModelSwitchCommand,
+  buildPieWedgePoints,
   buildScopedTextViewId,
   canAutoFlushQueuedMessage,
   clampSelectionRange,
@@ -50,6 +53,7 @@ import {
   formatCheckpointPreview,
   formatMessageWithAttachments,
   formatQueuedMessagePreview,
+  formatQuotaBucketShortLabel,
   formatRelativeAge,
   formatRunningToolAction,
   formatSubagentUsage,
@@ -57,6 +61,7 @@ import {
   formatWorkingElapsed,
   getModelPresetsForAgent,
   groupChatItems,
+  groupModelsByFamily,
   isFirstChatInteraction,
   isSlashCommandMessage,
   isToggleChatViewCommand,
@@ -65,6 +70,11 @@ import {
   normalizeSendActions,
   composeActionMessage,
   DEFAULT_SEND_ACTIONS,
+  parseMcpServersFromConfig,
+  splitModelAndEffort,
+  summarizeContextWindow,
+  summarizeQuotaButton,
+  inferContextWindowLimit,
   parseAgyModelsOutput,
   parseAgyUsageJson,
   parseAgyUsageOutput,
@@ -2933,4 +2943,129 @@ test("first-interaction split send detection and action message composition", ()
     ]),
     [{ id: "a1", name: "Custom", prompt: "Do X" }],
   );
+});
+
+test("formatQuotaBucketShortLabel and summarizeQuotaButton format compact inline usage", () => {
+  assert.equal(formatQuotaBucketShortLabel("Current session"), "5h");
+  assert.equal(formatQuotaBucketShortLabel("Current week (all models)"), "7d");
+  assert.equal(formatQuotaBucketShortLabel("Current week (Fable)"), "Fable");
+  assert.equal(formatQuotaBucketShortLabel("Five Hour Limit Remaining", "gemini-5h"), "5h");
+  assert.equal(formatQuotaBucketShortLabel("Weekly Limit Remaining", "gemini-weekly"), "7d");
+
+  assert.deepEqual(summarizeQuotaButton([]), {
+    hasData: false,
+    shortPct: null,
+    weeklyPct: null,
+    primaryLabel: "",
+    primaryPct: null,
+    text: "—",
+  });
+
+  const summary = summarizeQuotaButton([
+    { id: "s1", label: "Current session", usedPct: 11 },
+    { id: "w1", label: "Current week (all models)", usedPct: 22 },
+    { id: "f1", label: "Current week (Fable)", usedPct: 38 },
+  ]);
+  assert.equal(summary.hasData, true);
+  assert.equal(summary.shortPct, 11);
+  assert.equal(summary.weeklyPct, 22);
+  assert.equal(summary.primaryLabel, "5h");
+  assert.equal(summary.primaryPct, 11);
+  assert.equal(summary.text, "5h 11%");
+});
+
+test("splitModelAndEffort, groupModelsByFamily, parseMcpServersFromConfig, and switch commands", () => {
+  assert.deepEqual(splitModelAndEffort("Gemini Helium (Medium)", "gemini-helium-medium"), {
+    baseLabel: "Gemini Helium",
+    baseId: "gemini-helium",
+    effort: "medium",
+  });
+  assert.deepEqual(splitModelAndEffort("Fable 5.2", "claude-fable-5-2"), {
+    baseLabel: "Fable 5.2",
+    baseId: "claude-fable-5-2",
+    effort: "",
+  });
+
+  const families = groupModelsByFamily(
+    [
+      { id: "gemini-helium-low", label: "Gemini Helium (Low)", desc: "Fast" },
+      { id: "gemini-helium-high", label: "Gemini Helium (High)", desc: "Deep" },
+      { id: "gemini-helium-medium", label: "Gemini Helium (Medium)", desc: "Balanced" },
+      { id: "claude-fable-5-2", label: "Fable 5.2", desc: "Top", defaultEffort: "xhigh" },
+    ],
+    { activeModelId: "gemini-helium-high", defaultModelId: "gemini-helium-medium" },
+  );
+  assert.equal(families.length, 2);
+  assert.equal(families[0].label, "Gemini Helium");
+  assert.equal(families[0].isActive, true);
+  assert.deepEqual(families[0].variants.map((v) => v.effort), ["low", "medium", "high"]);
+  assert.equal(families[1].label, "Fable 5.2");
+  assert.equal(families[1].defaultEffort, "xhigh");
+
+  const mcp = parseMcpServersFromConfig(
+    {
+      mcpServers: {
+        context7: { command: "npx" },
+        disabledSrv: { command: "node", disabled: true },
+      },
+      mcp: {
+        engram: { type: "local" },
+      },
+    },
+    "~/.claude.json",
+  );
+  assert.deepEqual(mcp, [
+    { name: "context7", enabled: true, source: "~/.claude.json" },
+    { name: "disabledSrv", enabled: false, source: "~/.claude.json" },
+    { name: "engram", enabled: true, source: "~/.claude.json" },
+  ]);
+
+  assert.equal(buildEffortSwitchCommand("claude", "high"), "/effort high");
+  assert.equal(buildEffortSwitchCommand("agy", "high", "gemini-helium-high"), "/model gemini-helium-high");
+  assert.equal(buildEffortSwitchCommand("claude", "default"), "");
+  assert.equal(buildModeSwitchCommand("claude", "plan"), "/plan");
+  assert.equal(buildModeSwitchCommand("claude", "manual"), "");
+});
+
+test("inferContextWindowLimit and summarizeContextWindow compute cache, limits, and cost", () => {
+  assert.equal(inferContextWindowLimit("claude-fable-5-2", "claude"), 1_000_000);
+  assert.equal(inferContextWindowLimit("gemini-helium-medium", "agy"), 1_000_000);
+  assert.equal(inferContextWindowLimit("claude-sonnet-4-6", "claude"), 200_000);
+
+  const nowMs = 1_700_000_000_000;
+  const expiredState = {
+    usage: {
+      model: "claude-fable-5-2",
+      inputTokens: 120_000,
+      cacheReadTokens: 30_000,
+      cacheCreationTokens: 16_000,
+      outputTokens: 5_000,
+      totalInputTokens: 20_000,
+      totalCacheReadTokens: 970_000,
+      totalCacheCreationTokens: 10_000,
+      totalOutputTokens: 10_000,
+      lastUsageAt: nowMs - 65 * 60 * 1000,
+    },
+  };
+  const info = summarizeContextWindow(expiredState, { modelId: "claude-fable-5-2", providerKind: "claude", nowMs });
+  assert.equal(info.hasData, true);
+  assert.equal(info.usedTokens, 171_000);
+  assert.equal(info.availableTokens, 829_000);
+  assert.equal(info.totalTokens, 1_000_000);
+  assert.equal(info.compactsAtTokens, 967_000);
+  assert.equal(info.usedPct, 17);
+  assert.equal(info.lastPromptCachedPct, 18);
+  assert.equal(info.sessionCachedPct, 97);
+  assert.equal(info.cacheState, "expired");
+  assert.equal(info.cacheExpired, true);
+  assert.match(info.cacheLabel, /Expired 1h ago/);
+  assert.ok(info.estimatedCostLabel.startsWith("$"));
+
+  assert.deepEqual(buildPieWedgePoints(0, 12, 6), []);
+  const q25 = buildPieWedgePoints(25, 12, 6);
+  assert.deepEqual(q25[0], [6, 6]);
+  assert.ok(Math.abs(q25[1][0] - 6) < 1e-6 && Math.abs(q25[1][1] - 0) < 1e-6);
+  assert.ok(Math.abs(q25[q25.length - 1][0] - 12) < 1e-6 && Math.abs(q25[q25.length - 1][1] - 6) < 1e-6);
+  const q50 = buildPieWedgePoints(50, 12, 6);
+  assert.ok(Math.abs(q50[q50.length - 1][0] - 6) < 1e-6 && Math.abs(q50[q50.length - 1][1] - 12) < 1e-6);
 });

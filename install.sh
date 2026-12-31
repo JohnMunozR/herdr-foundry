@@ -207,6 +207,9 @@ for mod in "${MODS[@]}"; do
         cp "$pet_svg" "$target_mods/$mod/icons/$(basename "$pet_svg")"
       fi
     done
+    if [ -f "$pkg_root/shared/icons/refresh.svg" ] && { [ "$mod" = "agent-chat" ] || [ "$mod" = "files-search" ] || [ "$mod" = "git-history" ] || [ "$mod" = "changes-review" ]; }; then
+      cp "$pkg_root/shared/icons/refresh.svg" "$target_mods/$mod/icons/refresh.svg"
+    fi
   fi
   if [ "$mod" = "files-search" ] || [ "$mod" = "changes-review" ] || [ "$mod" = "git-history" ] || [ "$mod" = "agent-chat" ]; then
     for shared_file in code-wrap.js code-syntax.js markdown-syntax.js markdown-view-logic.js markdown-view.js; do

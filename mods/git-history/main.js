@@ -3362,7 +3362,7 @@ export default class GitHistory extends View {
                   .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
                   .tooltip(isMarkdownActive ? "Reload Markdown preview & diff" : "Reload diff")
                   .on_click((_e, cx) => this.loadViewerDiffNow(diff, cx, { preserveLocalDiffMode: true, forceReload: true }))
-                  .child("↻")
+                  .child(svg("mods/git-history/icons/refresh.svg").size(12))
               )
           )
       )
@@ -4279,7 +4279,7 @@ export default class GitHistory extends View {
               .hover((s) => s.border_color(p.lineInk).text_color(p.inkPrimary))
               .tooltip("Refresh git history")
               .on_click((_e, cx) => this.refresh(cx, { force: true }))
-              .child("↻")
+              .child(svg("mods/git-history/icons/refresh.svg").size(12))
           )
       )
       // Search bar
