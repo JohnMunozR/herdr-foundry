@@ -4047,6 +4047,198 @@ export function buildModelSwitchCommand(_providerKind, modelId) {
   return `/model ${id}`;
 }
 
+export const MODEL_SUBMENU_CLOSE_DELAY_MS = 220;
+export const MODEL_POPOVER_MAIN_WIDTH = 248;
+export const MODEL_SUBMENU_WIDTHS = Object.freeze({
+  model: 320,
+  effort: 216,
+  mode: 256,
+  mcp: 248,
+});
+
+/**
+ * Convert pointer bounds captured on `#agent-quick-model` and its container into
+ * a logical-pixel anchor descriptor that stays stable across zoom levels and resizes.
+ */
+export function resolveModelTriggerAnchor({
+  triggerBounds = null,
+  rootBounds = null,
+  rootWidth = 0,
+  contentWidth = 740,
+  pad = 24,
+  zoom = 1,
+} = {}) {
+  if (!triggerBounds || !rootBounds) return null;
+  const tx = Number(triggerBounds.x);
+  const tw = Number(triggerBounds.width);
+  const rx = Number(rootBounds.x);
+  const rw = Number(rootBounds.width);
+  if (!Number.isFinite(tx) || !Number.isFinite(tw) || tw <= 0) return null;
+  if (!Number.isFinite(rx) || !Number.isFinite(rw) || rw <= 0) return null;
+
+  const safeZoom = Number.isFinite(Number(zoom)) && Number(zoom) >= 0.25 ? Number(zoom) : 1;
+  const safePad = Number.isFinite(Number(pad)) && Number(pad) >= 0 ? Number(pad) : 24;
+  const hasMeasuredRootW = Number.isFinite(Number(rootWidth)) && Number(rootWidth) > 0;
+  const capturedContainerWidth = hasMeasuredRootW
+    ? Number(rootWidth)
+    : Math.round(rw / safeZoom);
+  const scale = hasMeasuredRootW ? (Number(rootWidth) / rw) : (1 / safeZoom);
+
+  const left = (tx - rx) * scale;
+  const width = tw * scale;
+  const composerRight = capturedContainerWidth - safePad;
+
+  return {
+    left,
+    width,
+    offsetFromComposerRight: composerRight - left,
+    capturedContainerWidth,
+  };
+}
+
+/**
+ * Compute horizontal placement for the primary model menu (directly above the trigger
+ * button, invariant to submenu state) and an optional hover-triggered secondary submenu
+ * with a consistent preferred side and transparent hover-bridge padding.
+ */
+export function computeModelPopoverLayout({
+  anchor = null,
+  containerWidth = 760,
+  pad = 24,
+  submenuKey = null,
+  mainWidth = MODEL_POPOVER_MAIN_WIDTH,
+  submenuWidths = MODEL_SUBMENU_WIDTHS,
+  gap = 6,
+  margin = 12,
+} = {}) {
+  const safeContainerW = Math.max(320, Number(containerWidth) || 760);
+  const safeMargin = Number.isFinite(Number(margin)) && Number(margin) >= 0 ? Number(margin) : 12;
+  const safeGap = Number.isFinite(Number(gap)) && Number(gap) >= 0 ? Number(gap) : 6;
+  const safePad = Number.isFinite(Number(pad)) && Number(pad) >= 0 ? Number(pad) : 24;
+  const maxCardW = Math.max(180, safeContainerW - safeMargin * 2);
+  const safeMainW = Math.min(Math.max(180, Number(mainWidth) || MODEL_POPOVER_MAIN_WIDTH), maxCardW);
+
+  let rawTriggerLeft;
+  if (
+    anchor &&
+    Number.isFinite(Number(anchor.left)) &&
+    Number.isFinite(Number(anchor.offsetFromComposerRight)) &&
+    Number.isFinite(Number(anchor.capturedContainerWidth))
+  ) {
+    rawTriggerLeft =
+      Math.abs(safeContainerW - Number(anchor.capturedContainerWidth)) <= 2
+        ? Number(anchor.left)
+        : (safeContainerW - safePad) - Number(anchor.offsetFromComposerRight);
+  } else {
+    // Fallback when trigger bounds have not been observed yet: approximate left edge
+    // of `#agent-quick-model` to the left of Context + Usage + Send controls.
+    rawTriggerLeft = (safeContainerW - safePad) - 348;
+  }
+
+  const maxMainLeft = Math.max(safeMargin, safeContainerW - safeMainW - safeMargin);
+  const mainLeft = Math.min(maxMainLeft, Math.max(safeMargin, Math.round(rawTriggerLeft)));
+  const mainRight = mainLeft + safeMainW;
+
+  if (!submenuKey) {
+    return {
+      mainLeft,
+      mainWidth: safeMainW,
+      subSide: null,
+      subLeft: null,
+      subWidth: 0,
+      subWrapLeft: null,
+      subWrapPadLeft: 0,
+      subWrapPadRight: 0,
+    };
+  }
+
+  const widthsObj = submenuWidths && typeof submenuWidths === "object" ? submenuWidths : MODEL_SUBMENU_WIDTHS;
+  const preferredSubW = Math.max(
+    180,
+    Number(widthsObj[submenuKey]) || MODEL_SUBMENU_WIDTHS[submenuKey] || MODEL_POPOVER_MAIN_WIDTH,
+  );
+  const maxKnownSubW = Math.max(
+    preferredSubW,
+    ...Object.values(widthsObj).map((w) => Number(w) || 0),
+  );
+
+  const spaceRight = Math.max(0, safeContainerW - safeMargin - mainRight);
+  const spaceLeft = Math.max(0, mainLeft - safeMargin);
+  const subSide = spaceRight >= maxKnownSubW + safeGap
+    ? "right"
+    : spaceLeft >= maxKnownSubW + safeGap
+      ? "left"
+      : spaceRight >= spaceLeft
+        ? "right"
+        : "left";
+
+  const sideSpace = subSide === "right" ? spaceRight : spaceLeft;
+  let subWidth;
+  let subLeft;
+  let subWrapLeft;
+  let subWrapPadLeft = 0;
+  let subWrapPadRight = 0;
+
+  if (sideSpace >= preferredSubW + safeGap) {
+    subWidth = preferredSubW;
+    if (subSide === "right") {
+      subLeft = mainRight + safeGap;
+      subWrapLeft = mainRight;
+      subWrapPadLeft = safeGap;
+    } else {
+      subLeft = mainLeft - safeGap - subWidth;
+      subWrapLeft = subLeft;
+      subWrapPadRight = safeGap;
+    }
+  } else if (sideSpace >= 200 + safeGap) {
+    subWidth = Math.min(preferredSubW, Math.floor(sideSpace - safeGap));
+    if (subSide === "right") {
+      subLeft = mainRight + safeGap;
+      subWrapLeft = mainRight;
+      subWrapPadLeft = safeGap;
+    } else {
+      subLeft = mainLeft - safeGap - subWidth;
+      subWrapLeft = subLeft;
+      subWrapPadRight = safeGap;
+    }
+  } else {
+    subWidth = Math.min(preferredSubW, maxCardW);
+    const maxSubLeft = Math.max(safeMargin, safeContainerW - subWidth - safeMargin);
+    const rawSubLeft = subSide === "right" ? mainRight + safeGap : mainLeft - safeGap - subWidth;
+    subLeft = Math.min(maxSubLeft, Math.max(safeMargin, Math.round(rawSubLeft)));
+    subWrapLeft = subLeft;
+  }
+
+  return {
+    mainLeft,
+    mainWidth: safeMainW,
+    subSide,
+    subLeft,
+    subWidth,
+    subWrapLeft,
+    subWrapPadLeft,
+    subWrapPadRight,
+  };
+}
+
+/**
+ * Determine whether the grace close timer should dismiss the hover-opened model submenu.
+ */
+export function shouldCloseModelSubmenu({
+  activeQuickMenu = null,
+  modelSubmenu = null,
+  hoveredRow = null,
+  submenuHovered = false,
+  filterFocused = false,
+} = {}) {
+  if (activeQuickMenu !== "model") return false;
+  if (!modelSubmenu) return false;
+  if (Boolean(hoveredRow)) return false;
+  if (Boolean(submenuHovered)) return false;
+  if (modelSubmenu === "model" && Boolean(filterFocused)) return false;
+  return true;
+}
+
 export const EFFORT_OPTIONS = Object.freeze([
   { id: "low", label: "Low" },
   { id: "medium", label: "Medium" },

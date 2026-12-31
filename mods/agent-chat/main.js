@@ -45,6 +45,9 @@ import {
   DEFAULT_SEND_ACTIONS,
   EFFORT_OPTIONS,
   LOADING_INDICATOR_DELAY_MS,
+  MODEL_POPOVER_MAIN_WIDTH,
+  MODEL_SUBMENU_CLOSE_DELAY_MS,
+  MODEL_SUBMENU_WIDTHS,
   MODE_OPTIONS,
   basenameOf,
   buildChatDraftKey,
@@ -63,6 +66,7 @@ import {
   computeComposerHeight,
   computeEffectiveColumnWidth,
   computeIsNearBottom,
+  computeModelPopoverLayout,
   computePasteCaretTarget,
   computePromptCheckpoints,
   computeQuotaSeverity,
@@ -129,9 +133,11 @@ import {
   resolveActiveModelState,
   resolveEmptyViewportState,
   resolveMainStackTarget,
+  resolveModelTriggerAnchor,
   segmentChatMarkdown,
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
+  shouldCloseModelSubmenu,
   shouldDeferQueueAutoFlush,
   shouldFollowDispatchedReply,
   shouldIgnoreTransientEmptyTranscriptRead,
@@ -600,6 +606,24 @@ export default class AgentChat extends View {
       this.modelFilterQuery = this.modelFilterInput?.value?.() ?? "";
       c.notify();
     });
+    this.modelFilterInput.on("focus", () => {
+      this.modelFilterFocused = true;
+      this.cancelModelSubmenuCloseTask();
+    });
+    this.modelFilterInput.on("blur", (_e, c) => {
+      this.modelFilterFocused = false;
+      if (
+        shouldCloseModelSubmenu({
+          activeQuickMenu: this.activeQuickMenu,
+          modelSubmenu: this.modelSubmenu,
+          hoveredRow: this.modelHoveredRow,
+          submenuHovered: this.modelSubmenuHovered,
+          filterFocused: false,
+        })
+      ) {
+        this.scheduleModelSubmenuClose(c);
+      }
+    });
     this.modelCatalogCache = new Map();
     this.modelCatalogInFlight = new Set();
     this.selectedModelByChat = new Map();
@@ -607,7 +631,15 @@ export default class AgentChat extends View {
     this.terminalModelProbeAt = new Map();
     this.modelConfirmTasks = [];
     this.loadingModels = false;
-    this.modelSubmenu = "model"; // "model" | "effort" | "mode" | "mcp"
+    this.modelSubmenu = null; // null | "model" | "effort" | "mode" | "mcp"
+    this.modelHoveredRow = null;
+    this.modelSubmenuHovered = false;
+    this.modelFilterFocused = false;
+    this.modelSubmenuCloseTask = null;
+    this.rootBounds = null;
+    this.composerShellBounds = null;
+    this.modelTriggerBounds = null;
+    this.modelTriggerAnchor = null;
     this.selectedEffortByChat = new Map();
     this.selectedModeByChat = new Map();
     this.mcpServersCache = new Map();
@@ -735,6 +767,8 @@ export default class AgentChat extends View {
     try { this.scrollCheckTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
+    try { this.modelSubmenuCloseTask?.cancel(); } catch {}
+    this.modelSubmenuCloseTask = null;
     try { this.locateRetryTask?.cancel?.(); } catch {}
     try { this.hiddenClearSharedTask?.cancel?.(); } catch {}
     this.locateRetryTask = null;
@@ -1516,6 +1550,8 @@ export default class AgentChat extends View {
     this.blockedCard = null;
     this.slashOutputs = [];
     this.activeQuickMenu = null;
+    this.resetModelMenuState();
+    this.modelTriggerAnchor = null;
     this.modelFilterQuery = "";
     this.recentSessions = [];
     this.rowEnterTimes = new Map();
@@ -2992,6 +3028,8 @@ export default class AgentChat extends View {
     const sendDraftKey = buildChatDraftKey(activeTab?.id, agent.address);
     const savedAttachments = [...this.attachedFiles];
     this.activeQuickMenu = null;
+    this.resetModelMenuState();
+    this.modelTriggerAnchor = null;
 
     if (shouldQueueComposerMessage({ agentStatus: agent.status, isSending: this.sending, isSlash: false })) {
       if (sendDraftKey) {
@@ -5142,6 +5180,8 @@ export default class AgentChat extends View {
     const { agent } = this.resolveCurrentContext();
     if (!agent?.address || !commandText) return;
     this.activeQuickMenu = null;
+    this.resetModelMenuState();
+    this.modelTriggerAnchor = null;
     cx.notify();
     try {
       await hc(["send", "--force", "--json", agent.address, commandText]);
@@ -5617,6 +5657,8 @@ export default class AgentChat extends View {
       else this.selectedEffortByChat.set(chatKey, effortId);
     }
     this.activeQuickMenu = null;
+    this.resetModelMenuState();
+    this.modelTriggerAnchor = null;
     cx?.notify?.();
     const cmd = buildEffortSwitchCommand(providerKind, effortId, variantModelId);
     if (cmd) {
@@ -5643,6 +5685,8 @@ export default class AgentChat extends View {
       this.selectedModeByChat.set(chatKey, modeId || "manual");
     }
     this.activeQuickMenu = null;
+    this.resetModelMenuState();
+    this.modelTriggerAnchor = null;
     cx?.notify?.();
     const cmd = buildModeSwitchCommand(providerKind, modeId);
     if (cmd) {
@@ -5692,6 +5736,8 @@ export default class AgentChat extends View {
     }
 
     this.activeQuickMenu = null;
+    this.resetModelMenuState();
+    this.modelTriggerAnchor = null;
     this.modelFilterQuery = "";
     try { this.modelFilterInput?.set_value?.(""); } catch {}
     cx.notify();
@@ -5921,10 +5967,54 @@ export default class AgentChat extends View {
     }
   }
 
+  cancelModelSubmenuCloseTask() {
+    try { this.modelSubmenuCloseTask?.cancel?.(); } catch {}
+    this.modelSubmenuCloseTask = null;
+  }
+
+  resetModelMenuState() {
+    this.cancelModelSubmenuCloseTask();
+    this.modelSubmenu = null;
+    this.modelHoveredRow = null;
+    this.modelSubmenuHovered = false;
+    this.modelFilterFocused = false;
+  }
+
+  openModelSubmenu(key, cx) {
+    this.cancelModelSubmenuCloseTask();
+    if (this.modelSubmenu !== key) {
+      this.modelSubmenu = key;
+      cx?.notify?.();
+    }
+  }
+
+  scheduleModelSubmenuClose(cx) {
+    this.cancelModelSubmenuCloseTask();
+    if (!cx?.timer?.after) return;
+    this.modelSubmenuCloseTask = cx.timer.after(MODEL_SUBMENU_CLOSE_DELAY_MS, (timerCx) => {
+      this.modelSubmenuCloseTask = null;
+      if (this.closed) return;
+      if (
+        shouldCloseModelSubmenu({
+          activeQuickMenu: this.activeQuickMenu,
+          modelSubmenu: this.modelSubmenu,
+          hoveredRow: this.modelHoveredRow,
+          submenuHovered: this.modelSubmenuHovered,
+          filterFocused: this.modelFilterFocused,
+        })
+      ) {
+        this.modelSubmenu = null;
+        timerCx?.notify?.();
+      }
+    });
+  }
+
   closeQuickMenu(cx) {
     if (!this.activeQuickMenu) return;
     const prev = this.activeQuickMenu;
     this.activeQuickMenu = null;
+    this.resetModelMenuState();
+    this.modelTriggerAnchor = null;
     if (prev === "model") {
       this.modelFilterQuery = "";
       try { this.modelFilterInput?.set_value?.(""); } catch {}
@@ -5936,6 +6026,8 @@ export default class AgentChat extends View {
     if (menuName !== "model" && menuName !== "usage" && menuName !== "context" && menuName !== "send-actions") return;
     if (this.activeQuickMenu === menuName) {
       this.activeQuickMenu = null;
+      this.resetModelMenuState();
+      this.modelTriggerAnchor = null;
       if (menuName === "model") {
         this.modelFilterQuery = "";
         try { this.modelFilterInput?.set_value?.(""); } catch {}
@@ -5945,12 +6037,22 @@ export default class AgentChat extends View {
     }
     this.activeQuickMenu = menuName;
     this.slashOpen = false;
+    this.resetModelMenuState();
     if (menuName === "send-actions" || menuName === "context") {
+      this.modelTriggerAnchor = null;
       cx.notify();
       return;
     }
     if (menuName === "model") {
-      this.modelSubmenu = "model";
+      const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
+      this.modelTriggerAnchor = resolveModelTriggerAnchor({
+        triggerBounds: this.modelTriggerBounds,
+        rootBounds: this.composerShellBounds || this.rootBounds,
+        rootWidth: this.rootWidth,
+        contentWidth: this.contentWidth,
+        pad: this.columnPad(),
+        zoom,
+      });
       this.modelFilterQuery = "";
       try { this.modelFilterInput?.set_value?.(""); } catch {}
       cx.notify();
@@ -5966,10 +6068,487 @@ export default class AgentChat extends View {
       }
       return;
     }
+    this.modelTriggerAnchor = null;
     cx.notify();
     if (agent) {
       cx.spawn((sCx) => this.loadAccountQuota(agent, sCx, { force: false, allowTerminalProbe: true }));
     }
+  }
+
+  renderModelPopoverParts(agent, t, mono, cx) {
+    const p = resolveEditorialPalette(t);
+    const fonts = resolveEditorialFonts(settings?.());
+    const { activeTab, pane, space } = this.resolveCurrentContext();
+    const { catalogModels, defaultModel, activeState, cwd, machine } = this.getActiveModelInfo(agent, pane, space);
+    const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
+    const families = groupModelsByFamily(catalogModels, {
+      activeModelId: activeState.id,
+      defaultModelId: defaultModel,
+    });
+    const activeFamily = families.find((f) => f.isActive) || families.find((f) => f.isDefault) || families[0] || null;
+    const splitActive = splitModelAndEffort(activeState.displayLabel, activeState.id);
+    const chosenEffort = (chatKey && this.selectedEffortByChat.get(chatKey)) || "";
+    const effectiveEffort = chosenEffort || splitActive.effort || activeFamily?.defaultEffort || "default";
+    const effortSummary = effectiveEffort && effectiveEffort !== "default"
+      ? (chosenEffort ? formatEffortLabel(chosenEffort) : `Default · ${formatEffortLabel(effectiveEffort)}`)
+      : "Default";
+    const currentModeId = (chatKey && this.selectedModeByChat.get(chatKey)) || "manual";
+    const currentMode = getModeOption(currentModeId);
+    const mcpList = this.getCachedMcpServers(agent, cwd, machine);
+    const mcpEnabledCount = mcpList.filter((s) => s.enabled).length;
+    const mcpSummary = mcpList.length > 0 ? `${mcpEnabledCount} of ${mcpList.length} enabled` : "None";
+    const submenu = this.modelSubmenu || null;
+
+    const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
+    const containerW = this.rootWidth > 0
+      ? this.rootWidth
+      : this.composerShellBounds?.width > 0
+        ? Math.round(this.composerShellBounds.width / zoom)
+        : (this.contentWidth || 760);
+    const modelLayout = computeModelPopoverLayout({
+      anchor: this.modelTriggerAnchor,
+      containerWidth: containerW,
+      pad: this.columnPad(),
+      submenuKey: submenu,
+      mainWidth: MODEL_POPOVER_MAIN_WIDTH,
+      submenuWidths: MODEL_SUBMENU_WIDTHS,
+    });
+
+    const menuRow = (id, key, label, valueText, opts = {}) => {
+      const isActive = submenu === key;
+      return h_flex()
+        .id(id)
+        .w_full()
+        .h(32)
+        .px(10)
+        .gap(10)
+        .items_center()
+        .justify_between()
+        .rounded(RADIUS_SM)
+        .cursor_pointer()
+        .when(isActive, (el) => el.bg(p.hover))
+        .hover((s) => s.bg(p.hover))
+        .on_hover((hovered, hoverCx) => {
+          if (hovered) {
+            this.modelHoveredRow = key;
+            this.openModelSubmenu(key, hoverCx);
+          } else if (this.modelHoveredRow === key) {
+            this.modelHoveredRow = null;
+            if (!this.modelSubmenuHovered) {
+              this.scheduleModelSubmenuClose(hoverCx);
+            }
+          }
+        })
+        .on_click((_e, clickCx) => {
+          this.modelHoveredRow = key;
+          this.openModelSubmenu(key, clickCx);
+        })
+        .child(
+          div()
+            .flex_none()
+            .font_family(fonts.sans)
+            .text_size(12)
+            .font_medium()
+            .text_color(p.inkPrimary)
+            .child(label),
+        )
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .min_w(0)
+            .when(Boolean(opts.icon), (el) => el.child(svg(opts.icon).size(11.5).flex_none().text_color(p.inkSecondary)))
+            .child(
+              div()
+                .min_w(0)
+                .truncate()
+                .font_family(fonts.sans)
+                .text_size(11.5)
+                .text_color(p.inkMuted)
+                .child(valueText),
+            )
+            .child(svg(ICON.chevRight).size(10).flex_none().text_color(p.inkMuted)),
+        );
+    };
+
+    const mainCard = v_flex()
+      .id("agent-chat-model-menu")
+      .w(modelLayout.mainWidth)
+      .p(5)
+      .gap(1)
+      .flex_none()
+      .rounded(RADIUS_MD)
+      .bg(p.popover)
+      .border_1()
+      .border_color(p.lineStrong)
+      .shadow_lg()
+      .child(menuRow("model-nav-model", "model", "Model", splitActive.baseLabel || activeState.displayLabel || "Model"))
+      .child(menuRow("model-nav-effort", "effort", "Effort", effortSummary))
+      .child(menuRow("model-nav-mode", "mode", "Mode", currentMode.label))
+      .child(menuRow("model-nav-mcp", "mcp", "MCP servers", mcpSummary));
+
+    let subCard = null;
+    if (submenu === "model") {
+      const qTokens = String(this.modelFilterQuery || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const filteredFamilies = qTokens.length === 0
+        ? families
+        : families.filter((f) => {
+            const hay = `${f.id} ${f.label} ${f.desc}`.toLowerCase();
+            return qTokens.every((tok) => hay.includes(tok));
+          });
+      const metrics = computeDropdownMetrics({
+        items: filteredFamilies.map((f) => ({ type: "option", label: f.label, height: 34 })),
+        maxHeight: 280,
+        defaultRowHeight: 34,
+        itemGap: 1,
+        padding: 10,
+      });
+      const modelRows = filteredFamilies.length > 0
+        ? filteredFamilies.map((fam) => {
+            const pickTarget = () => {
+              if (fam.variants.length > 0 && chosenEffort) {
+                const matchVar = fam.variants.find((v) => v.effort === chosenEffort);
+                if (matchVar) return { id: matchVar.id, label: `${fam.label} (${matchVar.label})` };
+              }
+              return { id: fam.id, label: fam.label };
+            };
+            return h_flex()
+              .id(`quick-model-${fam.id}`)
+              .w_full()
+              .h(34)
+              .px(8)
+              .gap(8)
+              .flex_none()
+              .items_center()
+              .justify_between()
+              .rounded(RADIUS_SM)
+              .cursor_pointer()
+              .when(fam.isActive, (el) => el.bg(p.recessed))
+              .hover((s) => s.bg(p.hover))
+              .on_click((_e, clickCx) => {
+                clickCx.spawn((sCx) => this.selectModel(pickTarget(), agent, sCx));
+              })
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .min_w(0)
+                  .flex_1()
+                  .child(
+                    div()
+                      .flex_none()
+                      .font_family(fonts.sans)
+                      .text_size(12)
+                      .font_medium()
+                      .text_color(p.inkPrimary)
+                      .child(fam.label),
+                  )
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .font_family(fonts.sans)
+                      .text_size(11)
+                      .text_color(p.inkMuted)
+                      .child(fam.desc || ""),
+                  ),
+              )
+              .when(fam.isActive, (el) =>
+                el.child(
+                  div()
+                    .flex_none()
+                    .font_family(fonts.sans)
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(p.instrumentGreenInk)
+                    .child("✓"),
+                ),
+              );
+          })
+        : [
+            div()
+              .id("quick-model-empty")
+              .h(32)
+              .px(8)
+              .flex()
+              .items_center()
+              .font_family(fonts.sans)
+              .text_size(11.5)
+              .text_color(p.inkMuted)
+              .child(this.loadingModels ? "Loading models…" : "No matching models"),
+          ];
+
+      const listEl = v_flex()
+        .w_full()
+        .p(5)
+        .gap(1)
+        .children(modelRows);
+
+      subCard = v_flex()
+        .id("model-submenu-model")
+        .w(modelLayout.subWidth)
+        .rounded(RADIUS_MD)
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.lineStrong)
+        .shadow_lg()
+        .overflow_hidden()
+        .when(families.length > 5, (el) =>
+          el
+            .child(
+              h_flex()
+                .id("quick-model-filter-bar")
+                .h(34)
+                .px(10)
+                .gap(6)
+                .items_center()
+                .child(svg(ICON.search).size(11.5).flex_none().text_color(p.inkMuted))
+                .child(
+                  Input.new(this.modelFilterInput)
+                    .w_full()
+                    .min_w(0)
+                    .font_family(fonts.sans)
+                    .text_size(12)
+                    .text_color(p.inkPrimary),
+                ),
+            )
+            .child(div().w_full().h(1).bg(p.line)),
+        )
+        .child(
+          metrics.shouldScroll === true
+            ? div()
+                .relative()
+                .w_full()
+                .h(metrics.bodyHeight)
+                .overflow_hidden()
+                .on_scroll_wheel((_e, scx) => scx.stop_propagation())
+                .child(
+                  v_flex()
+                    .id("agent-chat-model-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(this.modelScrollHandle)
+                    .pr(8)
+                    .child(listEl),
+                )
+                .child(
+                  div()
+                    .absolute()
+                    .top(4)
+                    .bottom(4)
+                    .right(2)
+                    .w(6)
+                    .child(Scrollbar.vertical("agent-chat-model-list").absolute().inset_0()),
+                )
+            : listEl,
+        );
+    } else if (submenu === "effort") {
+      const variants = activeFamily?.variants || [];
+      const options = variants.length > 0
+        ? variants.map((v) => ({ id: v.effort, label: v.label, variantId: v.id }))
+        : EFFORT_OPTIONS.map((e) => ({ id: e.id, label: e.label, variantId: "" }));
+      const defaultHint = activeFamily?.defaultEffort
+        ? `${formatEffortLabel(activeFamily.defaultEffort)} for this model`
+        : "Use model default";
+      const isDefaultSelected = !chosenEffort && (!splitActive.effort || splitActive.effort === activeFamily?.defaultEffort);
+      subCard = v_flex()
+        .id("model-submenu-effort")
+        .w(modelLayout.subWidth)
+        .p(5)
+        .gap(1)
+        .rounded(RADIUS_MD)
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.lineStrong)
+        .shadow_lg()
+        .child(
+          h_flex()
+            .id("quick-effort-default")
+            .w_full()
+            .px(8)
+            .py(6)
+            .gap(8)
+            .items_center()
+            .rounded(RADIUS_SM)
+            .cursor_pointer()
+            .when(isDefaultSelected, (el) => el.bg(p.recessed))
+            .hover((s) => s.bg(p.hover))
+            .on_click((_e, clickCx) => {
+              clickCx.spawn((sCx) => this.selectEffort("default", "", agent, sCx));
+            })
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(1)
+                .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child("Default"))
+                .child(div().font_family(fonts.sans).text_size(10.5).text_color(p.inkMuted).truncate().child(defaultHint)),
+            )
+            .when(isDefaultSelected, (el) =>
+              el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
+            ),
+        )
+        .child(div().w_full().h(1).my(3).bg(p.line))
+        .children(
+          options.map((opt) => {
+            const isSel = chosenEffort
+              ? chosenEffort === opt.id
+              : (variants.length > 0 && splitActive.effort === opt.id && !isDefaultSelected);
+            return h_flex()
+              .id(`quick-effort-${opt.id}`)
+              .w_full()
+              .h(30)
+              .px(8)
+              .gap(8)
+              .items_center()
+              .justify_between()
+              .rounded(RADIUS_SM)
+              .cursor_pointer()
+              .when(isSel, (el) => el.bg(p.recessed))
+              .hover((s) => s.bg(p.hover))
+              .on_click((_e, clickCx) => {
+                clickCx.spawn((sCx) => this.selectEffort(opt.id, opt.variantId, agent, sCx));
+              })
+              .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child(opt.label))
+              .when(isSel, (el) =>
+                el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
+              );
+          }),
+        );
+    } else if (submenu === "mode") {
+      subCard = v_flex()
+        .id("model-submenu-mode")
+        .w(modelLayout.subWidth)
+        .p(5)
+        .gap(1)
+        .rounded(RADIUS_MD)
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.lineStrong)
+        .shadow_lg()
+        .children(
+          MODE_OPTIONS.map((m) => {
+            const isSel = currentModeId === m.id;
+            return h_flex()
+              .id(`quick-mode-${m.id}`)
+              .w_full()
+              .px(8)
+              .py(6)
+              .gap(8)
+              .items_center()
+              .justify_between()
+              .rounded(RADIUS_SM)
+              .cursor_pointer()
+              .when(isSel, (el) => el.bg(p.recessed))
+              .hover((s) => s.bg(p.hover))
+              .on_click((_e, clickCx) => {
+                clickCx.spawn((sCx) => this.selectMode(m.id, agent, sCx));
+              })
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(1)
+                  .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child(m.label))
+                  .child(div().font_family(fonts.sans).text_size(10.5).text_color(p.inkMuted).truncate().child(m.desc)),
+              )
+              .when(isSel, (el) =>
+                el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
+              );
+          }),
+        );
+    } else if (submenu === "mcp") {
+      subCard = v_flex()
+        .id("model-submenu-mcp")
+        .w(modelLayout.subWidth)
+        .rounded(RADIUS_MD)
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.lineStrong)
+        .shadow_lg()
+        .overflow_hidden()
+        .child(
+          v_flex()
+            .w_full()
+            .p(5)
+            .gap(1)
+            .when(mcpList.length === 0, (el) =>
+              el.child(
+                div()
+                  .h(32)
+                  .px(8)
+                  .flex()
+                  .items_center()
+                  .font_family(fonts.sans)
+                  .text_size(11.5)
+                  .text_color(p.inkMuted)
+                  .child(this.loadingMcp ? "Loading MCP servers…" : "No MCP servers found"),
+              ),
+            )
+            .children(
+              mcpList.map((srv) =>
+                h_flex()
+                  .id(`quick-mcp-${srv.name}`)
+                  .w_full()
+                  .h(30)
+                  .px(8)
+                  .gap(8)
+                  .items_center()
+                  .rounded(RADIUS_SM)
+                  .tooltip(srv.source)
+                  .child(
+                    div()
+                      .w(12)
+                      .flex_none()
+                      .font_family(fonts.sans)
+                      .text_size(11)
+                      .text_color(srv.enabled ? p.instrumentGreenInk : p.inkMuted)
+                      .child(srv.enabled ? "✓" : "–"),
+                  )
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .truncate()
+                      .font_family(fonts.sans)
+                      .text_size(12)
+                      .text_color(srv.enabled ? p.inkPrimary : p.inkMuted)
+                      .child(srv.name),
+                  ),
+              ),
+            ),
+        )
+        .child(div().w_full().h(1).bg(p.line))
+        .child(
+          div()
+            .p(5)
+            .child(
+              h_flex()
+                .id("quick-mcp-refresh")
+                .w_full()
+                .h(30)
+                .px(8)
+                .gap(8)
+                .items_center()
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .text_color(p.inkSecondary)
+                .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
+                .on_click((_e, clickCx) => {
+                  clickCx.spawn((sCx) => this.loadMcpServers(agent, cwd, sCx, { force: true, machine }));
+                })
+                .child(
+                  this.loadingMcp
+                    ? svg(ICON.spinner).size(12).flex_none().text_color(p.signalRed).spin(900)
+                    : svg(ICON.refresh).size(12).flex_none(),
+                )
+                .child(div().font_family(fonts.sans).text_size(12).font_medium().child("Refresh servers")),
+            ),
+        );
+    }
+
+    return { layout: modelLayout, mainCard, subCard };
   }
 
   renderQuickActionPopover(agent, t, mono, cx) {
@@ -6003,460 +6582,6 @@ export default class AgentChat extends View {
               .child(extraEl)
           )
         );
-
-    if (menu === "model") {
-      const { activeTab, pane, space } = this.resolveCurrentContext();
-      const { catalogModels, defaultModel, activeState, cwd, machine } = this.getActiveModelInfo(agent, pane, space);
-      const providerKind = detectModelProviderKind(agent);
-      const chatKey = buildChatDraftKey(activeTab?.id, agent?.address);
-      const families = groupModelsByFamily(catalogModels, {
-        activeModelId: activeState.id,
-        defaultModelId: defaultModel,
-      });
-      const activeFamily = families.find((f) => f.isActive) || families.find((f) => f.isDefault) || families[0] || null;
-      const splitActive = splitModelAndEffort(activeState.displayLabel, activeState.id);
-      const chosenEffort = (chatKey && this.selectedEffortByChat.get(chatKey)) || "";
-      const effectiveEffort = chosenEffort || splitActive.effort || activeFamily?.defaultEffort || "default";
-      const effortSummary = effectiveEffort && effectiveEffort !== "default"
-        ? (chosenEffort ? formatEffortLabel(chosenEffort) : `Default · ${formatEffortLabel(effectiveEffort)}`)
-        : "Default";
-      const currentModeId = (chatKey && this.selectedModeByChat.get(chatKey)) || "manual";
-      const currentMode = getModeOption(currentModeId);
-      const mcpList = this.getCachedMcpServers(agent, cwd, machine);
-      const mcpEnabledCount = mcpList.filter((s) => s.enabled).length;
-      const mcpSummary = mcpList.length > 0 ? `${mcpEnabledCount} of ${mcpList.length} enabled` : "None";
-      const submenu = this.modelSubmenu || "model";
-
-      const menuRow = (id, key, label, valueText, opts = {}) => {
-        const isActive = submenu === key;
-        return h_flex()
-          .id(id)
-          .w_full()
-          .h(32)
-          .px(10)
-          .gap(10)
-          .items_center()
-          .justify_between()
-          .rounded(RADIUS_SM)
-          .cursor_pointer()
-          .when(isActive, (el) => el.bg(p.hover))
-          .hover((s) => s.bg(p.hover))
-          .on_click((_e, clickCx) => {
-            this.modelSubmenu = key;
-            clickCx.notify();
-          })
-          .child(
-            div()
-              .flex_none()
-              .font_family(fonts.sans)
-              .text_size(12)
-              .font_medium()
-              .text_color(p.inkPrimary)
-              .child(label),
-          )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .min_w(0)
-              .when(Boolean(opts.icon), (el) => el.child(svg(opts.icon).size(11.5).flex_none().text_color(p.inkSecondary)))
-              .child(
-                div()
-                  .min_w(0)
-                  .truncate()
-                  .font_family(fonts.sans)
-                  .text_size(11.5)
-                  .text_color(p.inkMuted)
-                  .child(valueText),
-              )
-              .child(svg(ICON.chevRight).size(10).flex_none().text_color(p.inkMuted)),
-          );
-      };
-
-      const mainCard = v_flex()
-        .id("agent-chat-model-menu")
-        .w(248)
-        .p(5)
-        .gap(1)
-        .flex_none()
-        .rounded(RADIUS_MD)
-        .bg(p.popover)
-        .border_1()
-        .border_color(p.lineStrong)
-        .shadow_lg()
-        .child(menuRow("model-nav-model", "model", "Model", splitActive.baseLabel || activeState.displayLabel || "Model"))
-        .child(menuRow("model-nav-effort", "effort", "Effort", effortSummary))
-        .child(menuRow("model-nav-mode", "mode", "Mode", currentMode.label))
-        .child(menuRow("model-nav-mcp", "mcp", "MCP servers", mcpSummary));
-
-      let subCard = null;
-      if (submenu === "model") {
-        const qTokens = String(this.modelFilterQuery || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-        const filteredFamilies = qTokens.length === 0
-          ? families
-          : families.filter((f) => {
-              const hay = `${f.id} ${f.label} ${f.desc}`.toLowerCase();
-              return qTokens.every((tok) => hay.includes(tok));
-            });
-        const metrics = computeDropdownMetrics({
-          items: filteredFamilies.map((f) => ({ type: "option", label: f.label, height: 34 })),
-          maxHeight: 280,
-          defaultRowHeight: 34,
-          itemGap: 1,
-          padding: 10,
-        });
-        const modelRows = filteredFamilies.length > 0
-          ? filteredFamilies.map((fam) => {
-              const pickTarget = () => {
-                if (fam.variants.length > 0 && chosenEffort) {
-                  const matchVar = fam.variants.find((v) => v.effort === chosenEffort);
-                  if (matchVar) return { id: matchVar.id, label: `${fam.label} (${matchVar.label})` };
-                }
-                return { id: fam.id, label: fam.label };
-              };
-              return h_flex()
-                .id(`quick-model-${fam.id}`)
-                .w_full()
-                .h(34)
-                .px(8)
-                .gap(8)
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .rounded(RADIUS_SM)
-                .cursor_pointer()
-                .when(fam.isActive, (el) => el.bg(p.recessed))
-                .hover((s) => s.bg(p.hover))
-                .on_click((_e, clickCx) => {
-                  clickCx.spawn((sCx) => this.selectModel(pickTarget(), agent, sCx));
-                })
-                .child(
-                  h_flex()
-                    .gap(8)
-                    .items_center()
-                    .min_w(0)
-                    .flex_1()
-                    .child(
-                      div()
-                        .flex_none()
-                        .font_family(fonts.sans)
-                        .text_size(12)
-                        .font_medium()
-                        .text_color(p.inkPrimary)
-                        .child(fam.label),
-                    )
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .truncate()
-                        .font_family(fonts.sans)
-                        .text_size(11)
-                        .text_color(p.inkMuted)
-                        .child(fam.desc || ""),
-                    ),
-                )
-                .when(fam.isActive, (el) =>
-                  el.child(
-                    div()
-                      .flex_none()
-                      .font_family(fonts.sans)
-                      .text_size(11)
-                      .font_medium()
-                      .text_color(p.instrumentGreenInk)
-                      .child("✓"),
-                  ),
-                );
-            })
-          : [
-              div()
-                .id("quick-model-empty")
-                .h(32)
-                .px(8)
-                .flex()
-                .items_center()
-                .font_family(fonts.sans)
-                .text_size(11.5)
-                .text_color(p.inkMuted)
-                .child(this.loadingModels ? "Loading models…" : "No matching models"),
-            ];
-
-        const listEl = v_flex()
-          .w_full()
-          .p(5)
-          .gap(1)
-          .children(modelRows);
-
-        subCard = v_flex()
-          .id("model-submenu-model")
-          .w(320)
-          .rounded(RADIUS_MD)
-          .bg(p.popover)
-          .border_1()
-          .border_color(p.lineStrong)
-          .shadow_lg()
-          .overflow_hidden()
-          .when(families.length > 5, (el) =>
-            el
-              .child(
-                h_flex()
-                  .id("quick-model-filter-bar")
-                  .h(34)
-                  .px(10)
-                  .gap(6)
-                  .items_center()
-                  .child(svg(ICON.search).size(11.5).flex_none().text_color(p.inkMuted))
-                  .child(
-                    Input.new(this.modelFilterInput)
-                      .w_full()
-                      .min_w(0)
-                      .font_family(fonts.sans)
-                      .text_size(12)
-                      .text_color(p.inkPrimary),
-                  ),
-              )
-              .child(div().w_full().h(1).bg(p.line)),
-          )
-          .child(
-            metrics.shouldScroll === true
-              ? div()
-                  .relative()
-                  .w_full()
-                  .h(metrics.bodyHeight)
-                  .overflow_hidden()
-                  .on_scroll_wheel((_e, scx) => scx.stop_propagation())
-                  .child(
-                    v_flex()
-                      .id("agent-chat-model-list")
-                      .size_full()
-                      .overflow_y_scroll()
-                      .track_scroll(this.modelScrollHandle)
-                      .pr(8)
-                      .child(listEl),
-                  )
-                  .child(
-                    div()
-                      .absolute()
-                      .top(4)
-                      .bottom(4)
-                      .right(2)
-                      .w(6)
-                      .child(Scrollbar.vertical("agent-chat-model-list").absolute().inset_0()),
-                  )
-              : listEl,
-          );
-      } else if (submenu === "effort") {
-        const variants = activeFamily?.variants || [];
-        const options = variants.length > 0
-          ? variants.map((v) => ({ id: v.effort, label: v.label, variantId: v.id }))
-          : EFFORT_OPTIONS.map((e) => ({ id: e.id, label: e.label, variantId: "" }));
-        const defaultHint = activeFamily?.defaultEffort
-          ? `${formatEffortLabel(activeFamily.defaultEffort)} for this model`
-          : "Use model default";
-        const isDefaultSelected = !chosenEffort && (!splitActive.effort || splitActive.effort === activeFamily?.defaultEffort);
-        subCard = v_flex()
-          .id("model-submenu-effort")
-          .w(216)
-          .p(5)
-          .gap(1)
-          .rounded(RADIUS_MD)
-          .bg(p.popover)
-          .border_1()
-          .border_color(p.lineStrong)
-          .shadow_lg()
-          .child(
-            h_flex()
-              .id("quick-effort-default")
-              .w_full()
-              .px(8)
-              .py(6)
-              .gap(8)
-              .items_center()
-              .rounded(RADIUS_SM)
-              .cursor_pointer()
-              .when(isDefaultSelected, (el) => el.bg(p.recessed))
-              .hover((s) => s.bg(p.hover))
-              .on_click((_e, clickCx) => {
-                clickCx.spawn((sCx) => this.selectEffort("default", "", agent, sCx));
-              })
-              .child(
-                v_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(1)
-                  .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child("Default"))
-                  .child(div().font_family(fonts.sans).text_size(10.5).text_color(p.inkMuted).truncate().child(defaultHint)),
-              )
-              .when(isDefaultSelected, (el) =>
-                el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
-              ),
-          )
-          .child(div().w_full().h(1).my(3).bg(p.line))
-          .children(
-            options.map((opt) => {
-              const isSel = chosenEffort
-                ? chosenEffort === opt.id
-                : (variants.length > 0 && splitActive.effort === opt.id && !isDefaultSelected);
-              return h_flex()
-                .id(`quick-effort-${opt.id}`)
-                .w_full()
-                .h(30)
-                .px(8)
-                .gap(8)
-                .items_center()
-                .justify_between()
-                .rounded(RADIUS_SM)
-                .cursor_pointer()
-                .when(isSel, (el) => el.bg(p.recessed))
-                .hover((s) => s.bg(p.hover))
-                .on_click((_e, clickCx) => {
-                  clickCx.spawn((sCx) => this.selectEffort(opt.id, opt.variantId, agent, sCx));
-                })
-                .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child(opt.label))
-                .when(isSel, (el) =>
-                  el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
-                );
-            }),
-          );
-      } else if (submenu === "mode") {
-        subCard = v_flex()
-          .id("model-submenu-mode")
-          .w(256)
-          .p(5)
-          .gap(1)
-          .rounded(RADIUS_MD)
-          .bg(p.popover)
-          .border_1()
-          .border_color(p.lineStrong)
-          .shadow_lg()
-          .children(
-            MODE_OPTIONS.map((m) => {
-              const isSel = currentModeId === m.id;
-              return h_flex()
-                .id(`quick-mode-${m.id}`)
-                .w_full()
-                .px(8)
-                .py(6)
-                .gap(8)
-                .items_center()
-                .justify_between()
-                .rounded(RADIUS_SM)
-                .cursor_pointer()
-                .when(isSel, (el) => el.bg(p.recessed))
-                .hover((s) => s.bg(p.hover))
-                .on_click((_e, clickCx) => {
-                  clickCx.spawn((sCx) => this.selectMode(m.id, agent, sCx));
-                })
-                .child(
-                  v_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(1)
-                    .child(div().font_family(fonts.sans).text_size(12).font_medium().text_color(p.inkPrimary).child(m.label))
-                    .child(div().font_family(fonts.sans).text_size(10.5).text_color(p.inkMuted).truncate().child(m.desc)),
-                )
-                .when(isSel, (el) =>
-                  el.child(div().font_family(fonts.sans).text_size(11).text_color(p.instrumentGreenInk).child("✓")),
-                );
-            }),
-          );
-      } else if (submenu === "mcp") {
-        subCard = v_flex()
-          .id("model-submenu-mcp")
-          .w(248)
-          .rounded(RADIUS_MD)
-          .bg(p.popover)
-          .border_1()
-          .border_color(p.lineStrong)
-          .shadow_lg()
-          .overflow_hidden()
-          .child(
-            v_flex()
-              .w_full()
-              .p(5)
-              .gap(1)
-              .when(mcpList.length === 0, (el) =>
-                el.child(
-                  div()
-                    .h(32)
-                    .px(8)
-                    .flex()
-                    .items_center()
-                    .font_family(fonts.sans)
-                    .text_size(11.5)
-                    .text_color(p.inkMuted)
-                    .child(this.loadingMcp ? "Loading MCP servers…" : "No MCP servers found"),
-                ),
-              )
-              .children(
-                mcpList.map((srv) =>
-                  h_flex()
-                    .id(`quick-mcp-${srv.name}`)
-                    .w_full()
-                    .h(30)
-                    .px(8)
-                    .gap(8)
-                    .items_center()
-                    .rounded(RADIUS_SM)
-                    .tooltip(srv.source)
-                    .child(
-                      div()
-                        .w(12)
-                        .flex_none()
-                        .font_family(fonts.sans)
-                        .text_size(11)
-                        .text_color(srv.enabled ? p.instrumentGreenInk : p.inkMuted)
-                        .child(srv.enabled ? "✓" : "–"),
-                    )
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .truncate()
-                        .font_family(fonts.sans)
-                        .text_size(12)
-                        .text_color(srv.enabled ? p.inkPrimary : p.inkMuted)
-                        .child(srv.name),
-                    ),
-                ),
-              ),
-          )
-          .child(div().w_full().h(1).bg(p.line))
-          .child(
-            div()
-              .p(5)
-              .child(
-                h_flex()
-                  .id("quick-mcp-refresh")
-                  .w_full()
-                  .h(30)
-                  .px(8)
-                  .gap(8)
-                  .items_center()
-                  .rounded(RADIUS_SM)
-                  .cursor_pointer()
-                  .text_color(p.inkSecondary)
-                  .hover((s) => s.bg(p.hover).text_color(p.inkPrimary))
-                  .on_click((_e, clickCx) => {
-                    clickCx.spawn((sCx) => this.loadMcpServers(agent, cwd, sCx, { force: true, machine }));
-                  })
-                  .child(
-                    this.loadingMcp
-                      ? svg(ICON.spinner).size(12).flex_none().text_color(p.signalRed).spin(900)
-                      : svg(ICON.refresh).size(12).flex_none(),
-                  )
-                  .child(div().font_family(fonts.sans).text_size(12).font_medium().child("Refresh servers")),
-              ),
-          );
-      }
-
-      return h_flex()
-        .id("agent-quick-model-layout")
-        .gap(6)
-        .items_end()
-        .child(mainCard)
-        .when(Boolean(subCard), (el) => el.child(subCard));
-    }
 
     if (menu === "usage") {
       const { space } = this.resolveCurrentContext();
@@ -7013,6 +7138,8 @@ export default class AgentChat extends View {
                 .hover((st) => st.bg(p.hover).text_color(p.inkPrimary))
                 .on_click((_e, clickCx) => {
                   this.activeQuickMenu = null;
+                  this.resetModelMenuState();
+                  this.modelTriggerAnchor = null;
                   clickCx.notify();
                   openOverlay({
                     mod: "goddard-modals",
@@ -7314,6 +7441,12 @@ export default class AgentChat extends View {
       .flex_none()
       .bg(p.surface)
       .font_family(bodyFont)
+      .on_mouse_move((e) => {
+        if (e?.bounds) this.composerShellBounds = e.bounds;
+      })
+      .on_mouse_down("left", (e) => {
+        if (e?.bounds) this.composerShellBounds = e.bounds;
+      })
       .on_size_change((size, sCx) => {
         const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
         const nextH = Math.round((size?.height || 108) / zoom);
@@ -7420,6 +7553,8 @@ export default class AgentChat extends View {
                     if (e.key === "escape" && (this.slashOpen || this.activeQuickMenu)) {
                       this.slashOpen = false;
                       this.activeQuickMenu = null;
+                      this.resetModelMenuState();
+                      this.modelTriggerAnchor = null;
                       cx.notify();
                     }
                   })
@@ -7496,6 +7631,9 @@ export default class AgentChat extends View {
                           .bg(modelOpen ? p.recessed : p.surface)
                           .cursor_pointer()
                           .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
+                          .on_mouse_down("left", (e) => {
+                            if (e?.bounds) this.modelTriggerBounds = e.bounds;
+                          })
                           .on_click((_e, clickCx) => this.toggleQuickMenu("model", agent, clickCx))
                           .child(renderProviderIcon(agent, terminal, providerKind, 13, p.inkSecondary))
                           .child(
@@ -7829,7 +7967,10 @@ export default class AgentChat extends View {
       const latestLinksEl = !blockedCardEl ? this.renderLatestLinksBar(t) : null;
       const queuedCardEl = this.renderQueuedMessagesCard(activeTab, agent, t, cx);
       const slashPopover = this.slashOpen ? this.renderSlashPopover(agent, t, mono, cx) : null;
-      const quickPopover = this.activeQuickMenu ? this.renderQuickActionPopover(agent, t, mono, cx) : null;
+      const modelPopover = this.activeQuickMenu === "model" ? this.renderModelPopoverParts(agent, t, mono, cx) : null;
+      const quickPopover = this.activeQuickMenu && this.activeQuickMenu !== "model"
+        ? this.renderQuickActionPopover(agent, t, mono, cx)
+        : null;
       const floatingBottom = Math.max(56, (this.composerShellHeight || 108) - 2);
       const quickPopoverAlign = this.activeQuickMenu === "resume" ? "left" : "right";
 
@@ -7839,6 +7980,9 @@ export default class AgentChat extends View {
         .size_full()
         .min_w(0)
         .bg(p.surface)
+        .on_mouse_down("left", (e) => {
+          if (e?.bounds) this.rootBounds = e.bounds;
+        })
         .on_size_change((size) => {
           const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
           const w = Math.round((size?.width || 0) / zoom);
@@ -8216,7 +8360,7 @@ export default class AgentChat extends View {
               .child(slashPopover),
           ),
         )
-        .when(Boolean(quickPopover), (el) =>
+        .when(Boolean(modelPopover || quickPopover), (el) =>
           el.child(
             div()
               .id("agent-chat-popover-backdrop")
@@ -8228,17 +8372,56 @@ export default class AgentChat extends View {
                 clickCx.stop_propagation();
                 this.closeQuickMenu(clickCx);
               })
-              .child(
-                div()
-                  .id("agent-chat-popover-anchor")
-                  .absolute()
-                  .bottom(floatingBottom)
-                  .when(quickPopoverAlign === "right", (a) => a.right(pad))
-                  .when(quickPopoverAlign !== "right", (a) => a.left(pad))
-                  .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
-                  .on_scroll_wheel((_e, sCx) => sCx.stop_propagation())
-                  .on_click((_e, cCx) => cCx.stop_propagation())
-                  .child(quickPopover),
+              .when(Boolean(modelPopover), (bd) =>
+                bd
+                  .child(
+                    div()
+                      .id("agent-chat-popover-anchor")
+                      .absolute()
+                      .bottom(floatingBottom)
+                      .left(modelPopover.layout.mainLeft)
+                      .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                      .on_scroll_wheel((_e, sCx) => sCx.stop_propagation())
+                      .on_click((_e, cCx) => cCx.stop_propagation())
+                      .child(modelPopover.mainCard),
+                  )
+                  .when(Boolean(modelPopover.subCard), (wrap) =>
+                    wrap.child(
+                      div()
+                        .id("agent-chat-model-submenu-wrap")
+                        .absolute()
+                        .bottom(floatingBottom)
+                        .left(modelPopover.layout.subWrapLeft)
+                        .when(modelPopover.layout.subWrapPadLeft > 0, (w) => w.pl(modelPopover.layout.subWrapPadLeft))
+                        .when(modelPopover.layout.subWrapPadRight > 0, (w) => w.pr(modelPopover.layout.subWrapPadRight))
+                        .on_hover((hovered, hoverCx) => {
+                          this.modelSubmenuHovered = Boolean(hovered);
+                          if (hovered) {
+                            this.cancelModelSubmenuCloseTask();
+                          } else if (!this.modelHoveredRow) {
+                            this.scheduleModelSubmenuClose(hoverCx);
+                          }
+                        })
+                        .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                        .on_scroll_wheel((_e, sCx) => sCx.stop_propagation())
+                        .on_click((_e, cCx) => cCx.stop_propagation())
+                        .child(modelPopover.subCard),
+                    ),
+                  ),
+              )
+              .when(!modelPopover && Boolean(quickPopover), (bd) =>
+                bd.child(
+                  div()
+                    .id("agent-chat-popover-anchor")
+                    .absolute()
+                    .bottom(floatingBottom)
+                    .when(quickPopoverAlign === "right", (a) => a.right(pad))
+                    .when(quickPopoverAlign !== "right", (a) => a.left(pad))
+                    .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                    .on_scroll_wheel((_e, sCx) => sCx.stop_propagation())
+                    .on_click((_e, cCx) => cCx.stop_propagation())
+                    .child(quickPopover),
+                ),
               ),
           ),
         );

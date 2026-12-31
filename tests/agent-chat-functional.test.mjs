@@ -205,13 +205,14 @@ moduleApi.registerHooks({
                 if (prop === "bg" || prop === "border_color" || prop === "text_color") {
                   return (c) => { assertGpuiColor(prop, c); target._styles[prop] = c; return proxy; };
                 }
-                if (prop === "pl" || prop === "pr" || prop === "px" || prop === "max_w") {
+                if (prop === "pl" || prop === "pr" || prop === "px" || prop === "max_w" || prop === "left" || prop === "right" || prop === "bottom" || prop === "w") {
                   return (v) => { target._styles[prop] = v; return proxy; };
                 }
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
                 if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
                 if (prop === "on_scroll_wheel") return (fn) => { target._handlers.scroll_wheel = fn; return proxy; };
                 if (prop === "on_mouse_down") return (_btn, fn) => { target._handlers.mouse_down = fn; return proxy; };
+                if (prop === "on_mouse_move") return (fn) => { target._handlers.mouse_move = fn; return proxy; };
                 if (prop === "mode") return (v) => { target._mode = v; return proxy; };
                 if (prop === "spin") return (ms) => { target._spin = ms; return proxy; };
                 return () => proxy;
@@ -948,9 +949,14 @@ describe("AgentChat end-to-end functional flows", () => {
       const pillText = collectText(findElById(tree2, "agent-quick-model")).join("");
       assert.equal(pillText, "Opus 5.5");
 
-      // 2. Open model selector -> displays all 13 models inside the cascading Model submenu
+      // 2. Open model selector -> shows only primary menu initially, then hover Model row for 13 models
       findElById(tree2, "agent-quick-model")._handlers.click({}, cx);
       await cx.flush();
+      const initialPopoverTree = view.render(cx);
+      assert.ok(findElById(initialPopoverTree, "agent-chat-model-menu"));
+      assert.equal(findElById(initialPopoverTree, "model-submenu-model"), null);
+
+      findElById(initialPopoverTree, "model-nav-model")._handlers.hover(true, cx);
       const popoverTree = view.render(cx);
       const modelRows = collectByPrefix(popoverTree, "quick-model-").filter(
         (el) => !el._id.startsWith("quick-model-sec-") && el._id !== "quick-model-filter-bar" && el._id !== "quick-model-empty",
@@ -1118,9 +1124,12 @@ describe("AgentChat end-to-end functional flows", () => {
       const t1 = view.render(cx);
       assert.equal(collectText(findElById(t1, "agent-quick-model")).join(""), "Opus 5.5");
 
-      // User clicks Sonnet 5.5 before interacting
+      // User clicks Sonnet 5.5 before interacting (hover Model row to open secondary submenu)
       findElById(t1, "agent-quick-model")._handlers.click({}, cx);
       await cx.flush();
+      const initialPop = view.render(cx);
+      assert.equal(findElById(initialPop, "model-submenu-model"), null);
+      findElById(initialPop, "model-nav-model")._handlers.hover(true, cx);
       const pop = view.render(cx);
       findElById(pop, "quick-model-claude-sonnet-5-5")._handlers.click({}, cx);
       await cx.flush();
@@ -3823,5 +3832,116 @@ describe("AgentChat end-to-end functional flows", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("opens model selector directly above the trigger button with hover-only secondary submenus and close delay", async () => {
+    const findElById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const c of node._children || []) {
+        const hit = findElById(c, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    setWorld({
+      activeTabId: "tb-a",
+      mainStackActive: "main-chat",
+      agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "idle" }],
+    });
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.rootWidth = 1000;
+    view.contentWidth = 1000;
+    const tree0 = view.render(cx);
+    await cx.flush();
+
+    const shell = findElById(tree0, "agent-chat-composer-shell");
+    const trigger = findElById(tree0, "agent-quick-model");
+    assert.ok(shell && trigger);
+
+    // Simulate pointer bounds captured before click
+    shell._handlers.mouse_move({ bounds: { x: 100, y: 600, width: 1000, height: 108 } }, cx);
+    trigger._handlers.mouse_down({ bounds: { x: 620, y: 670, width: 150, height: 24 } }, cx);
+    trigger._handlers.click({}, cx);
+    await cx.flush();
+
+    // 1. Only primary menu opens, anchored directly above trigger left (520px, NOT shifted left)
+    const primaryTree = view.render(cx);
+    const anchor = findElById(primaryTree, "agent-chat-popover-anchor");
+    assert.ok(anchor);
+    assert.ok(findElById(primaryTree, "agent-chat-model-menu"));
+    assert.equal(anchor._styles.left, 520);
+    assert.equal(findElById(primaryTree, "model-submenu-model"), null);
+    assert.equal(findElById(primaryTree, "model-submenu-effort"), null);
+    assert.equal(findElById(primaryTree, "model-submenu-mode"), null);
+    assert.equal(findElById(primaryTree, "model-submenu-mcp"), null);
+    assert.equal(findElById(primaryTree, "agent-chat-model-submenu-wrap"), null);
+
+    // 2. Hovering each row opens its secondary submenu while keeping primary menu left unchanged
+    for (const [navId, subId] of [
+      ["model-nav-model", "model-submenu-model"],
+      ["model-nav-effort", "model-submenu-effort"],
+      ["model-nav-mode", "model-submenu-mode"],
+      ["model-nav-mcp", "model-submenu-mcp"],
+    ]) {
+      const cur = view.render(cx);
+      findElById(cur, navId)._handlers.hover(true, cx);
+      const next = view.render(cx);
+      assert.ok(findElById(next, subId), `${subId} should open when hovering ${navId}`);
+      assert.equal(findElById(next, "agent-chat-popover-anchor")._styles.left, 520);
+      assert.ok(findElById(next, "agent-chat-model-submenu-wrap"));
+    }
+
+    // 3. Moving hover from a primary row into submenu wrap cancels close timer and keeps submenu open
+    const mcpTree = view.render(cx);
+    findElById(mcpTree, "model-nav-mcp")._handlers.hover(false, cx);
+    assert.ok(view.modelSubmenuCloseTask, "leaving row schedules grace close timer");
+    findElById(mcpTree, "agent-chat-model-submenu-wrap")._handlers.hover(true, cx);
+    assert.equal(view.modelSubmenuCloseTask, null, "entering submenu wrap cancels close timer");
+    await cx.flush({ maxAfterMs: 300 });
+    assert.ok(findElById(view.render(cx), "model-submenu-mcp"), "submenu stays open while hovered");
+
+    // 4. Leaving submenu wrap closes only the secondary submenu after close delay
+    findElById(view.render(cx), "agent-chat-model-submenu-wrap")._handlers.hover(false, cx);
+    assert.ok(view.modelSubmenuCloseTask);
+    await cx.flush({ maxAfterMs: 250 });
+    const afterLeaveTree = view.render(cx);
+    assert.ok(findElById(afterLeaveTree, "agent-chat-model-menu"), "primary menu remains open");
+    assert.equal(findElById(afterLeaveTree, "model-submenu-mcp"), null, "secondary submenu closes after delay");
+
+    // 5. Focusing modelFilterInput keeps #model-submenu-model open until blur
+    findElById(afterLeaveTree, "model-nav-model")._handlers.hover(true, cx);
+    const modelSubTree = view.render(cx);
+    assert.ok(findElById(modelSubTree, "model-submenu-model"));
+    for (const fn of view.modelFilterInput._handlers.focus) fn({}, cx);
+    findElById(modelSubTree, "model-nav-model")._handlers.hover(false, cx);
+    await cx.flush({ maxAfterMs: 300 });
+    assert.ok(findElById(view.render(cx), "model-submenu-model"), "focused filter keeps model submenu open");
+
+    for (const fn of view.modelFilterInput._handlers.blur) fn({}, cx);
+    await cx.flush({ maxAfterMs: 250 });
+    assert.equal(findElById(view.render(cx), "model-submenu-model"), null, "blurring filter allows submenu close");
+
+    // 6. Backdrop click closes and resets modelSubmenu so reopening starts primary-only
+    const beforeClose = view.render(cx);
+    findElById(beforeClose, "model-nav-effort")._handlers.hover(true, cx);
+    const openBeforeClose = view.render(cx);
+    assert.ok(findElById(openBeforeClose, "model-submenu-effort"));
+    findElById(openBeforeClose, "agent-chat-popover-backdrop")._handlers.click({ stop_propagation() {} }, cx);
+    assert.equal(view.activeQuickMenu, null);
+    assert.equal(view.modelSubmenu, null);
+
+    const closedTree = view.render(cx);
+    findElById(closedTree, "agent-quick-model")._handlers.click({}, cx);
+    await cx.flush();
+    const reopenedTree = view.render(cx);
+    assert.ok(findElById(reopenedTree, "agent-chat-model-menu"));
+    assert.equal(findElById(reopenedTree, "model-submenu-effort"), null);
+
+    view.close();
   });
 });

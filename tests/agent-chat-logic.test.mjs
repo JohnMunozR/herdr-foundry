@@ -101,9 +101,15 @@ import {
   removeAttachedPath,
   resolveActiveModelState,
   resolveEmptyViewportState,
+  resolveModelTriggerAnchor,
+  MODEL_POPOVER_MAIN_WIDTH,
+  MODEL_SUBMENU_CLOSE_DELAY_MS,
+  MODEL_SUBMENU_WIDTHS,
+  computeModelPopoverLayout,
   segmentChatMarkdown,
   shouldAutoFocusComposer,
   shouldAutoScrollOnTranscriptUpdate,
+  shouldCloseModelSubmenu,
   shouldDeferQueueAutoFlush,
   shouldFollowDispatchedReply,
   shouldIgnoreTransientEmptyTranscriptRead,
@@ -3271,4 +3277,159 @@ test("inferContextWindowLimit and summarizeContextWindow compute cache, limits, 
   assert.ok(Math.abs(q25[q25.length - 1][0] - 12) < 1e-6 && Math.abs(q25[q25.length - 1][1] - 6) < 1e-6);
   const q50 = buildPieWedgePoints(50, 12, 6);
   assert.ok(Math.abs(q50[q50.length - 1][0] - 6) < 1e-6 && Math.abs(q50[q50.length - 1][1] - 12) < 1e-6);
+});
+
+test("resolveModelTriggerAnchor converts trigger and container bounds across zoom levels", () => {
+  assert.equal(resolveModelTriggerAnchor({ triggerBounds: null, rootBounds: { x: 0, width: 1000 } }), null);
+  assert.equal(resolveModelTriggerAnchor({ triggerBounds: { x: 100, width: 0 }, rootBounds: { x: 0, width: 1000 } }), null);
+  assert.equal(resolveModelTriggerAnchor({ triggerBounds: { x: 100, width: 140 }, rootBounds: { x: 0, width: 0 } }), null);
+
+  // 1x zoom with measured rootWidth
+  const a1 = resolveModelTriggerAnchor({
+    triggerBounds: { x: 620, width: 150 },
+    rootBounds: { x: 100, width: 1000 },
+    rootWidth: 1000,
+    pad: 130,
+    zoom: 1,
+  });
+  assert.deepEqual(a1, {
+    left: 520,
+    width: 150,
+    offsetFromComposerRight: 350,
+    capturedContainerWidth: 1000,
+  });
+
+  // 1.5x zoom with zoomed pointer bounds & measured logical rootWidth
+  const a2 = resolveModelTriggerAnchor({
+    triggerBounds: { x: 930, width: 225 },
+    rootBounds: { x: 150, width: 1500 },
+    rootWidth: 1000,
+    pad: 130,
+    zoom: 1.5,
+  });
+  assert.equal(Math.round(a2.left), 520);
+  assert.equal(Math.round(a2.width), 150);
+  assert.equal(Math.round(a2.offsetFromComposerRight), 350);
+  assert.equal(a2.capturedContainerWidth, 1000);
+
+  // Unmeasured rootWidth === 0 falls back to zoom division
+  const a3 = resolveModelTriggerAnchor({
+    triggerBounds: { x: 930, width: 225 },
+    rootBounds: { x: 150, width: 1500 },
+    rootWidth: 0,
+    pad: 130,
+    zoom: 1.5,
+  });
+  assert.equal(Math.round(a3.left), 520);
+  assert.equal(Math.round(a3.width), 150);
+  assert.equal(a3.capturedContainerWidth, 1000);
+});
+
+test("computeModelPopoverLayout pins primary menu above button, keeps it invariant, and chooses consistent submenu side", () => {
+  const anchorRightRoom = {
+    left: 200,
+    width: 150,
+    offsetFromComposerRight: 670,
+    capturedContainerWidth: 1000,
+  };
+
+  // Primary-only menu sits directly at trigger left
+  const primaryOnly = computeModelPopoverLayout({
+    anchor: anchorRightRoom,
+    containerWidth: 1000,
+    pad: 130,
+    submenuKey: null,
+  });
+  assert.equal(primaryOnly.mainLeft, 200);
+  assert.equal(primaryOnly.mainWidth, MODEL_POPOVER_MAIN_WIDTH);
+  assert.equal(primaryOnly.subSide, null);
+  assert.equal(primaryOnly.subLeft, null);
+  assert.equal(primaryOnly.subWidth, 0);
+
+  // Right side has plenty of room -> opens on right with bridge padding and invariant mainLeft
+  for (const key of ["model", "effort", "mode", "mcp"]) {
+    const lay = computeModelPopoverLayout({
+      anchor: anchorRightRoom,
+      containerWidth: 1000,
+      pad: 130,
+      submenuKey: key,
+    });
+    assert.equal(lay.mainLeft, 200);
+    assert.equal(lay.mainWidth, MODEL_POPOVER_MAIN_WIDTH);
+    assert.equal(lay.subSide, "right");
+    assert.equal(lay.subWrapLeft, 200 + MODEL_POPOVER_MAIN_WIDTH);
+    assert.equal(lay.subWrapPadLeft, 6);
+    assert.equal(lay.subWrapPadRight, 0);
+    assert.equal(lay.subWidth, MODEL_SUBMENU_WIDTHS[key]);
+  }
+
+  // Right side tight (button at x=520 in 1000px container) -> consistently flips to left for all 4 submenus
+  const anchorFlipLeft = {
+    left: 520,
+    width: 150,
+    offsetFromComposerRight: 350,
+    capturedContainerWidth: 1000,
+  };
+  for (const key of ["model", "effort", "mode", "mcp"]) {
+    const lay = computeModelPopoverLayout({
+      anchor: anchorFlipLeft,
+      containerWidth: 1000,
+      pad: 130,
+      submenuKey: key,
+    });
+    assert.equal(lay.mainLeft, 520);
+    assert.equal(lay.subSide, "left");
+    assert.equal(lay.subWrapPadRight, 6);
+    assert.equal(lay.subWrapPadLeft, 0);
+    assert.equal(lay.subWidth, MODEL_SUBMENU_WIDTHS[key]);
+    assert.equal(lay.subLeft, 520 - 6 - MODEL_SUBMENU_WIDTHS[key]);
+    assert.equal(lay.subWrapLeft, lay.subLeft);
+  }
+
+  // Live resize recalculates mainLeft via offsetFromComposerRight
+  const resized = computeModelPopoverLayout({
+    anchor: anchorFlipLeft,
+    containerWidth: 1200,
+    pad: 230,
+    submenuKey: null,
+  });
+  assert.equal(resized.mainLeft, (1200 - 230) - 350);
+
+  // Narrow pane shrinks submenu down to >= 200px before overlapping
+  const narrow = computeModelPopoverLayout({
+    anchor: {
+      left: 260,
+      width: 140,
+      offsetFromComposerRight: 236,
+      capturedContainerWidth: 520,
+    },
+    containerWidth: 520,
+    pad: 24,
+    submenuKey: "model",
+  });
+  assert.equal(narrow.subSide, "left");
+  assert.ok(narrow.subWidth >= 200 && narrow.subWidth < MODEL_SUBMENU_WIDTHS.model);
+  assert.equal(narrow.subLeft + narrow.subWidth + 6, narrow.mainLeft);
+
+  // Ultra-narrow pane clamps cleanly inside margins
+  const ultraNarrow = computeModelPopoverLayout({
+    anchor: { left: 100, width: 120, offsetFromComposerRight: 200, capturedContainerWidth: 320 },
+    containerWidth: 320,
+    pad: 24,
+    submenuKey: "model",
+    margin: 12,
+  });
+  assert.ok(ultraNarrow.subLeft >= 12);
+  assert.ok(ultraNarrow.subLeft + ultraNarrow.subWidth <= 320 - 12);
+});
+
+test("shouldCloseModelSubmenu respects quickMenu, row hover, submenu hover, and filter focus", () => {
+  assert.equal(MODEL_SUBMENU_CLOSE_DELAY_MS, 220);
+  assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "usage", modelSubmenu: "model" }), false);
+  assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: null }), false);
+  assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "effort", hoveredRow: "effort" }), false);
+  assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "effort", submenuHovered: true }), false);
+  assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "model", filterFocused: true }), false);
+  assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "effort", filterFocused: true }), true);
+  assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "model" }), true);
 });
