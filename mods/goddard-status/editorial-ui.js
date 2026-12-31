@@ -41,7 +41,8 @@ export function renderHardwareLed({
   const p = palette || resolveEditorialPalette(t);
   const dot = div().w(size).h(size).rounded_full().flex_shrink_0();
   if (tone === "green") return dot.bg(p.instrumentGreen);
-  if (tone === "red" || tone === "pulse") return dot.bg(p.signalRed);
+  if (tone === "pulse") return dot.bg(p.working || p.signalRed);
+  if (tone === "red") return dot.bg(p.faultRed || p.blocked || p.signalRed);
   return dot.border(1.5).border_color(p.lineStrong);
 }
 
@@ -58,9 +59,11 @@ export function renderStateTag({
   const p = palette || resolveEditorialPalette(t);
   const textColor = tone === "green"
     ? p.instrumentGreenInk
-    : (tone === "red" || tone === "pulse")
+    : tone === "pulse"
       ? p.signalRedInk
-      : p.inkSecondary;
+      : tone === "red"
+        ? (p.faultRedInk || p.error || p.signalRedInk)
+        : p.inkSecondary;
   return h_flex()
     .items_center()
     .gap(6)

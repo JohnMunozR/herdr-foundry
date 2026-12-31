@@ -255,9 +255,9 @@ function getContextPiePath(pct) {
 function renderContextPie(usedPct, hasData, p) {
   const numPct = Math.max(0, Math.min(100, Math.round(Number(usedPct) || 0)));
   const fillColor = numPct >= 85
-    ? p.signalRed
+    ? p.faultRed
     : numPct >= 65
-      ? p.signalRedInk
+      ? p.faultRedInk
       : p.instrumentGreen;
 
   if (!hasData || numPct <= 0) {
@@ -6230,7 +6230,7 @@ export default class AgentChat extends View {
                       grp.buckets.map((b) => {
                         const isCritical = b.usedPct >= 85;
                         const isWarn = b.usedPct >= 65 && b.usedPct < 85;
-                        const barFill = isCritical ? p.signalRed : isWarn ? p.signalRedInk : p.instrumentGreen;
+                        const barFill = isCritical ? p.faultRed : isWarn ? p.faultRedInk : p.instrumentGreen;
                         const fillPx = b.usedPct <= 0 ? 0 : Math.max(4, Math.round((b.usedPct / 100) * BAR_TRACK_PX));
                         const shortLabel = formatQuotaBucketShortLabel(b.label, b.id);
                         return v_flex()
@@ -6263,7 +6263,7 @@ export default class AgentChat extends View {
                                       .font_family(fonts.mono)
                                       .text_size(11.5)
                                       .font_semibold()
-                                      .text_color(isCritical ? p.signalRedInk : p.inkPrimary)
+                                      .text_color(isCritical ? p.faultRedInk : p.inkPrimary)
                                       .child(`${b.usedPct}%`)
                                   )
                               )
@@ -6386,10 +6386,10 @@ export default class AgentChat extends View {
       const BAR_TRACK_PX = 264;
       const isCritical = ctxInfo.usedPct >= 85;
       const isWarn = ctxInfo.usedPct >= 65 && ctxInfo.usedPct < 85;
-      const barFill = isCritical ? p.signalRed : isWarn ? p.signalRedInk : p.instrumentGreen;
+      const barFill = isCritical ? p.faultRed : isWarn ? p.faultRedInk : p.instrumentGreen;
       const fillPx = ctxInfo.usedPct <= 0 ? 0 : Math.max(4, Math.round((ctxInfo.usedPct / 100) * BAR_TRACK_PX));
       const cacheTone = ctxInfo.cacheState === "expired"
-        ? p.signalRedInk
+        ? p.faultRedInk
         : ctxInfo.cacheState === "active"
           ? p.instrumentGreenInk
           : p.inkMuted;
@@ -7255,8 +7255,8 @@ export default class AgentChat extends View {
                         const summary = summarizeQuotaButton(cachedQuota?.buckets);
                         const trackColor = (pct) => {
                           if (pct === null) return p.lineStrong;
-                          if (pct >= 85) return p.signalRed;
-                          if (pct >= 65) return p.signalRedInk;
+                          if (pct >= 85) return p.faultRed;
+                          if (pct >= 65) return p.faultRedInk;
                           return p.instrumentGreen;
                         };
                         const microLine = (pct) => {

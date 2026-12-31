@@ -311,11 +311,11 @@ print("herdr-goddard: Registered Ctrl+P, Alt+F, Ctrl+T, and Ctrl+Shift+K in keys
 '
 fi
 
-# Install editorial themes (Obsidian Dark & Alabaster Light)
+# Install Goddard themes
 themes_dir="$home/themes"
 if [ -d "$pkg_root/themes" ]; then
   mkdir -p "$themes_dir"
-  for theme_file in "$pkg_root/themes"/goddard-editorial-*.json; do
+  for theme_file in "$pkg_root/themes"/goddard-*.json; do
     if [ -f "$theme_file" ]; then
       cp "$theme_file" "$themes_dir/$(basename "$theme_file")"
       say "Installed theme: $themes_dir/$(basename "$theme_file")"

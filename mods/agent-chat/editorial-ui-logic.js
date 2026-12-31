@@ -1,5 +1,5 @@
-// Pure design-system logic for Herdr Goddard (Open Factory / Teenage Engineering Instrument System).
-// Four voices only: matte Black & White chassis punctuated by Signal Red and Instrument Green.
+// Pure design-system logic for Herdr Goddard (Orbital Carbon / Fairing Ceramic Instrument System).
+// Neutral aerospace graphite & ceramic surfaces with steel-blue action accent, decoupled telemetry crimson, and nominal emerald.
 // Zero host imports (no gpui-kit, gpui-base, or herdr) so Node --test exercises it cleanly.
 // Zero hardcoded hex colors: all palette tones derive from Herdr's active theme() tokens.
 
@@ -148,9 +148,14 @@ export function resolveEditorialPalette(t = {}) {
   const lineInk = inkPrimary;
 
   const signalRed = src.accent || src.working || inkPrimary;
-  const signalRedInk = isDark ? (src.ansi9 || signalRed) : (src.ansi1 || signalRed);
+  const signalRedInk = isDark ? (src.ansi12 || signalRed) : (src.ansi12 || src.ansi4 || signalRed);
   const signalRedSoft = withHexAlpha(signalRed, isDark ? "22" : "14");
   const signalRedLine = withHexAlpha(signalRed, isDark ? "55" : "4d");
+
+  const faultRed = src.blocked || src.ansi1 || signalRed;
+  const faultRedInk = isDark ? (src.ansi9 || faultRed) : (src.ansi1 || faultRed);
+  const faultRedSoft = withHexAlpha(faultRed, isDark ? "22" : "14");
+  const faultRedLine = withHexAlpha(faultRed, isDark ? "55" : "4d");
 
   const instrumentGreen = src.done || src.ansi2 || inkPrimary;
   const instrumentGreenInk = src.ansi10 || instrumentGreen;
@@ -159,17 +164,17 @@ export function resolveEditorialPalette(t = {}) {
 
   const diffAddBg = instrumentGreenSoft;
   const diffAddFg = instrumentGreenInk;
-  const diffDelBg = signalRedSoft;
-  const diffDelFg = signalRedInk;
+  const diffDelBg = faultRedSoft;
+  const diffDelFg = faultRedInk;
 
   const accent = signalRed;
   const accentForeground = src.accent_foreground || src.solid_foreground || surface;
   const accentSoft = signalRedSoft;
   const accentBorder = signalRedLine;
-  const working = signalRed;
-  const blocked = signalRed;
+  const working = src.working || signalRed;
+  const blocked = faultRed;
   const done = instrumentGreen;
-  const error = signalRedInk;
+  const error = faultRedInk;
 
   return {
     isDark,
@@ -195,6 +200,10 @@ export function resolveEditorialPalette(t = {}) {
     signalRedInk,
     signalRedSoft,
     signalRedLine,
+    faultRed,
+    faultRedInk,
+    faultRedSoft,
+    faultRedLine,
     instrumentGreen,
     instrumentGreenInk,
     instrumentGreenSoft,

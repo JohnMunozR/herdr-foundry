@@ -66,30 +66,32 @@ test("shared editorial-ui modules and Nodo Antena SVGs stay byte-identical acros
   }
 });
 
-test("goddard themes match Open Factory Obsidian Chassis Dark & Field Chalk Light specification", () => {
+test("goddard themes match Orbital Carbon Dark & Fairing Ceramic Light specification", () => {
   const dark = JSON.parse(readFileSync(resolve(ROOT, "themes/goddard-editorial-dark.json"), "utf8"));
   const light = JSON.parse(readFileSync(resolve(ROOT, "themes/goddard-editorial-light.json"), "utf8"));
 
-  assert.equal(dark.colors.canvas, "#111110");
-  assert.equal(dark.colors.background, "#191918");
-  assert.equal(dark.colors.surface, "#191918");
-  assert.equal(dark.colors.raised, "#222220");
-  assert.equal(dark.colors.foreground, "#F3F3EE");
-  assert.equal(dark.colors.accent, "#FF4D1A");
-  assert.equal(dark.colors.done, "#18C964");
+  assert.equal(dark.colors.canvas, "#0C0F14");
+  assert.equal(dark.colors.background, "#12161E");
+  assert.equal(dark.colors.surface, "#12161E");
+  assert.equal(dark.colors.raised, "#1B212C");
+  assert.equal(dark.colors.foreground, "#ECF0F5");
+  assert.equal(dark.colors.accent, "#5B9CF6");
+  assert.equal(dark.colors.blocked, "#DF5A62");
+  assert.equal(dark.colors.done, "#2CC98A");
 
-  assert.equal(light.colors.canvas, "#F5F5F2");
+  assert.equal(light.colors.canvas, "#F1F4F8");
   assert.equal(light.colors.background, "#FFFFFF");
   assert.equal(light.colors.surface, "#FFFFFF");
-  assert.equal(light.colors.raised, "#EAEAE4");
-  assert.equal(light.colors.foreground, "#141413");
-  assert.equal(light.colors.accent, "#FF3B00");
-  assert.equal(light.colors.done, "#009E4F");
+  assert.equal(light.colors.raised, "#E6EBF2");
+  assert.equal(light.colors.foreground, "#101622");
+  assert.equal(light.colors.accent, "#2563EB");
+  assert.equal(light.colors.blocked, "#C93B44");
+  assert.equal(light.colors.done, "#0E9460");
 
-  assert.equal(dark.selection, "#326699");
-  assert.equal(dark.colors.selection, "#326699");
-  assert.equal(light.selection, "#B8D8F8");
-  assert.equal(light.colors.selection, "#B8D8F8");
+  assert.equal(dark.selection, "#2E609C");
+  assert.equal(dark.colors.selection, "#2E609C");
+  assert.equal(light.selection, "#B8D6FA");
+  assert.equal(light.colors.selection, "#B8D6FA");
 
   const srgbLuminance = (hex) => {
     const [r, g, b] = [1, 3, 5]
@@ -114,23 +116,27 @@ test("goddard themes match Open Factory Obsidian Chassis Dark & Field Chalk Ligh
     ansi0: dark.ansi[0],
     ansi1: dark.ansi[1],
     ansi2: dark.ansi[2],
+    ansi4: dark.ansi[4],
     ansi9: dark.ansi[9],
     ansi10: dark.ansi[10],
+    ansi12: dark.ansi[12],
   });
   assert.equal(darkPalette.isDark, true);
-  assert.equal(darkPalette.canvas, "#111110");
-  assert.equal(darkPalette.surface, "#191918");
-  assert.equal(darkPalette.recessed, "#222220");
-  assert.equal(darkPalette.screenBg, "#0A0A09");
-  assert.equal(darkPalette.screenFg, "#F3F3EE");
-  assert.equal(darkPalette.line, "#2B2B28");
-  assert.equal(darkPalette.lineInk, "#F3F3EE");
-  assert.equal(darkPalette.signalRed, "#FF4D1A");
-  assert.equal(darkPalette.signalRedInk, "#FF7A52");
-  assert.equal(darkPalette.instrumentGreen, "#18C964");
-  assert.equal(darkPalette.instrumentGreenInk, "#4BE38A");
-  assert.equal(darkPalette.diffAddFg, "#4BE38A");
-  assert.equal(darkPalette.diffDelFg, "#FF7A52");
+  assert.equal(darkPalette.canvas, "#0C0F14");
+  assert.equal(darkPalette.surface, "#12161E");
+  assert.equal(darkPalette.recessed, "#1B212C");
+  assert.equal(darkPalette.screenBg, "#080A0E");
+  assert.equal(darkPalette.screenFg, "#ECF0F5");
+  assert.equal(darkPalette.line, "#262E3D");
+  assert.equal(darkPalette.lineInk, "#ECF0F5");
+  assert.equal(darkPalette.signalRed, "#5B9CF6");
+  assert.equal(darkPalette.signalRedInk, "#85B8FF");
+  assert.equal(darkPalette.faultRed, "#DF5A62");
+  assert.equal(darkPalette.faultRedInk, "#F2848B");
+  assert.equal(darkPalette.instrumentGreen, "#2CC98A");
+  assert.equal(darkPalette.instrumentGreenInk, "#5CE0AA");
+  assert.equal(darkPalette.diffAddFg, "#5CE0AA");
+  assert.equal(darkPalette.diffDelFg, "#F2848B");
   assert.equal(nextEditorialThemeName(dark.colors), EDITORIAL_THEME_LIGHT);
 
   const lightPalette = resolveEditorialPalette({
@@ -138,24 +144,70 @@ test("goddard themes match Open Factory Obsidian Chassis Dark & Field Chalk Ligh
     ansi0: light.ansi[0],
     ansi1: light.ansi[1],
     ansi2: light.ansi[2],
+    ansi4: light.ansi[4],
     ansi9: light.ansi[9],
     ansi10: light.ansi[10],
+    ansi12: light.ansi[12],
   });
   assert.equal(lightPalette.isDark, false);
-  assert.equal(lightPalette.canvas, "#F5F5F2");
+  assert.equal(lightPalette.canvas, "#F1F4F8");
   assert.equal(lightPalette.surface, "#FFFFFF");
-  assert.equal(lightPalette.recessed, "#EAEAE4");
-  assert.equal(lightPalette.screenBg, "#151514");
+  assert.equal(lightPalette.recessed, "#E6EBF2");
+  assert.equal(lightPalette.screenBg, "#101622");
   assert.equal(lightPalette.screenFg, "#FFFFFF");
-  assert.equal(lightPalette.line, "#DCDCD5");
-  assert.equal(lightPalette.lineInk, "#141413");
-  assert.equal(lightPalette.signalRed, "#FF3B00");
-  assert.equal(lightPalette.signalRedInk, "#C72E00");
-  assert.equal(lightPalette.instrumentGreen, "#009E4F");
-  assert.equal(lightPalette.instrumentGreenInk, "#00753A");
-  assert.equal(lightPalette.diffAddFg, "#00753A");
-  assert.equal(lightPalette.diffDelFg, "#C72E00");
+  assert.equal(lightPalette.line, "#D3DBE6");
+  assert.equal(lightPalette.lineInk, "#101622");
+  assert.equal(lightPalette.signalRed, "#2563EB");
+  assert.equal(lightPalette.signalRedInk, "#1D4ED8");
+  assert.equal(lightPalette.faultRed, "#C93B44");
+  assert.equal(lightPalette.faultRedInk, "#C93B44");
+  assert.equal(lightPalette.instrumentGreen, "#0E9460");
+  assert.equal(lightPalette.instrumentGreenInk, "#0A7A4E");
+  assert.equal(lightPalette.diffAddFg, "#0A7A4E");
+  assert.equal(lightPalette.diffDelFg, "#C93B44");
   assert.equal(nextEditorialThemeName(light.colors), EDITORIAL_THEME_DARK);
+});
+
+test("additional Goddard aerospace dark themes meet contrast and decoupled palette invariants", () => {
+  const srgbLuminance = (hex) => {
+    const [r, g, b] = [1, 3, 5]
+      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrastRatio = (a, b) => {
+    const la = srgbLuminance(a);
+    const lb = srgbLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+
+  for (const file of ["themes/goddard-titanium.json", "themes/goddard-horizon.json"]) {
+    const theme = JSON.parse(readFileSync(resolve(ROOT, file), "utf8"));
+    assert.ok(Array.isArray(theme.ansi) && theme.ansi.length === 16, `${file} must define 16 ansi colors`);
+    assert.equal(theme.selection, theme.colors.selection, `${file} selection must match colors.selection`);
+    assert.ok(contrastRatio(theme.colors.selection, theme.colors.background) >= 2.5, `${file} selection vs background`);
+    assert.ok(contrastRatio(theme.colors.selection, theme.colors.raised) >= 2.2, `${file} selection vs raised`);
+    assert.ok(contrastRatio(theme.colors.foreground, theme.colors.selection) >= 4.5, `${file} foreground on selection`);
+    assert.ok(contrastRatio(theme.colors.accent_foreground, theme.colors.accent) >= 7.0, `${file} accent_foreground on accent`);
+
+    const palette = resolveEditorialPalette({
+      ...theme.colors,
+      ansi0: theme.ansi[0],
+      ansi1: theme.ansi[1],
+      ansi2: theme.ansi[2],
+      ansi4: theme.ansi[4],
+      ansi9: theme.ansi[9],
+      ansi10: theme.ansi[10],
+      ansi12: theme.ansi[12],
+    });
+    assert.equal(palette.isDark, true);
+    assert.equal(palette.signalRed, theme.colors.accent);
+    assert.equal(palette.faultRed, theme.colors.blocked);
+    assert.notEqual(palette.faultRed, palette.signalRed);
+    assert.equal(palette.instrumentGreen, theme.colors.done);
+    assert.equal(palette.diffDelFg, theme.ansi[9]);
+    assert.equal(palette.diffAddFg, theme.ansi[10]);
+  }
 });
 
 test("resolveSignalPetFrame handles idle and thinking 2-state animation cleanly", () => {
@@ -207,8 +259,8 @@ test("radii, typography, hex alpha, sentence-case section labels, and source car
   assert.equal(withHexAlpha("#FF4D1A", "not-alpha"), "#FF4D1A");
   assert.equal(withHexAlpha("#FF4D1A", Number.NaN), "#FF4D1A");
   assert.match(withHexAlpha("#FF4D1A", 0.14), /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/);
-  assert.ok(computeHexLuma("#F5F5F2") > 0.9);
-  assert.ok(computeHexLuma("#111110") < 0.15);
+  assert.ok(computeHexLuma("#F1F4F8") > 0.9);
+  assert.ok(computeHexLuma("#0C0F14") < 0.15);
 
   assert.equal(formatSectionLabel("  Sources & Activity "), "Sources & Activity");
   assert.equal(formatSectionLabel("ACTIONS"), "Actions");
