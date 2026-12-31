@@ -276,6 +276,11 @@ export function resolveSignalPetFrame(state = "idle", tick = 0) {
 }
 
 export const MASCOT_FRAME_MS = 32;
+export const MASCOT_CELEBRATE_MS = 1800;
+export const MASCOT_DOCK_DURATION_MS = 520;
+export const MASCOT_DOCK_ENTER_MS = 380;
+export const MASCOT_DOCK_EXIT_MS = 420;
+export const MASCOT_DOCK_STRIP_HEIGHT = 36;
 
 function normalizeMascotState(state) {
   if (state === "reading" || state === "thinking" || state === "celebrating") {
@@ -576,16 +581,124 @@ export function computeGoddardMascotGeometry(rigOrState = "idle", size = 76) {
   }
 
   // Round endcap dots for open eyelid corners
+  const strokeWidth = Math.max(1.5, Math.min(3.8, 2.2 * s));
+  const capR = Math.max(1.0, Math.min(1.8, strokeWidth / (2 * s)));
   if (rw > 0.05 || tw > 0.05 || blink > 0.05) {
-    fillPaths.push(transformPath(buildCircleCubics(upperArr[0], upperArr[1], 1.25)));
-    fillPaths.push(transformPath(buildCircleCubics(upperArr[12], upperArr[13], 1.25)));
+    fillPaths.push(transformPath(buildCircleCubics(upperArr[0], upperArr[1], capR)));
+    fillPaths.push(transformPath(buildCircleCubics(upperArr[12], upperArr[13], capR)));
   }
 
   return {
     size: safeSize,
-    strokeWidth: Math.max(1.5, 2.5 * s),
+    strokeWidth,
     strokePaths,
     fillPaths,
+  };
+}
+
+/**
+ * Determine the docked mascot state above the composer once a conversation has messages.
+ */
+export function resolveDockedMascotState({
+  activity = null,
+  composerHasText = false,
+  celebratingUntil = 0,
+  now = 0,
+} = {}) {
+  if (activity) {
+    const label = String(activity.shimmerText || activity.label || "").trim().toLowerCase();
+    if (!label || label === "working" || label === "thinking" || label === "sending") {
+      return "thinking";
+    }
+    return "reading";
+  }
+  if (composerHasText) return "reading";
+  if (Number.isFinite(celebratingUntil) && Number.isFinite(now) && now < celebratingUntil) {
+    return "celebrating";
+  }
+  return "idle";
+}
+
+/**
+ * Compute a smooth curved flight-and-shrink frame for docking the Goddard UFO mascot
+ * from the empty-chat hero center (120px) down to the working strip dock (28px).
+ */
+export function computeMascotDockFlight(progress = 0, layout = {}) {
+  const t = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+  const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+  const startCenterX = Number.isFinite(layout.startCenterX) ? layout.startCenterX : 360;
+  const startCenterY = Number.isFinite(layout.startCenterY) ? layout.startCenterY : 240;
+  const endCenterX = Number.isFinite(layout.endCenterX) ? layout.endCenterX : 38;
+  const endCenterY = Number.isFinite(layout.endCenterY) ? layout.endCenterY : 420;
+  const startSize = Number.isFinite(layout.startSize) && layout.startSize > 0 ? layout.startSize : 120;
+  const endSize = Number.isFinite(layout.endSize) && layout.endSize > 0 ? layout.endSize : 28;
+
+  const ctrlX = startCenterX * 0.72 + endCenterX * 0.28;
+  const ctrlY = Math.max(startCenterY, endCenterY - 28);
+  const inv = 1 - eased;
+
+  const centerX = inv * inv * startCenterX + 2 * inv * eased * ctrlX + eased * eased * endCenterX;
+  const centerY = inv * inv * startCenterY + 2 * inv * eased * ctrlY + eased * eased * endCenterY;
+  const size = startSize + (endSize - startSize) * eased;
+
+  const dirSign = endCenterX < startCenterX ? -1 : 1;
+  const bankTiltDeg = t <= 0 || t >= 1 ? 0 : dirSign * 14 * Math.sin(Math.PI * eased);
+
+  return {
+    active: t < 1,
+    progress: t,
+    eased,
+    centerX,
+    centerY,
+    size,
+    left: centerX - size / 2,
+    top: centerY - size / 2,
+    bankTiltDeg,
+  };
+}
+
+/**
+ * Advance the docked working-strip presence [0..1] smoothly over dtMs.
+ */
+export function stepMascotDockPresence(current = 0, targetVisible = false, dtMs = MASCOT_FRAME_MS) {
+  const cur = Math.max(0, Math.min(1, Number.isFinite(current) ? current : 0));
+  const dt = Math.max(0, Math.min(64, Number.isFinite(dtMs) ? dtMs : MASCOT_FRAME_MS));
+  if (targetVisible) {
+    const next = Math.min(1, cur + dt / MASCOT_DOCK_ENTER_MS);
+    return next >= 0.999 ? 1 : next;
+  }
+  const next = Math.max(0, cur - dt / MASCOT_DOCK_EXIT_MS);
+  return next <= 0.001 ? 0 : next;
+}
+
+/**
+ * Compute smooth symmetrical slide-up / slide-down elevator metrics
+ * for the docked UFO and #agent-chat-working strip behind the composer.
+ */
+export function computeMascotDockPresenceStyle(presence = 0, exiting = false) {
+  const p = Math.max(0, Math.min(1, Number.isFinite(presence) ? presence : 0));
+  const eased = exiting
+    ? (p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2)
+    : (1 - Math.pow(1 - p, 3));
+  const stripHeight = Math.round(MASCOT_DOCK_STRIP_HEIGHT * eased);
+  const slideY = Math.round((1 - eased) * 4);
+  const scale = 0.88 + 0.12 * eased;
+  const ufoSize = Math.max(16, Math.round(28 * scale * 10) / 10);
+  const offsetY = 0;
+  const tiltOffsetDeg = p <= 0 || p >= 1 ? 0 : (exiting ? (1 - eased) * 4 : -(1 - eased) * 4);
+  const opacity = Math.max(0, Math.min(1, eased));
+  return {
+    visible: p > 0,
+    presence: p,
+    eased,
+    stripHeight,
+    slideY,
+    scale,
+    ufoSize,
+    offsetY,
+    tiltOffsetDeg,
+    opacity,
   };
 }
 

@@ -10,6 +10,7 @@ let activeCx = null;
 class FakeTextareaState {
   constructor(opts = {}) {
     this._val = typeof opts.value === "string" ? opts.value : "";
+    this._placeholder = typeof opts.placeholder === "string" ? opts.placeholder : "";
     this._range = { start: this._val.length, end: this._val.length };
     this._focused = false;
     this._released = false;
@@ -2038,11 +2039,11 @@ describe("AgentChat end-to-end functional flows", () => {
       const view = new AgentChat();
       view.init({}, cx);
 
-      // 1. Initial cold frame for Chat A: must render clean loading state, NEVER "is ready"
+      // 1. Initial cold frame for Chat A: must render clean loading state, NEVER "Ready for launch"
       const coldTreeA = view.render(cx);
       assert.equal(view.loadingTranscript, true);
       assert.ok(findNode(coldTreeA, "agent-chat-loading-clean"), "cold initial frame must stay clean without ready flash");
-      assert.equal(collectText(coldTreeA).join(" ").includes("is ready"), false);
+      assert.equal(collectText(coldTreeA).join(" ").includes("Ready for launch"), false);
 
       await cx.flush();
       assert.equal(view.loadingTranscript, false);
@@ -2057,13 +2058,13 @@ describe("AgentChat end-to-end functional flows", () => {
       assert.equal(view.loadingTranscript, true);
       assert.equal(view.visibleRows.length, 0);
       assert.ok(findNode(coldTreeB, "agent-chat-loading-clean"), "cold switch to Chat B must show clean surface on frame 0");
-      assert.equal(collectText(coldTreeB).join(" ").includes("is ready"), false);
+      assert.equal(collectText(coldTreeB).join(" ").includes("Ready for launch"), false);
 
-      // Simulate slow load (>150ms): shimmer loading state appears instead of "is ready"
+      // Simulate slow load (>150ms): shimmer loading state appears instead of "Ready for launch"
       view.loadingStartedAt = Date.now() - 220;
       const slowTreeB = view.render(cx);
       assert.ok(findNode(slowTreeB, "agent-chat-loading-state"), "slow cold load >=150ms must show subtle shimmer loading state");
-      assert.equal(collectText(slowTreeB).join(" ").includes("is ready"), false);
+      assert.equal(collectText(slowTreeB).join(" ").includes("Ready for launch"), false);
 
       // Finish loading Chat B
       resolveB();
@@ -2078,17 +2079,17 @@ describe("AgentChat end-to-end functional flows", () => {
       assert.equal(view.loadingTranscript, false, "warm cached chat must not enter loading state");
       assert.ok(view.visibleRows.some((r) => String(r.text || r.markdown || "").includes("Respuesta de Chat A")), "cached Chat A messages must appear on frame 0");
       assert.equal(findNode(warmTreeA, "agent-chat-loading-clean"), null);
-      assert.equal(collectText(warmTreeA).join(" ").includes("is ready"), false);
+      assert.equal(collectText(warmTreeA).join(" ").includes("Ready for launch"), false);
 
-      // 4. Switch to truly empty brand-new Chat C (no JSONL yet): shows clean load first, then "is ready" once confirmed empty
+      // 4. Switch to truly empty brand-new Chat C (no JSONL yet): shows clean load first, then "Ready for launch" once confirmed empty
       setWorld({ activeTabId: "tb-c", mainStackActive: "main-chat" });
       const coldTreeC = view.render(cx);
       assert.equal(view.loadingTranscript, true);
-      assert.equal(collectText(coldTreeC).join(" ").includes("is ready"), false);
+      assert.equal(collectText(coldTreeC).join(" ").includes("Ready for launch"), false);
       await cx.flush();
       assert.equal(view.loadingTranscript, false);
       const readyTreeC = view.render(cx);
-      assert.equal(collectText(readyTreeC).join(" ").includes("is ready"), true, "genuinely empty chat must show ready state once initial load confirms empty");
+      assert.equal(collectText(readyTreeC).join(" ").includes("Ready for launch"), true, "genuinely empty chat must show ready state once initial load confirms empty");
 
       view.close();
       assert.equal(view.transcriptCache.size(), 0, "close() must release cached transcripts");
@@ -3264,7 +3265,8 @@ describe("AgentChat end-to-end functional flows", () => {
       const idlePainted = collectPaintPaths(tree);
       assert.equal(idlePainted.length, 2, "expected stroke + fill paint_path layers for mascot");
       const idleColor = idlePainted[0]._color;
-      assert.equal(collectText(tree).join(" ").includes("is ready"), true);
+      assert.equal(collectText(tree).join(" ").includes("Ready for launch"), true);
+      assert.equal(view.composer._placeholder, "Type a prompt...");
 
       const y0 = view.mascotRig.floatY;
       for (let i = 0; i < 10; i += 1) {
@@ -3309,17 +3311,151 @@ describe("AgentChat end-to-end functional flows", () => {
       const thinkingPainted = collectPaintPaths(loadingEl);
       assert.equal(thinkingPainted.length, 2);
       assert.equal(thinkingPainted[0]._color, idleColor, "mascot color must stay constant when switching to thinking");
-      assert.equal(collectText(tree).join(" ").includes("is ready"), false);
+      assert.equal(collectText(tree).join(" ").includes("Ready for launch"), false);
 
-      // 5. Active transcript (visibleRows.length > 0) does not advance mascotRig or render mascot layers
+      // 5. Sending first message from empty ready state launches curved dock flight with placeholder
+      view.loadingTranscript = false;
+      view.visibleRows = [];
+      view.groupedItems = [];
+      mockState.agents[0].status = "done";
+      view.activeAgent = mockState.agents[0];
+      view.mascotEmptyReadyChatKey = null;
+      view.mascotDockFlight = null;
+      tree = view.render(cx);
+      assert.equal(view.mascotEmptyReadyChatKey, view.activeAgentKey);
+      assert.equal(findById(tree, "agent-chat-mascot-flight"), null);
+
+      // Dispatch first message -> launches flight immediately while reserving 28x28 dock placeholder
+      const dispatchPromise = view.dispatchMessageToAgent({
+        agentAddress: "t1",
+        chatKey: view.activeAgentKey,
+        text: "Hello",
+        rawText: "Hello",
+        cx,
+      });
+      await cx.flush();
+      await dispatchPromise;
+      assert.ok(view.mascotDockFlight, "first message should start dock flight");
+      tree = view.render(cx);
+      let flightEl = findById(tree, "agent-chat-mascot-flight");
+      let workingBar = findById(tree, "agent-chat-working");
+      assert.ok(flightEl, "expected #agent-chat-mascot-flight immediately after first send");
+      assert.ok(findById(workingBar, "agent-chat-mascot-dock-placeholder"), "expected placeholder reserving dock slot");
+      assert.equal(collectPaintPaths(flightEl).length, 2);
+      assert.equal(collectPaintPaths(flightEl)[0]._color, idleColor, "flight mascot keeps constant color");
+
+      // Mid-flight (~260ms): still flying and shrinking between 120px and 28px
+      const startSize = view.getActiveMascotFlightFrame(fakeNow).size;
+      fakeNow += 260;
+      view.onBreathTick(cx);
+      const midFrame = view.getActiveMascotFlightFrame(fakeNow);
+      assert.ok(midFrame && midFrame.size < startSize && midFrame.size > 28, "expected mid-flight shrink");
+      tree = view.render(cx);
+      assert.ok(findById(tree, "agent-chat-mascot-flight"));
+
+      // Touchdown (>= 520ms): flight unmounts and docked 28px mascot renders in #agent-chat-working
+      fakeNow += 320;
+      view.onBreathTick(cx);
+      assert.equal(view.mascotDockFlight, null, "flight should clear upon completion");
+
+      // 6. Once docked with messages (visibleRows.length > 0), mascot stays persistently in #agent-chat-working
       view.loadingTranscript = false;
       view.visibleRows = [{ kind: "user", id: "u1", text: "Hello" }];
-      const phaseBefore = view.mascotRig.phaseMs;
+      view.groupedItems = [
+        { id: "u1", kind: "user", text: "Hello" },
+        { id: "th1", kind: "thinking", text: "Thinking..." },
+      ];
+      mockState.agents[0].status = "working";
+      view.activeAgent = mockState.agents[0];
+      view.wasAgentWorking = true;
+      for (let i = 0; i < 18; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.ok(view.mascotRig.thinkingWeight > 0.9, "docked mascot should think during Thinking activity");
+      tree = view.render(cx);
+      assert.equal(findById(tree, "agent-chat-mascot-flight"), null);
+      workingBar = findById(tree, "agent-chat-working");
+      assert.ok(workingBar, "expected #agent-chat-working");
+      assert.ok(findById(workingBar, "agent-chat-working-shimmer"), "expected shimmer while working");
+      assert.equal(collectPaintPaths(workingBar).length, 2, "expected docked mascot inside #agent-chat-working");
+      assert.equal(collectPaintPaths(workingBar)[0]._color, idleColor, "docked mascot keeps constant color");
+
+      // 7. Active tool call (Editing main.js) shifts docked mascot smoothly to reading
+      view.groupedItems = [
+        { id: "u1", kind: "user", text: "Hello" },
+        { id: "tg1", kind: "tool_group", calls: [{ toolName: "Edit", filePath: "/repo/main.js", status: "running" }] },
+      ];
+      for (let i = 0; i < 18; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.ok(view.mascotRig.readingWeight > 0.9, "docked mascot should shift to reading during tool activity");
+
+      // 8. Transition working -> done slides BOTH UFO and working text down together to 0px (0% idle CPU)
+      //    Regression: refreshTranscript() on completion MUST NOT slam mascotDockPresence to 0!
+      view.awaitingReplyUntil = 0;
+      mockState.agents[0].status = "done";
+      view.activeAgent = mockState.agents[0];
+      await view.refreshTranscript(cx);
+      assert.equal(view.mascotDockPresence, 1, "refreshTranscript must preserve dock presence so exit animation plays");
+      view.visibleRows = [{ kind: "user", id: "u1", text: "Hello" }];
       fakeNow += 32;
       view.onBreathTick(cx);
-      assert.equal(view.mascotRig.phaseMs, phaseBefore);
+      assert.ok(view.mascotDockPresence > 0 && view.mascotDockPresence < 1, `dock should start exiting smoothly (got ${view.mascotDockPresence})`);
       tree = view.render(cx);
-      assert.equal(collectPaintPaths(tree).length, 0);
+      workingBar = findById(tree, "agent-chat-working");
+      assert.ok(workingBar, "exiting #agent-chat-working remains mounted while sliding down");
+      assert.ok(findById(workingBar, "agent-chat-working-shimmer"), "working text slides down together with UFO");
+      assert.equal(collectPaintPaths(workingBar).length, 2, "mascot remains painted while sliding down");
+      assert.equal(collectPaintPaths(workingBar)[0]._color.slice(0, 7).toLowerCase(), idleColor.slice(0, 7).toLowerCase());
+
+      // Finish exit slide-down (~512ms) -> completely unmounted, 0px occupied, lastWorkingActivity cleared, zero idle ticks
+      for (let i = 0; i < 16; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.equal(view.mascotDockPresence, 0, "dock presence should settle to 0");
+      assert.equal(view.lastWorkingActivity, null, "lastWorkingActivity should clear when collapsed");
+      tree = view.render(cx);
+      assert.equal(findById(tree, "agent-chat-working"), null, "working strip must unmount at 0px when idle");
+      const phaseWhenIdle = view.mascotRig.phaseMs;
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      assert.equal(view.mascotRig.phaseMs, phaseWhenIdle, "collapsed idle dock must not advance mascotRig");
+
+      // Next working turn smoothly slides the dock & mascot back up alongside shimmer with constant color
+      mockState.agents[0].status = "working";
+      view.activeAgent = mockState.agents[0];
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      assert.ok(view.mascotDockPresence > 0 && view.mascotDockPresence < 1, "dock should animate back in smoothly");
+      for (let i = 0; i < 16; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.equal(view.mascotDockPresence, 1);
+      tree = view.render(cx);
+      workingBar = findById(tree, "agent-chat-working");
+      assert.ok(workingBar && findById(workingBar, "agent-chat-working-shimmer"));
+      assert.equal(collectPaintPaths(workingBar)[0]._color, idleColor);
+
+      // 9. Switching to another chat clears flight and dock presence state
+      view.scheduleAgentSwitch({ address: "t2", tab: "tb-b", app: "claude", status: "done" }, "tb-b", "/repo", cx);
+      assert.equal(view.mascotDockFlight, null);
+      assert.equal(view.mascotEmptyReadyChatKey, null);
+      assert.equal(view.mascotDockPresence, 0);
+
+      // 10. When #main-chat is hidden, onBreathTick short-circuits without advancing mascotRig
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-terminal",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "working" }],
+      });
+      const phaseWhenVisible = view.mascotRig.phaseMs;
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      assert.equal(view.mascotRig.phaseMs, phaseWhenVisible, "hidden chat must not advance mascotRig");
 
       view.close();
     } finally {

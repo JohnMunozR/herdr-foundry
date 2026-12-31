@@ -14,6 +14,11 @@ import {
   GODDARD_MARK_ICON,
   GODDARD_MASCOT_ICON_FILES,
   MASCOT_FRAME_MS,
+  MASCOT_CELEBRATE_MS,
+  MASCOT_DOCK_DURATION_MS,
+  MASCOT_DOCK_ENTER_MS,
+  MASCOT_DOCK_EXIT_MS,
+  MASCOT_DOCK_STRIP_HEIGHT,
   withHexAlpha,
   computeHexLuma,
   resolveEditorialFonts,
@@ -22,9 +27,13 @@ import {
   resolveSignalPetFrame,
   resolveGoddardMascotFrame,
   resolveNewSessionMascotState,
+  resolveDockedMascotState,
   createGoddardMascotRig,
   stepGoddardMascotRig,
   computeGoddardMascotGeometry,
+  computeMascotDockFlight,
+  stepMascotDockPresence,
+  computeMascotDockPresenceStyle,
   formatSectionLabel,
   formatEditorialQueryTitle,
   extractSourceCardsFromTools,
@@ -290,6 +299,100 @@ test("resolveGoddardMascotFrame and resolveNewSessionMascotState handle all inte
   assert.equal(resolveNewSessionMascotState({ emptyState: "ready", isSending: true }), "thinking");
   assert.equal(resolveNewSessionMascotState({ emptyState: "ready", composerHasText: true }), "reading");
   assert.equal(resolveNewSessionMascotState({ emptyState: "ready", composerHasText: false }), "idle");
+
+  assert.equal(MASCOT_CELEBRATE_MS, 1800);
+  assert.equal(resolveDockedMascotState({ activity: { shimmerText: "Working" } }), "thinking");
+  assert.equal(resolveDockedMascotState({ activity: { shimmerText: "Thinking" } }), "thinking");
+  assert.equal(resolveDockedMascotState({ activity: { shimmerText: "Sending" } }), "thinking");
+  assert.equal(resolveDockedMascotState({ activity: { shimmerText: "Editing main.js" } }), "reading");
+  assert.equal(resolveDockedMascotState({ activity: { shimmerText: "Writing" } }), "reading");
+  assert.equal(resolveDockedMascotState({ activity: null, composerHasText: true, celebratingUntil: 5000, now: 1000 }), "reading");
+  assert.equal(resolveDockedMascotState({ activity: null, composerHasText: false, celebratingUntil: 5000, now: 1000 }), "celebrating");
+  assert.equal(resolveDockedMascotState({ activity: null, composerHasText: false, celebratingUntil: 5000, now: 6000 }), "idle");
+});
+
+test("computeMascotDockFlight smoothly swoops and shrinks UFO from hero center to dock slot", () => {
+  assert.ok(MASCOT_DOCK_DURATION_MS >= 350 && MASCOT_DOCK_DURATION_MS <= 800);
+  const layout = {
+    startCenterX: 360,
+    startCenterY: 220,
+    endCenterX: 44,
+    endCenterY: 500,
+    startSize: 120,
+    endSize: 28,
+  };
+
+  const start = computeMascotDockFlight(0, layout);
+  assert.equal(start.active, true);
+  assert.equal(start.centerX, 360);
+  assert.equal(start.centerY, 220);
+  assert.equal(start.size, 120);
+  assert.equal(start.bankTiltDeg, 0);
+
+  const mid = computeMascotDockFlight(0.5, layout);
+  assert.equal(mid.active, true);
+  assert.equal(mid.size, 74);
+  assert.ok(mid.centerX < layout.startCenterX && mid.centerX > layout.endCenterX);
+  assert.ok(mid.centerY > layout.startCenterY && mid.centerY < layout.endCenterY);
+  assert.ok(mid.bankTiltDeg < 0, "flying left should bank negatively into the turn");
+
+  const end = computeMascotDockFlight(1, layout);
+  assert.equal(end.active, false);
+  assert.equal(end.centerX, 44);
+  assert.equal(end.centerY, 500);
+  assert.equal(end.size, 28);
+  assert.equal(end.bankTiltDeg, 0);
+});
+
+test("stepMascotDockPresence and computeMascotDockPresenceStyle animate smooth enter/exit to 0px", () => {
+  assert.equal(MASCOT_DOCK_ENTER_MS, 380);
+  assert.equal(MASCOT_DOCK_EXIT_MS, 420);
+  assert.equal(MASCOT_DOCK_STRIP_HEIGHT, 36);
+
+  // Monotonic enter 0 -> 1
+  let p = 0;
+  for (let i = 0; i < 13; i += 1) {
+    const next = stepMascotDockPresence(p, true, 32);
+    assert.ok(next >= p, "enter should increase monotonically");
+    p = next;
+  }
+  assert.equal(p, 1);
+
+  // Smooth mid-transition exit 1 -> 0
+  p = stepMascotDockPresence(1, false, 32);
+  assert.ok(p > 0.8 && p < 1);
+  // Clamping across sleep gaps
+  const afterSleep = stepMascotDockPresence(p, false, 60000);
+  assert.ok(afterSleep > 0.5, "dt must clamp to 64ms");
+  for (let i = 0; i < 16; i += 1) {
+    p = stepMascotDockPresence(p, false, 32);
+  }
+  assert.equal(p, 0);
+
+  // Style endpoints and symmetrical slide-up / slide-down mid states
+  const hidden = computeMascotDockPresenceStyle(0, true);
+  assert.equal(hidden.visible, false);
+  assert.equal(hidden.stripHeight, 0);
+  assert.equal(hidden.slideY, 4);
+  assert.equal(hidden.opacity, 0);
+  assert.equal(hidden.tiltOffsetDeg, 0);
+
+  const midEnter = computeMascotDockPresenceStyle(0.4, false);
+  assert.ok(midEnter.stripHeight > 0 && midEnter.stripHeight < 36);
+  assert.ok(midEnter.slideY > 0 && midEnter.slideY <= 4);
+  assert.ok(midEnter.ufoSize >= 24 && midEnter.ufoSize < 28);
+
+  const midExit = computeMascotDockPresenceStyle(0.5, true);
+  assert.ok(midExit.stripHeight > 0 && midExit.stripHeight < 36);
+  assert.ok(midExit.slideY > 0 && midExit.slideY <= 4);
+  assert.ok(midExit.opacity > 0 && midExit.opacity < 1);
+
+  const shown = computeMascotDockPresenceStyle(1, false);
+  assert.equal(shown.stripHeight, 36);
+  assert.equal(shown.slideY, 0);
+  assert.equal(shown.ufoSize, 28);
+  assert.equal(shown.opacity, 1);
+  assert.equal(shown.tiltOffsetDeg, 0);
 });
 
 test("continuous parametric Goddard UFO rig animates at >= 30 FPS with smooth transitions", () => {
@@ -342,20 +445,22 @@ test("continuous parametric Goddard UFO rig animates at >= 30 FPS with smooth tr
   assert.ok(blinkRig.blinkAmount > 0.85, "blink pulse should close eyelid smoothly");
   assert.ok(blinkRig.pupilScale < 0.1, "pupil should scale down while blinking");
 
-  // Geometry validity & bounded coordinates across all states
-  for (const state of ["idle", "reading", "thinking", "celebrating", blinkRig]) {
-    const geom = computeGoddardMascotGeometry(state, 78);
-    assert.equal(geom.size, 78);
-    assert.ok(geom.strokeWidth >= 1.5);
-    assert.ok(geom.strokePaths.length >= 5);
-    assert.ok(geom.fillPaths.length >= 1);
-    for (const path of [...geom.strokePaths, ...geom.fillPaths]) {
-      for (const cmd of path) {
-        if (cmd.op === "Z") continue;
-        for (const key of ["x", "y", "cx", "cy", "c1x", "c1y", "c2x", "c2y"]) {
-          if (key in cmd) {
-            assert.ok(Number.isFinite(cmd[key]), `non-finite coordinate ${key}`);
-            assert.ok(cmd[key] >= -10 && cmd[key] <= 88, `out-of-bounds coordinate ${key}=${cmd[key]}`);
+  // Geometry validity & bounded coordinates across all states and hero/docked sizes
+  for (const sz of [28, 78, 120]) {
+    for (const state of ["idle", "reading", "thinking", "celebrating", blinkRig]) {
+      const geom = computeGoddardMascotGeometry(state, sz);
+      assert.equal(geom.size, sz);
+      assert.ok(geom.strokeWidth >= 1.5 && geom.strokeWidth <= 3.8, `unexpected strokeWidth=${geom.strokeWidth} for size=${sz}`);
+      assert.ok(geom.strokePaths.length >= 5);
+      assert.ok(geom.fillPaths.length >= 1);
+      for (const path of [...geom.strokePaths, ...geom.fillPaths]) {
+        for (const cmd of path) {
+          if (cmd.op === "Z") continue;
+          for (const key of ["x", "y", "cx", "cy", "c1x", "c1y", "c2x", "c2y"]) {
+            if (key in cmd) {
+              assert.ok(Number.isFinite(cmd[key]), `non-finite coordinate ${key}`);
+              assert.ok(cmd[key] >= -12 && cmd[key] <= sz + 12, `out-of-bounds coordinate ${key}=${cmd[key]} for size=${sz}`);
+            }
           }
         }
       }

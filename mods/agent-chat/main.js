@@ -174,11 +174,17 @@ import {
   renderSourceCard,
   renderCitationPill,
   MASCOT_FRAME_MS,
+  MASCOT_CELEBRATE_MS,
+  MASCOT_DOCK_DURATION_MS,
   createGoddardMascotRig,
   stepGoddardMascotRig,
+  computeMascotDockFlight,
+  stepMascotDockPresence,
+  computeMascotDockPresenceStyle,
   renderEditorialEmptyState,
   renderGoddardMascot,
   resolveNewSessionMascotState,
+  resolveDockedMascotState,
   extractSourceCardsFromTools,
   withHexAlpha,
 } from "./editorial-ui.js";
@@ -398,7 +404,7 @@ export default class AgentChat extends View {
     this.logger = createModLogger("agent-chat");
     this.scrollHandle = ScrollHandle.new();
     this.composer = TextareaState.new({
-      placeholder: "Reply to agent… (Enter to send, Shift+Enter for newline, / for commands)",
+      placeholder: "Type a prompt...",
       rows: 1,
     });
     this.composer.set_soft_wrap?.(true);
@@ -603,6 +609,15 @@ export default class AgentChat extends View {
     this.workingPulse = 0;
     this.breathPhase = 0;
     this.mascotRig = createGoddardMascotRig("idle", Date.now());
+    this.wasAgentWorking = false;
+    this.mascotCelebrateUntil = 0;
+    this.rootWidth = 0;
+    this.rootHeight = 0;
+    this.mascotEmptyReadyChatKey = null;
+    this.mascotDockFlight = null;
+    this.mascotDockPresence = 0;
+    this.mascotDockLastNow = 0;
+    this.lastWorkingActivity = null;
     this.shimmerNow = Date.now();
     this.seenRowIds = new Set();
     this.rowEnterTimes = new Map();
@@ -703,6 +718,11 @@ export default class AgentChat extends View {
     try { this.pasteCaretTask?.cancel(); } catch {}
     this.scrollFollowUpTask = null;
     this.hoveredCheckpointId = null;
+    this.mascotEmptyReadyChatKey = null;
+    this.mascotDockFlight = null;
+    this.mascotDockPresence = 0;
+    this.mascotDockLastNow = 0;
+    this.lastWorkingActivity = null;
     this.composerFocusTask = null;
     this.loadingRevealTask = null;
     this.loadingTranscript = false;
@@ -867,12 +887,28 @@ export default class AgentChat extends View {
       (this.visibleRows?.length || 0) === 0 &&
       this.loadingStartedAt > 0 &&
       (now - this.loadingStartedAt) >= LOADING_INDICATOR_DELAY_MS;
+    const resolvedCtx = this.resolveCurrentContext();
+    const activeAgent = resolvedCtx.agent || this.activeAgent;
     const isThinking =
-      this.activeAgent?.status === "working" ||
+      activeAgent?.status === "working" ||
       this.sending ||
       now < this.awaitingReplyUntil;
+    const isAgentWorking = isThinking;
+    if (
+      this.wasAgentWorking &&
+      !isAgentWorking &&
+      activeAgent?.status === "done" &&
+      (this.visibleRows?.length || 0) > 0
+    ) {
+      this.mascotCelebrateUntil = now + MASCOT_CELEBRATE_MS;
+    }
+    this.wasAgentWorking = Boolean(isAgentWorking);
+
     let isMascotActive = false;
-    if ((this.visibleRows?.length || 0) === 0 && this.activeAgent) {
+    if ((this.visibleRows?.length || 0) === 0 && activeAgent) {
+      this.mascotDockPresence = 0;
+      this.mascotDockLastNow = 0;
+      this.lastWorkingActivity = null;
       const emptyState = resolveEmptyViewportState({
         visibleRowCount: 0,
         loadingTranscript: this.loadingTranscript,
@@ -883,11 +919,60 @@ export default class AgentChat extends View {
         const targetState = resolveNewSessionMascotState({
           emptyState,
           composerHasText: this.composerHasText,
-          isWorking: this.activeAgent?.status === "working",
+          isWorking: activeAgent?.status === "working",
           isSending: this.sending,
         });
         stepGoddardMascotRig(this.mascotRig, targetState, now);
         isMascotActive = true;
+      }
+    } else if ((this.visibleRows?.length || 0) > 0 && activeAgent) {
+      if (this.mascotEmptyReadyChatKey === this.activeAgentKey && !this.mascotDockFlight) {
+        this.startMascotDockFlight(now);
+      }
+      if (
+        this.mascotDockFlight &&
+        (now - this.mascotDockFlight.startedAt) >= this.mascotDockFlight.durationMs
+      ) {
+        this.mascotDockFlight = null;
+      }
+      const activity = describeWorkingActivity({
+        agent: activeAgent,
+        tab: null,
+        groupedItems: this.groupedItems,
+        sending: this.sending,
+        awaitingReply: now < this.awaitingReplyUntil,
+        startedAt: this.workingStartedAt,
+        now,
+      });
+      if (activity) {
+        this.lastWorkingActivity = {
+          shimmerText: activity.shimmerText,
+          detail: activity.detail,
+          elapsedText: activity.elapsedText,
+        };
+      }
+      const wantDockVisible = Boolean(activity || this.mascotDockFlight);
+      const dockDt = this.mascotDockLastNow > 0
+        ? Math.max(0, Math.min(64, now - this.mascotDockLastNow))
+        : MASCOT_FRAME_MS;
+      if (wantDockVisible || this.mascotDockPresence > 0) {
+        this.mascotDockLastNow = now;
+        this.mascotDockPresence = stepMascotDockPresence(
+          this.mascotDockPresence,
+          wantDockVisible,
+          dockDt,
+        );
+        const targetState = resolveDockedMascotState({
+          activity,
+          composerHasText: this.composerHasText,
+          celebratingUntil: this.mascotCelebrateUntil,
+          now,
+        });
+        stepGoddardMascotRig(this.mascotRig, targetState, now);
+        isMascotActive = true;
+      } else {
+        this.mascotDockLastNow = 0;
+        this.lastWorkingActivity = null;
       }
     }
     if (!isThinking && !isLoadingShimmer && !hasEnteringRows && !isMascotActive) return;
@@ -1260,6 +1345,13 @@ export default class AgentChat extends View {
     this.activeTabId = tabId;
     this.activeSpaceFolder = spaceFolder || "";
     this.activeSpaceMachine = spaceMachine || null;
+    this.mascotEmptyReadyChatKey = null;
+    this.mascotDockFlight = null;
+    this.mascotDockPresence = 0;
+    this.mascotDockLastNow = 0;
+    this.lastWorkingActivity = null;
+    this.wasAgentWorking = false;
+    this.mascotCelebrateUntil = 0;
     this.refreshGate.bumpEpoch();
     this.cancelPendingComposerFocus();
     this.cancelLoadingRevealTask();
@@ -2857,6 +2949,13 @@ export default class AgentChat extends View {
       this.slashOutputs = [...(this.slashOutputs || []).slice(-11), entry];
       this.rebuildVisibleRows();
     } else if (chatKey) {
+      if (
+        (this.visibleRows?.length || 0) === 0 &&
+        this.mascotEmptyReadyChatKey === chatKey &&
+        !this.mascotDockFlight
+      ) {
+        this.startMascotDockFlight(Date.now());
+      }
       let baseUserCount = 0;
       for (const it of this.groupedItems || []) {
         if (it?.kind === "user") baseUserCount += 1;
@@ -4527,77 +4626,197 @@ export default class AgentChat extends View {
     }
   }
 
-  renderWorkingBanner(agent, t, activeTab = null) {
+  startMascotDockFlight(now = Date.now()) {
+    if (!this.activeAgentKey || this.mascotEmptyReadyChatKey !== this.activeAgentKey || this.mascotDockFlight) {
+      return null;
+    }
+    const w = Math.max(320, this.rootWidth || this.contentWidth || 720);
+    const composerH = Math.max(56, this.composerShellHeight || 108);
+    const rootH = this.rootHeight > 0
+      ? this.rootHeight
+      : (44 + Math.max(180, this.viewportHeight || 420) + composerH);
+    const emptyVpH = Math.max(180, rootH - 44 - composerH);
+    const startCenterX = w / 2;
+    const startCenterY = 44 + Math.max(76, emptyVpH / 2 - 29);
+
+    this.mascotDockFlight = {
+      chatKey: this.activeAgentKey,
+      startedAt: now,
+      durationMs: MASCOT_DOCK_DURATION_MS,
+      startCenterX,
+      startCenterY,
+      startSize: 120,
+      endSize: 28,
+    };
+    this.mascotDockPresence = 1;
+    this.mascotDockLastNow = now;
+    this.mascotEmptyReadyChatKey = null;
+    return this.mascotDockFlight;
+  }
+
+  getActiveMascotFlightFrame(now = Date.now()) {
+    const flight = this.mascotDockFlight;
+    if (!flight || flight.chatKey !== this.activeAgentKey) return null;
+    const progress = (now - flight.startedAt) / Math.max(1, flight.durationMs);
+    if (progress >= 1) return null;
+
+    const pad = this.columnPad();
+    const composerH = Math.max(56, this.composerShellHeight || 108);
+    const rootH = this.rootHeight > 0
+      ? this.rootHeight
+      : (44 + Math.max(180, this.viewportHeight || 420) + 36 + composerH);
+    const endCenterX = pad + 14;
+    const endCenterY = Math.max(80, rootH - composerH - 18);
+
+    return computeMascotDockFlight(progress, {
+      ...flight,
+      endCenterX,
+      endCenterY,
+    });
+  }
+
+  renderWorkingBanner(agent, t, activeTab = null, { hideDockedMascot = false } = {}) {
+    const now = Date.now();
     const activity = describeWorkingActivity({
       agent,
       tab: activeTab,
       groupedItems: this.groupedItems,
       sending: this.sending,
-      awaitingReply: Date.now() < this.awaitingReplyUntil,
+      awaitingReply: now < this.awaitingReplyUntil,
       startedAt: this.workingStartedAt,
+      now,
     });
-    if (!activity) return null;
+    if (activity) {
+      this.lastWorkingActivity = {
+        shimmerText: activity.shimmerText,
+        detail: activity.detail,
+        elapsedText: activity.elapsedText,
+      };
+    }
+    const showDockedMascot = (this.visibleRows?.length || 0) > 0 && Boolean(agent);
+    const wantVisible = Boolean(activity || hideDockedMascot);
+    const rawPresence = hideDockedMascot
+      ? 1
+      : wantVisible
+        ? Math.max(this.mascotDockPresence || 0, 0.08)
+        : (this.mascotDockPresence || 0);
+    if (!wantVisible && rawPresence <= 0.001) return null;
 
+    const style = computeMascotDockPresenceStyle(rawPresence, !wantVisible);
+    if (!wantVisible && style.stripHeight <= 0) return null;
+
+    const displayActivity = activity || (!wantVisible && rawPresence > 0.001 ? this.lastWorkingActivity : null);
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
     const pad = this.columnPad();
-    const shimmerChars = computeTextShimmerColors(activity.shimmerText || "Working", {
-      now: this.shimmerNow || Date.now(),
-      baseColor: p.inkMuted,
-      highlightColor: p.inkPrimary,
-    });
+    const dockedState = showDockedMascot
+      ? resolveDockedMascotState({
+          activity,
+          composerHasText: this.composerHasText,
+          celebratingUntil: this.mascotCelebrateUntil,
+          now,
+        })
+      : "idle";
+    const dockedRig = this.mascotRig
+      ? {
+          ...this.mascotRig,
+          floatY: (Number(this.mascotRig.floatY) || 0) + style.offsetY,
+          tiltDeg: (Number(this.mascotRig.tiltDeg) || 0) + style.tiltOffsetDeg,
+        }
+      : null;
+    const mascotColor = style.opacity >= 0.995
+      ? p.inkSecondary
+      : withHexAlpha(p.inkSecondary, style.opacity);
+    const shimmerChars = displayActivity
+      ? computeTextShimmerColors(displayActivity.shimmerText || "Working", {
+          now: this.shimmerNow || now,
+          baseColor: p.inkMuted,
+          highlightColor: p.inkPrimary,
+        })
+      : [];
 
     return div()
       .id("agent-chat-working")
       .w_full()
+      .h(Math.max(wantVisible ? 1 : 0, style.stripHeight))
+      .overflow_hidden()
       .pl(pad)
       .pr(pad)
-      .pt(6)
-      .pb(6)
+      .flex()
+      .items_start()
       .flex_none()
       .child(
         h_flex()
+          .h(36)
           .items_center()
           .gap(8)
-          .child(
-            h_flex()
-              .id("agent-chat-working-shimmer")
-              .items_center()
-              .gap(0)
-              .flex_none()
-              .children(
-                shimmerChars.map((ch) =>
+          .mt(style.slideY)
+          .opacity(style.opacity)
+          .when(showDockedMascot, (row) =>
+            row.child(
+              hideDockedMascot
+                ? div().id("agent-chat-mascot-dock-placeholder").w(28).h(28).flex_shrink_0()
+                : div()
+                    .w(28)
+                    .h(28)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(
+                      renderGoddardMascot({
+                        modName: "agent-chat",
+                        state: dockedState,
+                        rig: dockedRig,
+                        size: style.ufoSize,
+                        color: mascotColor,
+                        palette: p,
+                      }),
+                    ),
+            ),
+          )
+          .when(Boolean(displayActivity), (row) =>
+            row
+              .child(
+                h_flex()
+                  .id("agent-chat-working-shimmer")
+                  .items_center()
+                  .gap(0)
+                  .flex_none()
+                  .children(
+                    shimmerChars.map((ch) =>
+                      div()
+                        .font_family(fonts.sans)
+                        .text_size(12.5)
+                        .font_medium()
+                        .text_color(ch.color)
+                        .child(ch.char),
+                    ),
+                  ),
+              )
+              .when(Boolean(displayActivity.detail), (el) =>
+                el.child(
                   div()
+                    .max_w(320)
+                    .min_w(0)
+                    .truncate()
+                    .font_family(fonts.mono)
+                    .text_size(11.5)
+                    .text_color(p.inkMuted)
+                    .child(displayActivity.detail),
+                ),
+              )
+              .when(Boolean(displayActivity.elapsedText), (el) =>
+                el.child(
+                  div()
+                    .id("agent-chat-working-elapsed")
+                    .flex_none()
                     .font_family(fonts.sans)
-                    .text_size(12.5)
-                    .font_medium()
-                    .text_color(ch.color)
-                    .child(ch.char),
+                    .text_size(12)
+                    .text_color(p.inkMuted)
+                    .child(displayActivity.elapsedText),
                 ),
               ),
-          )
-          .when(Boolean(activity.detail), (el) =>
-            el.child(
-              div()
-                .max_w(320)
-                .min_w(0)
-                .truncate()
-                .font_family(fonts.mono)
-                .text_size(11.5)
-                .text_color(p.inkMuted)
-                .child(activity.detail),
-            ),
-          )
-          .when(Boolean(activity.elapsedText), (el) =>
-            el.child(
-              div()
-                .id("agent-chat-working-elapsed")
-                .flex_none()
-                .font_family(fonts.sans)
-                .text_size(12)
-                .text_color(p.inkMuted)
-                .child(activity.elapsedText),
-            ),
           ),
       );
   }
@@ -7467,7 +7686,7 @@ export default class AgentChat extends View {
               mediaEl: renderGoddardMascot({
                 modName: "agent-chat",
                 state: "idle",
-                size: 64,
+                size: 96,
                 palette: p,
               }),
               title: "No active agent in this tab",
@@ -7499,7 +7718,12 @@ export default class AgentChat extends View {
       }
 
       const hasEarlier = (this.groupedItems?.length || 0) > (this.visibleRows?.length || 0);
-      const workingBannerEl = this.renderWorkingBanner(agent, t, activeTab);
+      const flightFrame = this.visibleRows.length > 0
+        ? this.getActiveMascotFlightFrame(Date.now())
+        : null;
+      const workingBannerEl = this.renderWorkingBanner(agent, t, activeTab, {
+        hideDockedMascot: Boolean(flightFrame),
+      });
       const blockedCardEl = this.blockedCard ? this.renderBlockedCard(t, mono, cx) : null;
       const latestLinksEl = !blockedCardEl ? this.renderLatestLinksBar(t) : null;
       const queuedCardEl = this.renderQueuedMessagesCard(activeTab, agent, t, cx);
@@ -7514,6 +7738,13 @@ export default class AgentChat extends View {
         .size_full()
         .min_w(0)
         .bg(p.surface)
+        .on_size_change((size) => {
+          const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
+          const w = Math.round((size?.width || 0) / zoom);
+          const h = Math.round((size?.height || 0) / zoom);
+          if (w > 0) this.rootWidth = w;
+          if (h > 0) this.rootHeight = h;
+        })
         .on_drop((e, dropCx) => this.addAttachedFiles(e?.paths, dropCx))
         .child(this.renderHeader(agent, t, mono, cx))
         .when(hasEarlier, (el) =>
@@ -7645,7 +7876,7 @@ export default class AgentChat extends View {
                         modName: "agent-chat",
                         state: "thinking",
                         rig: this.mascotRig,
-                        size: 72,
+                        size: 104,
                         palette: p,
                       }),
                     )
@@ -7666,6 +7897,7 @@ export default class AgentChat extends View {
                     ),
                 );
               }
+              this.mascotEmptyReadyChatKey = this.activeAgentKey;
               const mascotState = resolveNewSessionMascotState({
                 emptyState,
                 composerHasText: this.composerHasText,
@@ -7678,13 +7910,13 @@ export default class AgentChat extends View {
                     modName: "agent-chat",
                     state: mascotState,
                     rig: this.mascotRig,
-                    size: 78,
+                    size: 120,
                     palette: p,
                   }),
-                  title: `${agentDisplayName(agent)} is ready`,
+                  title: "Ready for launch",
                   subtitle: mascotState === "reading"
                     ? "Listening… press Enter to send or switch to Terminal anytime."
-                    : "Ask a follow-up question below or switch to Terminal anytime.",
+                    : "Describe a task below or switch to Terminal anytime.",
                   palette: p,
                   sansFont: fonts.sans,
                 })
@@ -7847,6 +8079,32 @@ export default class AgentChat extends View {
         .when(Boolean(latestLinksEl), (el) => el.child(latestLinksEl))
         .when(Boolean(queuedCardEl), (el) => el.child(queuedCardEl))
         .child(this.renderComposer(agent, pane, t, mono, cx))
+        .when(Boolean(flightFrame), (el) => {
+          const flightRig = this.mascotRig
+            ? {
+                ...this.mascotRig,
+                tiltDeg: (Number(this.mascotRig.tiltDeg) || 0) + flightFrame.bankTiltDeg,
+              }
+            : null;
+          return el.child(
+            div()
+              .id("agent-chat-mascot-flight")
+              .absolute()
+              .left(flightFrame.left)
+              .top(flightFrame.top)
+              .w(flightFrame.size)
+              .h(flightFrame.size)
+              .child(
+                renderGoddardMascot({
+                  modName: "agent-chat",
+                  state: "thinking",
+                  rig: flightRig,
+                  size: flightFrame.size,
+                  palette: p,
+                }),
+              ),
+          );
+        })
         .when(Boolean(slashPopover), (el) =>
           el.child(
             div()
