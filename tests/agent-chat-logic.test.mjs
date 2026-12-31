@@ -101,6 +101,7 @@ import {
   removeAttachedPath,
   resolveActiveModelState,
   resolveEmptyViewportState,
+  canArmMascotEmptyReady,
   resolveModelTriggerAnchor,
   MODEL_POPOVER_MAIN_WIDTH,
   MODEL_SUBMENU_CLOSE_DELAY_MS,
@@ -445,6 +446,54 @@ test("planSessionLocateTransition switches, clears stale sessions on restart/emp
       foregroundIsShell: true,
     }),
     { action: "clear", path: null, sessionId: null, source: "foreground-shell", pid: null },
+  );
+
+  // 10. Brand-new empty session (no currentPath/currentSessionId) discovering pid-empty or
+  //     presence-lock-empty keeps the active state (never clears optimistic messages or dock flight)
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: null,
+      currentSessionId: null,
+      currentPid: null,
+      located: { path: null, sessionId: "first-sess", source: "pid-empty" },
+      livePids: [5005],
+      liveAgentPid: 5005,
+    }),
+    { action: "keep", path: null, sessionId: "first-sess", source: "pid-empty", pid: 5005 },
+  );
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: null,
+      currentSessionId: null,
+      currentPid: 100,
+      located: { path: null, sessionId: "first-agy", source: "presence-lock-empty" },
+      livePids: [309, 100],
+      liveAgentPid: 309,
+    }),
+    { action: "keep", path: null, sessionId: "first-agy", source: "presence-lock-empty", pid: 309 },
+  );
+
+  // 11. Replacing an existing empty sessionId (s1 -> s2 or PID restart on s1) still clears
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: null,
+      currentSessionId: "s1",
+      currentPid: 1001,
+      located: { path: null, sessionId: "s2", source: "pid-empty" },
+      livePids: [1001],
+    }),
+    { action: "clear", path: null, sessionId: "s2", source: "pid-empty", pid: 1001 },
+  );
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: null,
+      currentSessionId: "s1",
+      currentPid: 1001,
+      located: { path: null, sessionId: "s1", source: "presence-lock-empty" },
+      livePids: [2002],
+      liveAgentPid: 2002,
+    }),
+    { action: "clear", path: null, sessionId: "s1", source: "presence-lock-empty", pid: 2002 },
   );
 });
 
@@ -3432,4 +3481,28 @@ test("shouldCloseModelSubmenu respects quickMenu, row hover, submenu hover, and 
   assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "model", filterFocused: true }), false);
   assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "effort", filterFocused: true }), true);
   assert.equal(shouldCloseModelSubmenu({ activeQuickMenu: "model", modelSubmenu: "model" }), true);
+});
+
+test("canArmMascotEmptyReady enforces one-shot launch arming per empty session", () => {
+  assert.equal(
+    canArmMascotEmptyReady({
+      activeAgentKey: "tb-a::t1",
+      visibleRowCount: 0,
+      emptyState: "ready",
+      hasActiveFlight: false,
+      playedChatKey: null,
+      isSending: false,
+      hasPendingUserMessages: false,
+    }),
+    true,
+  );
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: null }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", visibleRowCount: 1 }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", emptyState: "loading_clean" }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", emptyState: "loading_indicator" }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", hasActiveFlight: true }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", playedChatKey: "tb-a::t1" }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", isSending: true }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", hasPendingUserMessages: true }), false);
+  assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-b::t2", playedChatKey: "tb-a::t1" }), true);
 });

@@ -3944,4 +3944,194 @@ describe("AgentChat end-to-end functional flows", () => {
 
     view.close();
   });
+
+  it("never replays the initial UFO dock flight when transcript discovery, empty-lock backfill, or transient empty frames race with the first send", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "goddard-flight-once-"));
+    const prevDateNow = Date.now;
+    let fakeNow = 2_000_000;
+    Date.now = () => fakeNow;
+    const prevWindow = globalThis.window;
+    globalThis.window = {
+      paint_path() {},
+      theme() { return mockState.theme; },
+      active: true,
+      visible: true,
+    };
+
+    try {
+      const firstJsonl = path.join(tmpDir, "first.jsonl");
+      const secondJsonl = path.join(tmpDir, "second.jsonl");
+      const jsonlBody =
+        `${JSON.stringify({ type: "user", message: { role: "user", content: "Hello" } })}\n` +
+        `${JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Hi!" }] } })}\n`;
+      await fs.writeFile(firstJsonl, jsonlBody, "utf8");
+      await fs.writeFile(secondJsonl, jsonlBody, "utf8");
+
+      mockState.appHome = tmpDir;
+      let currentLocate = { located: null, livePids: [4040], liveAgentPid: 4040 };
+      let shouldFailSend = false;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "send" && shouldFailSend) {
+          throw new Error("send timed out");
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "done" }],
+      });
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.locateSession = async () => currentLocate;
+      await cx.flush();
+
+      view.activeAgent = mockState.agents[0];
+      view.activeAgentKey = "tb-a::t1";
+      view.composerDraftKey = "tb-a::t1";
+      view.loadingTranscript = false;
+      view.visibleRows = [];
+      view.groupedItems = [];
+      view.render(cx);
+      assert.equal(view.mascotEmptyReadyChatKey, "tb-a::t1");
+
+      // 1. Failed first send resets flight state so retrying launches the flight once cleanly
+      shouldFailSend = true;
+      await view.dispatchMessageToAgent({
+        agentAddress: "t1",
+        chatKey: "tb-a::t1",
+        text: "Hello",
+        rawText: "Hello",
+        cx,
+      });
+      await cx.flush();
+      assert.equal(view.visibleRows.length, 0);
+      assert.equal(view.mascotDockFlight, null);
+      assert.equal(view.mascotDockFlightPlayedChatKey, null);
+      assert.equal(view.mascotDockPresence, 0);
+      shouldFailSend = false;
+      view.render(cx);
+      assert.equal(view.mascotEmptyReadyChatKey, "tb-a::t1");
+
+      // 2. Async switch race during Flight #1 (prevPath === null -> firstJsonl while readIncrementalTranscript is paused)
+      const flight1Start = fakeNow;
+      await view.dispatchMessageToAgent({
+        agentAddress: "t1",
+        chatKey: "tb-a::t1",
+        text: "Hello",
+        rawText: "Hello",
+        cx,
+      });
+      await cx.flush();
+      assert.ok(view.mascotDockFlight, "Flight #1 should launch on first send");
+      assert.equal(view.mascotDockFlight.startedAt, flight1Start);
+      assert.equal(view.mascotDockFlightPlayedChatKey, "tb-a::t1");
+      assert.equal(view.visibleRows.length, 1);
+
+      let releaseRead;
+      const origReadIncremental = view.readIncrementalTranscript.bind(view);
+      view.readIncrementalTranscript = async (...args) => {
+        await new Promise((resolve) => { releaseRead = resolve; });
+        return origReadIncremental(...args);
+      };
+
+      fakeNow += 150;
+      currentLocate = {
+        located: { path: firstJsonl, sessionId: "sess-1", source: "pid" },
+        livePids: [4040],
+        liveAgentPid: 4040,
+      };
+      const refreshPromise = view.refreshTranscript(cx, { forceLocate: true });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      // While suspended in await readIncrementalTranscript, tick & render must NOT clear visibleRows or re-arm
+      view.onBreathTick(cx);
+      view.render(cx);
+      assert.equal(view.visibleRows.length, 1, "optimistic row must stay visible during initial JSONL switch");
+      assert.equal(view.mascotDockPresence, 1, "dock presence must remain 1 during Flight #1");
+      assert.equal(view.mascotEmptyReadyChatKey, null, "must not re-arm during Flight #1");
+      assert.equal(view.mascotDockFlight.startedAt, flight1Start, "Flight #1 must remain active untouched");
+
+      releaseRead();
+      await refreshPromise;
+      view.readIncrementalTranscript = origReadIncremental;
+
+      // Flight #1 completes (>= 520ms) and NEVER replays
+      fakeNow += 450;
+      view.onBreathTick(cx);
+      assert.equal(view.mascotDockFlight, null);
+      for (let i = 0; i < 4; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+        view.render(cx);
+        assert.equal(view.mascotDockFlight, null, "Flight #2 must never launch after Flight #1 finishes");
+      }
+
+      // 3. Transient empty-row dip after Flight #1 completed does NOT re-arm or replay
+      view.visibleRows = [];
+      view.render(cx);
+      assert.equal(view.mascotEmptyReadyChatKey, null);
+      view.visibleRows = [{ id: "u1", kind: "user", text: "Hello" }];
+      view.onBreathTick(cx);
+      assert.equal(view.mascotDockFlight, null);
+
+      // 4. Genuine session reset restores launch flight for the new empty session
+      view.resetActiveSessionToEmpty("tb-a::t1", "t1", "claude", { sessionId: null, source: null, pid: null });
+      assert.equal(view.mascotDockFlightPlayedChatKey, null);
+      assert.equal(view.mascotEmptyReadyChatKey, null);
+      view.loadingTranscript = false;
+      view.render(cx);
+      assert.equal(view.mascotEmptyReadyChatKey, "tb-a::t1");
+
+      // 5. Brand-new agy presence-lock-empty discovery after first send preserves Flight #1 & optimistic row
+      mockState.agents[0].app = "antigravity";
+      currentLocate = {
+        located: { path: null, sessionId: "conv-1", source: "presence-lock-empty" },
+        livePids: [4040],
+        liveAgentPid: 4040,
+      };
+      const agyFlightStart = fakeNow;
+      await view.dispatchMessageToAgent({
+        agentAddress: "t1",
+        chatKey: "tb-a::t1",
+        text: "Hello agy",
+        rawText: "Hello agy",
+        cx,
+      });
+      await cx.flush();
+      assert.ok(view.mascotDockFlight);
+      assert.equal(view.mascotDockFlight.startedAt, agyFlightStart);
+      assert.equal(view.visibleRows.length, 1);
+
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionId, "conv-1");
+      assert.equal(view.sessionSource, "presence-lock-empty");
+      assert.equal(view.visibleRows.length, 1, "presence-lock-empty backfill must not wipe optimistic row");
+      assert.ok(view.mascotDockFlight && view.mascotDockFlight.startedAt === agyFlightStart);
+
+      // Later JSONL appears and Flight #1 finishes -> still no Flight #2
+      currentLocate = {
+        located: { path: secondJsonl, sessionId: "conv-1", source: "presence-lock" },
+        livePids: [4040],
+        liveAgentPid: 4040,
+      };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      fakeNow += 600;
+      view.onBreathTick(cx);
+      assert.equal(view.mascotDockFlight, null);
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      view.render(cx);
+      assert.equal(view.mascotDockFlight, null, "no Flight #2 after presence-lock-empty -> jsonl");
+
+      view.close();
+    } finally {
+      Date.now = prevDateNow;
+      globalThis.window = prevWindow;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

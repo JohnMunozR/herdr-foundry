@@ -58,6 +58,7 @@ import {
   buildModelSwitchCommand,
   buildPieWedgePoints,
   buildScopedTextViewId,
+  canArmMascotEmptyReady,
   canAutoFlushQueuedMessage,
   clampSelectionRange,
   composeActionMessage,
@@ -664,6 +665,7 @@ export default class AgentChat extends View {
     this.rootHeight = 0;
     this.mascotEmptyReadyChatKey = null;
     this.mascotDockFlight = null;
+    this.mascotDockFlightPlayedChatKey = null;
     this.mascotDockPresence = 0;
     this.mascotDockLastNow = 0;
     this.lastWorkingActivity = null;
@@ -781,6 +783,7 @@ export default class AgentChat extends View {
     this.hoveredCheckpointId = null;
     this.mascotEmptyReadyChatKey = null;
     this.mascotDockFlight = null;
+    this.mascotDockFlightPlayedChatKey = null;
     this.mascotDockPresence = 0;
     this.mascotDockLastNow = 0;
     this.lastWorkingActivity = null;
@@ -1027,9 +1030,17 @@ export default class AgentChat extends View {
 
     let isMascotActive = false;
     if ((this.visibleRows?.length || 0) === 0 && activeAgent) {
-      this.mascotDockPresence = 0;
-      this.mascotDockLastNow = 0;
-      this.lastWorkingActivity = null;
+      if (
+        this.mascotDockFlight &&
+        (now - this.mascotDockFlight.startedAt) >= this.mascotDockFlight.durationMs
+      ) {
+        this.mascotDockFlight = null;
+      }
+      if (!this.mascotDockFlight) {
+        this.mascotDockPresence = 0;
+        this.mascotDockLastNow = 0;
+        this.lastWorkingActivity = null;
+      }
       const emptyState = resolveEmptyViewportState({
         visibleRowCount: 0,
         loadingTranscript: this.loadingTranscript,
@@ -1047,14 +1058,18 @@ export default class AgentChat extends View {
         isMascotActive = true;
       }
     } else if ((this.visibleRows?.length || 0) > 0 && activeAgent) {
-      if (this.mascotEmptyReadyChatKey === this.activeAgentKey && !this.mascotDockFlight) {
-        this.startMascotDockFlight(now);
-      }
       if (
         this.mascotDockFlight &&
         (now - this.mascotDockFlight.startedAt) >= this.mascotDockFlight.durationMs
       ) {
         this.mascotDockFlight = null;
+      }
+      if (
+        this.mascotEmptyReadyChatKey === this.activeAgentKey &&
+        !this.mascotDockFlight &&
+        this.mascotDockFlightPlayedChatKey !== this.activeAgentKey
+      ) {
+        this.startMascotDockFlight(now);
       }
       const activity = describeWorkingActivity({
         agent: activeAgent,
@@ -1482,6 +1497,7 @@ export default class AgentChat extends View {
     this.lastWorkingActivity = null;
     this.mascotDockFlight = null;
     this.mascotEmptyReadyChatKey = null;
+    this.mascotDockFlightPlayedChatKey = null;
     if (chatKey) {
       this.transcriptCache?.delete?.(chatKey);
       this.pendingUserMessages?.delete?.(chatKey);
@@ -1521,6 +1537,7 @@ export default class AgentChat extends View {
     this.activeSpaceMachine = spaceMachine || null;
     this.mascotEmptyReadyChatKey = null;
     this.mascotDockFlight = null;
+    this.mascotDockFlightPlayedChatKey = null;
     this.mascotDockPresence = 0;
     this.mascotDockLastNow = 0;
     this.lastWorkingActivity = null;
@@ -1737,15 +1754,29 @@ export default class AgentChat extends View {
           this.cancelLocateRetryTask();
           const prevPath = this.sessionPath;
           this.groupedItems = [];
-          this.visibleRows = [];
-          this.seenRowIds = new Set();
-          this.hasLoadedInitialRows = false;
           this.blockedCard = null;
-          this.slashOutputs = [];
-          if (chatKey) {
-            this.transcriptCache?.delete?.(chatKey);
-            if (prevPath) {
+          if (prevPath) {
+            this.visibleRows = [];
+            this.seenRowIds = new Set();
+            this.hasLoadedInitialRows = false;
+            this.slashOutputs = [];
+            this.mascotDockFlight = null;
+            this.mascotEmptyReadyChatKey = null;
+            this.mascotDockFlightPlayedChatKey = null;
+            this.loadingTranscript = true;
+            this.loadingStartedAt = Date.now();
+            if (chatKey) {
+              this.transcriptCache?.delete?.(chatKey);
               this.pendingUserMessages?.delete?.(chatKey);
+            }
+          } else {
+            if (chatKey) {
+              this.transcriptCache?.delete?.(chatKey);
+            }
+            this.rebuildVisibleRows();
+            if (this.visibleRows.length === 0) {
+              this.seenRowIds = new Set();
+              this.hasLoadedInitialRows = false;
             }
           }
           this.sessionPath = decision.path;
@@ -1768,6 +1799,7 @@ export default class AgentChat extends View {
           if (located?.path) this.cancelLocateRetryTask();
           if (decision.pid) this.sessionPid = decision.pid;
           if (decision.sessionId && !this.sessionId) this.sessionId = decision.sessionId;
+          if (decision.source && !this.sessionSource) this.sessionSource = decision.source;
           if (decision.path) {
             publishAgentSessionPath(agent.address, decision.path, decision.sessionId || "", cwd);
           }
@@ -3214,13 +3246,6 @@ export default class AgentChat extends View {
       this.slashOutputs = [...(this.slashOutputs || []).slice(-11), entry];
       this.rebuildVisibleRows();
     } else if (chatKey) {
-      if (
-        (this.visibleRows?.length || 0) === 0 &&
-        this.mascotEmptyReadyChatKey === chatKey &&
-        !this.mascotDockFlight
-      ) {
-        this.startMascotDockFlight(Date.now());
-      }
       let baseUserCount = 0;
       for (const it of this.groupedItems || []) {
         if (it?.kind === "user") baseUserCount += 1;
@@ -3235,6 +3260,14 @@ export default class AgentChat extends View {
         seq: this.optimisticMsgSeq,
       });
       if (optimisticMsg) {
+        const shouldLaunchFlight =
+          (this.visibleRows?.length || 0) === 0 &&
+          this.mascotEmptyReadyChatKey === chatKey &&
+          !this.mascotDockFlight &&
+          this.mascotDockFlightPlayedChatKey !== chatKey;
+        if (shouldLaunchFlight) {
+          this.startMascotDockFlight(Date.now());
+        }
         this.addPendingUserMessage(chatKey, optimisticMsg);
         this.rebuildVisibleRows();
         this.scrollToBottom(cx);
@@ -3253,6 +3286,14 @@ export default class AgentChat extends View {
       if (optimisticMsg && chatKey) {
         this.removePendingUserMessage(chatKey, optimisticMsg.id);
         this.rebuildVisibleRows();
+        if ((this.visibleRows?.length || 0) === 0) {
+          this.mascotDockFlight = null;
+          this.mascotDockPresence = 0;
+          this.mascotDockLastNow = 0;
+          if (this.mascotDockFlightPlayedChatKey === chatKey) {
+            this.mascotDockFlightPlayedChatKey = null;
+          }
+        }
       }
       if (fromQueueItem && chatKey) {
         this.messageQueue.unshift(chatKey, fromQueueItem);
@@ -4742,7 +4783,12 @@ export default class AgentChat extends View {
   }
 
   startMascotDockFlight(now = Date.now()) {
-    if (!this.activeAgentKey || this.mascotEmptyReadyChatKey !== this.activeAgentKey || this.mascotDockFlight) {
+    if (
+      !this.activeAgentKey ||
+      this.mascotEmptyReadyChatKey !== this.activeAgentKey ||
+      this.mascotDockFlight ||
+      this.mascotDockFlightPlayedChatKey === this.activeAgentKey
+    ) {
       return null;
     }
     const w = Math.max(320, this.rootWidth || this.contentWidth || 720);
@@ -4766,6 +4812,7 @@ export default class AgentChat extends View {
     this.mascotDockPresence = 1;
     this.mascotDockLastNow = now;
     this.mascotEmptyReadyChatKey = null;
+    this.mascotDockFlightPlayedChatKey = this.activeAgentKey;
     return this.mascotDockFlight;
   }
 
@@ -8141,7 +8188,19 @@ export default class AgentChat extends View {
                     ),
                 );
               }
-              this.mascotEmptyReadyChatKey = this.activeAgentKey;
+              if (
+                canArmMascotEmptyReady({
+                  activeAgentKey: this.activeAgentKey,
+                  visibleRowCount: this.visibleRows.length,
+                  emptyState,
+                  hasActiveFlight: Boolean(this.mascotDockFlight),
+                  playedChatKey: this.mascotDockFlightPlayedChatKey,
+                  isSending: this.sending,
+                  hasPendingUserMessages: this.getActivePendingUserMessages().length > 0,
+                })
+              ) {
+                this.mascotEmptyReadyChatKey = this.activeAgentKey;
+              }
               const mascotState = resolveNewSessionMascotState({
                 emptyState,
                 composerHasText: this.composerHasText,

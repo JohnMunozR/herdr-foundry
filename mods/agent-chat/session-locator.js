@@ -319,7 +319,8 @@ export function planSessionLocateTransition({
     (located.source === "pid-empty" || located.source === "presence-lock-empty")
   ) {
     const nextSessionId = located.sessionId || null;
-    if (currentPath || currentSessionId !== nextSessionId || pidChanged) {
+    const hadSessionId = Boolean(currentSessionId);
+    if (currentPath || (hadSessionId && (currentSessionId !== nextSessionId || pidChanged))) {
       return {
         action: "clear",
         path: null,
@@ -333,7 +334,7 @@ export function planSessionLocateTransition({
       path: null,
       sessionId: nextSessionId,
       source: located.source,
-      pid: primaryLivePid,
+      pid: primaryLivePid || (hasCurrentPid ? currentPid : null),
     };
   }
 

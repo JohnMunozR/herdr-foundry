@@ -4647,6 +4647,24 @@ export function resolveEmptyViewportState({
   return "ready";
 }
 
+export function canArmMascotEmptyReady({
+  activeAgentKey = null,
+  visibleRowCount = 0,
+  emptyState = "ready",
+  hasActiveFlight = false,
+  playedChatKey = null,
+  isSending = false,
+  hasPendingUserMessages = false,
+} = {}) {
+  if (!activeAgentKey) return false;
+  if (Number(visibleRowCount) > 0) return false;
+  if (emptyState !== "ready") return false;
+  if (hasActiveFlight) return false;
+  if (playedChatKey && playedChatKey === activeAgentKey) return false;
+  if (isSending || hasPendingUserMessages) return false;
+  return true;
+}
+
 /**
  * Normalize a command delivered by Herdr's `nextCommand()`.
  */
