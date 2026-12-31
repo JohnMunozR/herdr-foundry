@@ -2,7 +2,7 @@
 // replacing Herdr's shipped confirm, prompt, toast, menu, new-menu, and picker overlays.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, ScrollHandle } from "gpui-base";
 import {
   spaces,
   panes,
@@ -51,7 +51,10 @@ import {
   stepSelectableIndex,
   LAYOUT_SETTINGS_KEY,
   CHAT_FONT_SIZES,
+  DEFAULT_SEND_ACTIONS,
   normalizeLayoutSettings,
+  upsertSendAction,
+  deleteSendAction,
   parseInstalledFontFamilies,
   filterFontFamilies,
   formatChatFontPillLabel,
@@ -257,6 +260,13 @@ export default class FoundryModals extends View {
     this.fontTarget = "chat"; // "chat" | "ui"
     this.installedFonts = [];
     this.fontsLoading = false;
+    this.settingsTab = "fonts"; // "fonts" | "actions"
+    this.actionsScroll = null;
+    this.editingActionId = null; // null | "__new__" | <actionId>
+    this.actionNameInput = null;
+    this.actionPromptInput = null;
+    this.actionNameText = "";
+    this.actionPromptText = "";
 
     const p = this.currentProps();
     const role = detectModalRole(p);
@@ -391,7 +401,9 @@ export default class FoundryModals extends View {
     }
 
     if (role === "layout-settings") {
+      this.settingsTab = p?.tab === "actions" ? "actions" : "fonts";
       this.fontScroll = ScrollHandle.new();
+      this.actionsScroll = ScrollHandle.new();
       if (!this.fontSearchInput) {
         this.fontSearchInput = InputState.new({ placeholder: "Search installed fonts…" });
         this.fontSearchInput.on("change", (_e, changeCx) => {
@@ -399,8 +411,28 @@ export default class FoundryModals extends View {
           changeCx.notify();
         });
       }
+      if (!this.actionNameInput) {
+        this.actionNameInput = InputState.new({ placeholder: "Action name (e.g. Plan, Implement, Review)" });
+        this.actionNameInput.on("change", (_e, changeCx) => {
+          this.actionNameText = this.actionNameInput?.value?.() ?? "";
+          changeCx.notify();
+        });
+      }
+      if (!this.actionPromptInput) {
+        this.actionPromptInput = TextareaState.new({
+          placeholder: "Preconfigured prompt sent to the agent (use {{input}} to place user text, or it appends automatically)…",
+          rows: 4,
+        });
+        this.actionPromptInput.on("change", (_e, changeCx) => {
+          this.actionPromptText = this.actionPromptInput?.value?.() ?? "";
+          changeCx.notify();
+        });
+      }
       if (!this.isCheckMode) {
-        this.fontSearchInput.focus();
+        this.loadPersistedLayoutSettings(cx);
+        if (this.settingsTab === "fonts") {
+          this.fontSearchInput.focus();
+        }
         this.loadInstalledFonts(cx);
       }
       return;
@@ -1904,10 +1936,75 @@ export default class FoundryModals extends View {
     });
   }
 
+  loadPersistedLayoutSettings(cx) {
+    cx.spawn(async (spawnCx) => {
+      try {
+        const settingsFile = `${appHome()}/foundry/layout-settings.json`;
+        const raw = await fs.readFile(settingsFile, "utf8").catch(() => null);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        const current = readSharedObject(LAYOUT_SETTINGS_KEY);
+        const merged = normalizeLayoutSettings({ ...parsed, ...current });
+        setShared(LAYOUT_SETTINGS_KEY, merged);
+        spawnCx.notify();
+      } catch {}
+    });
+  }
+
+  persistLayoutSettingsToDisk(next, cx) {
+    if (!cx?.spawn) return;
+    cx.spawn(async () => {
+      try {
+        const dir = `${appHome()}/foundry`;
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(`${dir}/layout-settings.json`, `${JSON.stringify(next, null, 2)}\n`);
+      } catch {}
+    });
+  }
+
+  beginEditAction(action, cx) {
+    const isNew = !action;
+    this.editingActionId = isNew ? "__new__" : action.id;
+    this.actionNameText = isNew ? "" : (action.name || "");
+    this.actionPromptText = isNew ? "" : (action.prompt || "");
+    try {
+      this.actionNameInput?.set_value?.(this.actionNameText);
+      this.actionPromptInput?.set_value?.(this.actionPromptText);
+      this.actionNameInput?.focus?.();
+    } catch {}
+    cx?.notify?.();
+  }
+
+  cancelEditAction(cx) {
+    this.editingActionId = null;
+    this.actionNameText = "";
+    this.actionPromptText = "";
+    try {
+      this.actionNameInput?.set_value?.("");
+      this.actionPromptInput?.set_value?.("");
+    } catch {}
+    cx?.notify?.();
+  }
+
+  saveEditingAction(cx) {
+    const name = (this.actionNameInput?.value?.() ?? this.actionNameText ?? "").trim();
+    const prompt = (this.actionPromptInput?.value?.() ?? this.actionPromptText ?? "").trim();
+    if (!name || !prompt) return;
+    const cfg = normalizeLayoutSettings(readSharedObject(LAYOUT_SETTINGS_KEY));
+    const nextActions = upsertSendAction(cfg.sendActions, {
+      id: this.editingActionId === "__new__" ? "" : this.editingActionId,
+      name,
+      prompt,
+    });
+    this.updateLayoutSetting({ sendActions: nextActions }, cx);
+    this.cancelEditAction(cx);
+  }
+
   updateLayoutSetting(patch, cx) {
     const current = normalizeLayoutSettings(readSharedObject(LAYOUT_SETTINGS_KEY));
     const next = normalizeLayoutSettings({ ...current, ...patch });
     setShared(LAYOUT_SETTINGS_KEY, next);
+    this.persistLayoutSettingsToDisk(next, cx);
     if ("chatFont" in patch && cx?.spawn) {
       const pillLabel = formatChatFontPillLabel(next.chatFont);
       cx.spawn(async () => {
@@ -1926,6 +2023,298 @@ export default class FoundryModals extends View {
     cx?.notify?.();
   }
 
+  renderSendActionsTab(pal, fonts, cfg) {
+    const actions = Array.isArray(cfg.sendActions) ? cfg.sendActions : [];
+    const isEditing = this.editingActionId !== null;
+    const canSave =
+      Boolean((this.actionNameInput?.value?.() ?? this.actionNameText ?? "").trim()) &&
+      Boolean((this.actionPromptInput?.value?.() ?? this.actionPromptText ?? "").trim());
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .gap(10)
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(8)
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(pal.inkSecondary)
+              .child("Actions appear in the split Send menu in Agent Chat."),
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                h_flex()
+                  .id("actions-reset-defaults")
+                  .h(24)
+                  .px(8)
+                  .items_center()
+                  .rounded(RADIUS_XS)
+                  .bg(pal.canvas)
+                  .border_1()
+                  .border_color(pal.line)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(pal.recessed).border_color(pal.lineStrong))
+                  .on_click((_e, clickCx) => {
+                    this.cancelEditAction(clickCx);
+                    this.updateLayoutSetting(
+                      { sendActions: DEFAULT_SEND_ACTIONS.map((a) => ({ ...a })) },
+                      clickCx,
+                    );
+                  })
+                  .child(div().text_size(11).text_color(pal.inkSecondary).child("Reset defaults")),
+              )
+              .when(!isEditing, (el) =>
+                el.child(
+                  h_flex()
+                    .id("actions-add-new")
+                    .h(24)
+                    .px(9)
+                    .gap(4)
+                    .items_center()
+                    .rounded(RADIUS_XS)
+                    .bg(pal.signalRed)
+                    .cursor_pointer()
+                    .hover((s) => s.opacity(0.92))
+                    .on_click((_e, clickCx) => this.beginEditAction(null, clickCx))
+                    .child(svg(iconPath("plus")).size(10.5).text_color(pal.accentForeground))
+                    .child(
+                      div()
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(pal.accentForeground)
+                        .child("New action"),
+                    ),
+                ),
+              ),
+          ),
+      )
+      .when(isEditing, (el) =>
+        el.child(
+          v_flex()
+            .p(10)
+            .gap(8)
+            .rounded(RADIUS_SM)
+            .bg(pal.canvas)
+            .border_1()
+            .border_color(pal.lineStrong)
+            .child(
+              div()
+                .text_size(11.5)
+                .font_semibold()
+                .text_color(pal.inkPrimary)
+                .child(this.editingActionId === "__new__" ? "New send action" : "Edit send action"),
+            )
+            .when(Boolean(this.actionNameInput), (wrap) =>
+              wrap.child(
+                v_flex()
+                  .gap(4)
+                  .child(div().text_size(11).font_medium().text_color(pal.inkSecondary).child("Name"))
+                  .child(
+                    Input.new(this.actionNameInput)
+                      .h(30)
+                      .px(8)
+                      .rounded(RADIUS_SM)
+                      .bg(pal.surface)
+                      .border_1()
+                      .border_color(pal.lineStrong)
+                      .text_size(12)
+                      .text_color(pal.inkPrimary),
+                  ),
+              ),
+            )
+            .when(Boolean(this.actionPromptInput), (wrap) =>
+              wrap.child(
+                v_flex()
+                  .gap(4)
+                  .child(div().text_size(11).font_medium().text_color(pal.inkSecondary).child("Prompt"))
+                  .child(
+                    div()
+                      .w_full()
+                      .px(8)
+                      .py(6)
+                      .rounded(RADIUS_SM)
+                      .bg(pal.surface)
+                      .border_1()
+                      .border_color(pal.lineStrong)
+                      .child(
+                        Textarea.new(this.actionPromptInput)
+                          .w_full()
+                          .min_w(0)
+                          .font_family(fonts.sans)
+                          .text_size(12)
+                          .text_color(pal.inkPrimary),
+                      ),
+                  ),
+              ),
+            )
+            .child(
+              h_flex()
+                .justify_between()
+                .items_center()
+                .gap(8)
+                .child(
+                  div()
+                    .text_size(10.5)
+                    .font_family(fonts.mono)
+                    .text_color(pal.inkMuted)
+                    .child("Tip: {{input}} places user text inline"),
+                )
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .child(
+                      h_flex()
+                        .id("action-edit-cancel")
+                        .h(24)
+                        .px(9)
+                        .items_center()
+                        .rounded(RADIUS_XS)
+                        .bg(pal.surface)
+                        .border_1()
+                        .border_color(pal.line)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(pal.recessed))
+                        .on_click((_e, clickCx) => this.cancelEditAction(clickCx))
+                        .child(div().text_size(11).text_color(pal.inkSecondary).child("Cancel")),
+                    )
+                    .child(
+                      h_flex()
+                        .id("action-edit-save")
+                        .h(24)
+                        .px(10)
+                        .items_center()
+                        .rounded(RADIUS_XS)
+                        .bg(canSave ? pal.signalRed : pal.recessed)
+                        .border_1()
+                        .border_color(canSave ? pal.signalRed : pal.line)
+                        .cursor_pointer()
+                        .when(canSave, (b) => b.hover((s) => s.opacity(0.92)))
+                        .on_click((_e, clickCx) => {
+                          if (canSave) this.saveEditingAction(clickCx);
+                        })
+                        .child(
+                          div()
+                            .text_size(11)
+                            .font_semibold()
+                            .text_color(canSave ? pal.accentForeground : pal.inkMuted)
+                            .child("Save changes"),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+      )
+      .child(
+        v_flex()
+          .id("layout-actions-list")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .rounded(RADIUS_SM)
+          .bg(pal.canvas)
+          .border_1()
+          .border_color(pal.line)
+          .overflow_y_scrollbar()
+          .track_scroll(this.actionsScroll)
+          .p(0)
+          .gap(0)
+          .when(actions.length === 0, (el) =>
+            el.child(
+              div()
+                .px(12)
+                .py(14)
+                .text_size(11.5)
+                .text_color(pal.inkMuted)
+                .child("No send actions configured. Click New action to add one."),
+            ),
+          )
+          .children(
+            actions.map((act, idx) =>
+              h_flex()
+                .id(`send-action-row-${act.id}`)
+                .w_full()
+                .px(12)
+                .py(9)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .when(idx > 0, (row) => row.border_t(1).border_color(pal.line))
+                .when(this.editingActionId === act.id, (row) => row.bg(pal.surface))
+                .hover((s) => s.bg(pal.hover))
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(2)
+                    .child(
+                      div()
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(pal.inkPrimary)
+                        .truncate()
+                        .child(act.name),
+                    )
+                    .child(
+                      div()
+                        .text_size(11)
+                        .text_color(pal.inkMuted)
+                        .truncate()
+                        .child(act.prompt),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .flex_none()
+                    .items_center()
+                    .child(
+                      h_flex()
+                        .id(`send-action-edit-${act.id}`)
+                        .size(24)
+                        .items_center()
+                        .justify_center()
+                        .rounded(RADIUS_XS)
+                        .cursor_pointer()
+                        .text_color(pal.inkSecondary)
+                        .tooltip("Edit action")
+                        .hover((s) => s.bg(pal.recessed).text_color(pal.inkPrimary))
+                        .on_click((_e, clickCx) => this.beginEditAction(act, clickCx))
+                        .child(svg(iconPath("rename")).size(11.5)),
+                    )
+                    .child(
+                      h_flex()
+                        .id(`send-action-del-${act.id}`)
+                        .size(24)
+                        .items_center()
+                        .justify_center()
+                        .rounded(RADIUS_XS)
+                        .cursor_pointer()
+                        .text_color(pal.inkMuted)
+                        .tooltip("Delete action")
+                        .hover((s) => s.bg(pal.recessed).text_color(pal.signalRedInk))
+                        .on_click((_e, clickCx) => {
+                          if (this.editingActionId === act.id) this.cancelEditAction(clickCx);
+                          this.updateLayoutSetting(
+                            { sendActions: deleteSendAction(cfg.sendActions, act.id) },
+                            clickCx,
+                          );
+                        })
+                        .child(svg(iconPath("x")).size(11)),
+                    ),
+                ),
+            ),
+          ),
+      );
+  }
+
   renderLayoutSettings(t, p, cx) {
     const pal = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
@@ -1935,6 +2324,7 @@ export default class FoundryModals extends View {
     const activeFont = isChatTarget ? (cfg.chatFont || "") : (cfg.uiFont || "");
     const applyFont = (family, clickCx) =>
       this.updateLayoutSetting(isChatTarget ? { chatFont: family } : { uiFont: family }, clickCx);
+    const isActionsTab = this.settingsTab === "actions";
 
     return v_flex()
       .size_full()
@@ -1945,9 +2335,13 @@ export default class FoundryModals extends View {
       .shadow_lg()
       .overflow_hidden()
       .font_family(fonts.sans)
-      .on_key_down((e) => {
+      .on_key_down((e, keyCx) => {
         if (e.key === "escape") {
-          this.dismissOverlay(p);
+          if (this.editingActionId !== null) {
+            this.cancelEditAction(keyCx);
+          } else {
+            this.dismissOverlay(p);
+          }
         }
       })
       .child(
@@ -1960,11 +2354,57 @@ export default class FoundryModals extends View {
           .border_b(1)
           .border_color(pal.line)
           .child(
-            div()
-              .text_size(13.5)
-              .font_semibold()
-              .text_color(pal.inkPrimary)
-              .child("Foundry layout settings"),
+            h_flex()
+              .gap(10)
+              .items_center()
+              .child(
+                div()
+                  .text_size(13.5)
+                  .font_semibold()
+                  .text_color(pal.inkPrimary)
+                  .child("Foundry layout settings"),
+              )
+              .child(
+                h_flex()
+                  .p(2)
+                  .gap(2)
+                  .rounded(RADIUS_SM)
+                  .bg(pal.recessed)
+                  .border_1()
+                  .border_color(pal.line)
+                  .child(
+                    h_flex()
+                      .id("settings-tab-fonts")
+                      .h(22)
+                      .px(9)
+                      .items_center()
+                      .rounded(RADIUS_XS)
+                      .cursor_pointer()
+                      .when(!isActionsTab, (el) => el.bg(pal.surface).border_1().border_color(pal.line).font_semibold().text_color(pal.inkPrimary))
+                      .when(isActionsTab, (el) => el.font_medium().text_color(pal.inkSecondary).hover((s) => s.text_color(pal.inkPrimary)))
+                      .on_click((_e, clickCx) => {
+                        this.settingsTab = "fonts";
+                        clickCx.notify();
+                      })
+                      .child(div().text_size(11.5).child("Fonts")),
+                  )
+                  .child(
+                    h_flex()
+                      .id("settings-tab-actions")
+                      .h(22)
+                      .px(9)
+                      .items_center()
+                      .rounded(RADIUS_XS)
+                      .cursor_pointer()
+                      .when(isActionsTab, (el) => el.bg(pal.surface).border_1().border_color(pal.line).font_semibold().text_color(pal.inkPrimary))
+                      .when(!isActionsTab, (el) => el.font_medium().text_color(pal.inkSecondary).hover((s) => s.text_color(pal.inkPrimary)))
+                      .on_click((_e, clickCx) => {
+                        this.settingsTab = "actions";
+                        clickCx.notify();
+                      })
+                      .child(div().text_size(11.5).child("Send actions")),
+                  ),
+              ),
           )
           .child(
             h_flex()
@@ -1977,7 +2417,7 @@ export default class FoundryModals extends View {
               .text_color(pal.inkSecondary)
               .hover((s) => s.bg(pal.recessed).text_color(pal.inkPrimary))
               .on_click(() => this.dismissOverlay(p))
-              .child(svg(`${ICON_DIR}/close.svg`).size(12)),
+              .child(svg(iconPath("x")).size(12)),
           ),
       )
       .child(
@@ -1986,10 +2426,13 @@ export default class FoundryModals extends View {
           .min_h(0)
           .p(14)
           .gap(12)
-          .child(
-            v_flex()
-              .gap(8)
+          .when(isActionsTab, (el) => el.child(this.renderSendActionsTab(pal, fonts, cfg)))
+          .when(!isActionsTab, (el) =>
+            el
               .child(
+                v_flex()
+                  .gap(8)
+                  .child(
                 h_flex()
                   .justify_between()
                   .items_center()
@@ -2156,6 +2599,7 @@ export default class FoundryModals extends View {
                   .child("The quick brown fox jumps over 0123456789 — const ok = fn(x) => x !== null;"),
               ),
           ),
+          )
       )
       .child(
         h_flex()

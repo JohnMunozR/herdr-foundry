@@ -36,11 +36,12 @@ The `submodule-mod-foundry-modals` implements a unified Warp-styled overlay suit
     - Automatic hook detection: `tab === "pane"` -> `"terminal-menu"`, `tab === "space"` -> `"space-menu"`, `typeof title === "string" && ("level" in p || "body" in p || "timeout" in p)` -> `"toast"`, default fallback -> `"picker"`.
   - Shared state channels:
     - Reads/writes `foundry-modals.agents`: `Record<machineKey, KnownAgent[]>` cache for `new-menu`.
+    - Reads/writes `foundry.layoutSettings`: persisted layout preferences (`chatFont`, `chatFontSize`, `uiFont`, `autoSwitchChat`, `sendActions`) synced with `${appHome()}/foundry/layout-settings.json`.
     - Reads `space.colors` (read-only) for space badge token resolution in `picker`.
   - Herdr command invocations: `pane.rename`, `pane.split`, `pane.zoom`, `pane.close`, `terminal.right_click`, `terminal.park`, `space.rename`, `space.close`, `space.new`, `tab.new`, `tab.select`, `tab.close`, `app.settings`, plus dynamic `command` / `action` payloads passed to `confirm`, `prompt`, and `toast`.
 - **Allowed deps:**
   - `gpui-kit`: `View`, `div`, `svg`, `image`.
-  - `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`, `ScrollHandle`.
+  - `gpui-base`: `v_flex`, `h_flex`, `InputState`, `Input`, `TextareaState`, `Textarea`, `ScrollHandle`.
   - `herdr`: `spaces`, `panes`, `terminals`, `agents`, `knownAgents`, `run`, `exec`, `hc`, `openOverlay`, `closeOverlay`, `props`, `keys`, `theme`, `window`, `shared`, `setShared`, `checking`.
 - **Forbidden:**
   - Any reference to browser `localStorage` or `window.localStorage` (`[[architecture]]`).

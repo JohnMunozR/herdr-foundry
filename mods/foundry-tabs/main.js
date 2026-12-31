@@ -744,10 +744,12 @@ export default class FoundryTabs extends View {
     const chatViewOverrides = safeReadSharedObject("foundry.chatView");
     let autoSwitchChat = true;
     let layoutChatFont = null;
+    let layoutSendActions = null;
     try {
       const lo = typeof layoutOptions === "function" ? layoutOptions() : null;
       if (lo && (lo.auto_switch_chat === false || lo.auto_switch_chat === "off")) autoSwitchChat = false;
       if (typeof lo?.chat_font === "string") layoutChatFont = lo.chat_font;
+      if (typeof lo?.send_actions === "string") layoutSendActions = lo.send_actions;
     } catch {}
     if (layoutChatFont === "pick" && this.lastLayoutChatFont !== "pick" && !this.pendingFontPickerTask) {
       this.pendingFontPickerTask = cx.timer.after(0, (spawnCx) => {
@@ -776,6 +778,33 @@ export default class FoundryTabs extends View {
     }
     if (layoutChatFont !== null) {
       this.lastLayoutChatFont = layoutChatFont;
+    }
+    if (layoutSendActions === "manage" && this.lastLayoutSendActions !== "manage" && !this.pendingFontPickerTask) {
+      this.pendingFontPickerTask = cx.timer.after(0, (spawnCx) => {
+        this.pendingFontPickerTask = null;
+        openOverlay({
+          mod: "foundry-modals",
+          kind: "dialog",
+          frame: "none",
+          width: 520,
+          height: 500,
+          props: { role: "layout-settings", tab: "actions" },
+        });
+        spawnCx.spawn(async () => {
+          try {
+            const settingsPath = `${appHome()}/settings.json`;
+            const raw = await fs.readFile(settingsPath, "utf8");
+            const data = JSON.parse(raw);
+            if (data?.layouts?.foundry?.send_actions === "manage") {
+              data.layouts.foundry.send_actions = "active";
+              await fs.writeFile(settingsPath, `${JSON.stringify(data, null, 2)}\n`);
+            }
+          } catch {}
+        });
+      });
+    }
+    if (layoutSendActions !== null) {
+      this.lastLayoutSendActions = layoutSendActions;
     }
     const chatStack = resolveMainStackTarget({
       activeTab: activeTabObj,

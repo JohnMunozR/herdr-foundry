@@ -23,11 +23,86 @@ export const MODAL_ROLES = new Set([
 
 export const LAYOUT_SETTINGS_KEY = "foundry.layoutSettings";
 export const CHAT_FONT_SIZES = [12, 13, 14, 15, 16];
+export const DEFAULT_SEND_ACTIONS = [
+  {
+    id: "plan",
+    name: "Plan",
+    prompt: "Create a concise, step-by-step implementation plan before making any edits. List the files to change, risks, and verification steps.",
+  },
+  {
+    id: "implement",
+    name: "Implement",
+    prompt: "Implement the requested change directly, following repository conventions, and run the relevant tests to verify.",
+  },
+  {
+    id: "review",
+    name: "Review",
+    prompt: "Review the code or changes carefully for bugs, edge cases, regressions, and adherence to project invariants.",
+  },
+];
+
+export function normalizeSendActions(raw) {
+  if (!Array.isArray(raw)) {
+    return DEFAULT_SEND_ACTIONS.map((a) => ({ ...a }));
+  }
+  const out = [];
+  const seenIds = new Set();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+    if (!name || !prompt) continue;
+    let id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || seenIds.has(id)) {
+      id = `action-${i + 1}`;
+      while (seenIds.has(id)) id = `${id}-x`;
+    }
+    seenIds.add(id);
+    out.push({ id, name: name.slice(0, 48), prompt });
+  }
+  return out;
+}
+
+export function upsertSendAction(list, draft) {
+  const actions = normalizeSendActions(list);
+  const name = typeof draft?.name === "string" ? draft.name.trim().slice(0, 48) : "";
+  const prompt = typeof draft?.prompt === "string" ? draft.prompt.trim() : "";
+  if (!name || !prompt) return actions;
+  const rawId = typeof draft?.id === "string" ? draft.id.trim() : "";
+  if (rawId) {
+    const idx = actions.findIndex((a) => a.id === rawId);
+    if (idx >= 0) {
+      const next = [...actions];
+      next[idx] = { id: rawId, name, prompt };
+      return next;
+    }
+  }
+  const slugBase = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "action";
+  const used = new Set(actions.map((a) => a.id));
+  let id = slugBase;
+  let seq = 2;
+  while (used.has(id)) {
+    id = `${slugBase}-${seq++}`;
+  }
+  return [...actions, { id, name, prompt }];
+}
+
+export function deleteSendAction(list, actionId) {
+  const actions = normalizeSendActions(list);
+  if (!actionId) return actions;
+  return actions.filter((a) => a.id !== actionId);
+}
+
 export const DEFAULT_LAYOUT_SETTINGS = {
   chatFont: "",
   chatFontSize: 13,
   uiFont: "",
   autoSwitchChat: true,
+  sendActions: DEFAULT_SEND_ACTIONS.map((a) => ({ ...a })),
 };
 
 export function normalizeLayoutSettings(raw) {
@@ -43,7 +118,8 @@ export function normalizeLayoutSettings(raw) {
     typeof src.autoSwitchChat === "boolean"
       ? src.autoSwitchChat
       : DEFAULT_LAYOUT_SETTINGS.autoSwitchChat;
-  return { chatFont, chatFontSize, uiFont, autoSwitchChat };
+  const sendActions = normalizeSendActions(src.sendActions);
+  return { chatFont, chatFontSize, uiFont, autoSwitchChat, sendActions };
 }
 
 /**

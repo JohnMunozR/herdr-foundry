@@ -4403,3 +4403,78 @@ export function createMessageQueueStore({ maxChats = 24, maxPerChat = 12 } = {})
     },
   };
 }
+
+export const DEFAULT_SEND_ACTIONS = [
+  {
+    id: "plan",
+    name: "Plan",
+    prompt: "Create a concise, step-by-step implementation plan before making any edits. List the files to change, risks, and verification steps.",
+  },
+  {
+    id: "implement",
+    name: "Implement",
+    prompt: "Implement the requested change directly, following repository conventions, and run the relevant tests to verify.",
+  },
+  {
+    id: "review",
+    name: "Review",
+    prompt: "Review the code or changes carefully for bugs, edge cases, regressions, and adherence to project invariants.",
+  },
+];
+
+export function normalizeSendActions(raw) {
+  if (!Array.isArray(raw)) {
+    return DEFAULT_SEND_ACTIONS.map((a) => ({ ...a }));
+  }
+  const out = [];
+  const seenIds = new Set();
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+    if (!name || !prompt) continue;
+    let id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || seenIds.has(id)) {
+      id = `action-${i + 1}`;
+      while (seenIds.has(id)) id = `${id}-x`;
+    }
+    seenIds.add(id);
+    out.push({ id, name: name.slice(0, 48), prompt });
+  }
+  return out;
+}
+
+/**
+ * Determine whether the active chat is still on its first user interaction.
+ * Returns true only when no user turns exist in groupedItems and no optimistic
+ * user messages are pending for the active chatKey.
+ */
+export function isFirstChatInteraction({ groupedItems = [], pendingUserMessages = null, chatKey = "" } = {}) {
+  if (Array.isArray(groupedItems)) {
+    for (const item of groupedItems) {
+      if (item?.kind === "user") return false;
+    }
+  }
+  if (chatKey && pendingUserMessages && typeof pendingUserMessages.get === "function") {
+    const pending = pendingUserMessages.get(chatKey);
+    if (Array.isArray(pending) && pending.length > 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Combine a preconfigured action prompt with the user's composer input.
+ * Supports optional `{{input}}` placeholder replacement; otherwise appends
+ * user input after a blank line.
+ */
+export function composeActionMessage(actionPrompt, userInput) {
+  const prompt = typeof actionPrompt === "string" ? actionPrompt.trim() : "";
+  const input = typeof userInput === "string" ? userInput.trim() : "";
+  if (!prompt) return input;
+  if (!input) return prompt;
+  if (prompt.includes("{{input}}")) {
+    return prompt.split("{{input}}").join(input);
+  }
+  return `${prompt}\n\n${input}`;
+}

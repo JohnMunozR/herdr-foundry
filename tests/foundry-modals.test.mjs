@@ -32,6 +32,11 @@ import {
   flattenPickerRows,
   computePopupHeight,
   stepSelectableIndex,
+  DEFAULT_SEND_ACTIONS,
+  normalizeSendActions,
+  upsertSendAction,
+  deleteSendAction,
+  normalizeLayoutSettings,
 } from "../mods/foundry-modals/modals-logic.js";
 
 describe("foundry-modals role detection & props merging", () => {
@@ -637,5 +642,33 @@ describe("foundry-modals Foundry invariants & regression checks", () => {
       const svgText = readFileSync(p, "utf8");
       assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(svgText), false, `Hardcoded hex in ${name}.svg`);
     }
+  });
+});
+
+describe("foundry-modals layout-settings send actions CRUD", () => {
+  test("normalizeLayoutSettings seeds default sendActions and supports create, update, and delete", () => {
+    const initial = normalizeLayoutSettings({});
+    assert.equal(initial.sendActions.length, DEFAULT_SEND_ACTIONS.length);
+
+    const added = upsertSendAction(initial.sendActions, {
+      name: "Audit Security",
+      prompt: "Audit {{input}} for security issues.",
+    });
+    assert.equal(added.length, DEFAULT_SEND_ACTIONS.length + 1);
+    const created = added[added.length - 1];
+    assert.equal(created.id, "audit-security");
+    assert.equal(created.name, "Audit Security");
+
+    const updated = upsertSendAction(added, {
+      id: created.id,
+      name: "Security Audit",
+      prompt: "Run deep security review.",
+    });
+    assert.equal(updated.length, added.length);
+    assert.equal(updated.find((a) => a.id === created.id)?.name, "Security Audit");
+
+    const removed = deleteSendAction(updated, created.id);
+    assert.equal(removed.length, DEFAULT_SEND_ACTIONS.length);
+    assert.equal(removed.some((a) => a.id === created.id), false);
   });
 });

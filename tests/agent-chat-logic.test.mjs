@@ -57,10 +57,14 @@ import {
   formatWorkingElapsed,
   getModelPresetsForAgent,
   groupChatItems,
+  isFirstChatInteraction,
   isSlashCommandMessage,
   isToggleChatViewCommand,
   mergeModelCatalog,
   normalizeAttachedPaths,
+  normalizeSendActions,
+  composeActionMessage,
+  DEFAULT_SEND_ACTIONS,
   parseAgyModelsOutput,
   parseAgyUsageJson,
   parseAgyUsageOutput,
@@ -542,7 +546,9 @@ test("layout-settings font discovery, filtering, and normalization", () => {
     uiFont: "Inter",
     chatFontSize: 14,
     autoSwitchChat: false,
+    sendActions: normalized.sendActions,
   });
+  assert.equal(normalized.sendActions.length, 3);
 
   const clamped = normalizeLayoutSettings({ chatFontSize: 99 });
   assert.equal(clamped.chatFontSize, 13);
@@ -2871,5 +2877,60 @@ test("regression: queue auto-flush deferral and dispatched-reply follow helpers 
   assert.equal(
     shouldFollowDispatchedReply({ followChatKey: null, activeChatKey: "tb-a::t1", userScrolledUp: false }),
     false,
+  );
+});
+
+test("first-interaction split send detection and action message composition", () => {
+  // Empty chat or only non-user items is still on its first interaction
+  assert.equal(
+    isFirstChatInteraction({ groupedItems: [], pendingUserMessages: new Map(), chatKey: "tab1::a1" }),
+    true,
+  );
+  assert.equal(
+    isFirstChatInteraction({
+      groupedItems: [{ kind: "assistant", text: "Hello" }],
+      pendingUserMessages: new Map(),
+      chatKey: "tab1::a1",
+    }),
+    true,
+  );
+
+  // Any user message or pending optimistic user message ends first interaction
+  assert.equal(
+    isFirstChatInteraction({
+      groupedItems: [{ kind: "user", text: "Hi" }],
+      pendingUserMessages: new Map(),
+      chatKey: "tab1::a1",
+    }),
+    false,
+  );
+  const pending = new Map([["tab1::a1", [{ id: "opt-1", text: "Hi" }]]]);
+  assert.equal(
+    isFirstChatInteraction({ groupedItems: [], pendingUserMessages: pending, chatKey: "tab1::a1" }),
+    false,
+  );
+  assert.equal(
+    isFirstChatInteraction({ groupedItems: [], pendingUserMessages: pending, chatKey: "tab2::a2" }),
+    true,
+  );
+
+  // composeActionMessage supports empty input, concatenation, and {{input}} placeholder
+  assert.equal(composeActionMessage("Create a plan.", ""), "Create a plan.");
+  assert.equal(composeActionMessage("Create a plan.", "Add auth"), "Create a plan.\n\nAdd auth");
+  assert.equal(composeActionMessage("", "Add auth"), "Add auth");
+  assert.equal(
+    composeActionMessage("Task: {{input}}\nReturn steps.", "Fix bug"),
+    "Task: Fix bug\nReturn steps.",
+  );
+
+  // normalizeSendActions provides editable defaults when unset and preserves explicit empty arrays
+  assert.equal(normalizeSendActions(undefined).length, DEFAULT_SEND_ACTIONS.length);
+  assert.deepEqual(normalizeSendActions([]), []);
+  assert.deepEqual(
+    normalizeSendActions([
+      { id: "a1", name: "  Custom  ", prompt: "  Do X  " },
+      { id: "bad", name: "", prompt: "No name" },
+    ]),
+    [{ id: "a1", name: "Custom", prompt: "Do X" }],
   );
 });

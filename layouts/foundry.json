@@ -68,6 +68,22 @@
       "label": "Auto-switch to Chat on AI agent",
       "description": "Automatically show Agent Chat view when a single-pane AI agent is active.",
       "default": true
+    },
+    "send_actions": {
+      "kind": "choice",
+      "label": "Send actions",
+      "description": "Configure quick action prompts shown in the split Send button.",
+      "default": "active",
+      "choices": [
+        {
+          "value": "active",
+          "label": "Configured"
+        },
+        {
+          "value": "manage",
+          "label": "Manage…"
+        }
+      ]
     }
   },
   "children": [

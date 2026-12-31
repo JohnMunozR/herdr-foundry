@@ -33,6 +33,7 @@ import {
   appHome,
   pickFiles,
   notify,
+  openOverlay,
   window,
   checking,
 } from "herdr";
@@ -41,6 +42,7 @@ import {
   CHAT_BODY_LINE_HEIGHT_MULT,
   CHAT_VIEW_KEY,
   DEFAULT_INITIAL_WINDOW,
+  DEFAULT_SEND_ACTIONS,
   LOADING_INDICATOR_DELAY_MS,
   agentDisplayName,
   basenameOf,
@@ -51,6 +53,7 @@ import {
   buildScopedTextViewId,
   canAutoFlushQueuedMessage,
   clampSelectionRange,
+  composeActionMessage,
   computeBreathingDotFrame,
   computeCheckpointPopoverTop,
   computeComposerHeight,
@@ -94,6 +97,7 @@ import {
   isToggleChatViewCommand,
   mergeModelCatalog,
   normalizeAttachedPaths,
+  normalizeSendActions,
   parseAgyModelsOutput,
   parseAgyUsageJson,
   parseAgyUsageOutput,
@@ -178,6 +182,7 @@ const ICON = {
   plus: "mods/agent-chat/icons/plus.svg",
   close: "mods/agent-chat/icons/close.svg",
   usage: "mods/agent-chat/icons/usage.svg",
+  settings: "mods/agent-chat/icons/settings.svg",
 };
 
 const WATCH_DEBOUNCE_MS = 120;
@@ -429,7 +434,24 @@ export default class AgentChat extends View {
     this.submittingOptionIndex = null;
     this.slashOutputs = [];
     this.slashCaptureTasks = [];
-    this.activeQuickMenu = null; // null | "model" | "usage" | "resume"
+    this.activeQuickMenu = null; // null | "model" | "usage" | "resume" | "send-actions"
+    this.sendActionsScrollHandle = ScrollHandle.new();
+    this.composerShellHeight = 108;
+    if (!this.isCheckMode && cx?.spawn) {
+      cx.spawn(async (spawnCx) => {
+        try {
+          const cur = safeSharedObj("foundry.layoutSettings");
+          if (Array.isArray(cur.sendActions)) return;
+          const raw = await fs.readFile(`${appHome()}/foundry/layout-settings.json`, "utf8").catch(() => null);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            setShared("foundry.layoutSettings", { ...parsed, ...safeSharedObj("foundry.layoutSettings") });
+            spawnCx.notify();
+          }
+        } catch {}
+      });
+    }
     this.recentSessions = [];
     this.loadingSessions = false;
     this.modelScrollHandle = ScrollHandle.new();
@@ -2476,6 +2498,80 @@ export default class AgentChat extends View {
       }
     } catch {}
     return false;
+  }
+
+  getSendActions() {
+    const custom = safeSharedObj("foundry.layoutSettings");
+    if (Array.isArray(custom.sendActions)) {
+      return normalizeSendActions(custom.sendActions);
+    }
+    return DEFAULT_SEND_ACTIONS.map((a) => ({ ...a }));
+  }
+
+  async sendActionMessage(action, cx) {
+    if (!action) return;
+    const { activeTab, agent } = this.resolveCurrentContext();
+    if (!agent?.address) return;
+    const raw = this.composer?.value?.() ?? "";
+    const combined = composeActionMessage(action.prompt, raw);
+    const text = formatMessageWithAttachments(combined, this.attachedFiles);
+    if (!text) return;
+
+    const sendDraftKey = buildChatDraftKey(activeTab?.id, agent.address);
+    const savedAttachments = [...this.attachedFiles];
+    this.activeQuickMenu = null;
+
+    if (shouldQueueComposerMessage({ agentStatus: agent.status, isSending: this.sending, isSlash: false })) {
+      if (sendDraftKey) {
+        this.messageQueue.enqueue(sendDraftKey, {
+          rawText: combined,
+          attachments: savedAttachments,
+          text,
+          now: Date.now(),
+        });
+        this.draftStore.delete(sendDraftKey);
+      }
+      if (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) {
+        try { this.pasteCaretTask?.cancel(); } catch {}
+        this.pasteCaretTask = null;
+        this.slashOpen = false;
+        this.attachedFiles = [];
+        this.typed = ["", ""];
+        this.composerHasText = false;
+        this.setComposerValueSilently("");
+        this.lastComposerCaret = 0;
+      }
+      cx.notify();
+      return;
+    }
+
+    if (this.sending) return;
+
+    if (sendDraftKey) {
+      this.draftStore.delete(sendDraftKey);
+    }
+    if (!this.composerDraftKey || this.composerDraftKey === sendDraftKey) {
+      try { this.pasteCaretTask?.cancel(); } catch {}
+      this.pasteCaretTask = null;
+      this.slashOpen = false;
+      this.attachedFiles = [];
+      this.typed = ["", ""];
+      this.composerHasText = false;
+      this.setComposerValueSilently("");
+      this.lastComposerCaret = 0;
+    }
+
+    await this.dispatchMessageToAgent({
+      agentAddress: agent.address,
+      chatKey: sendDraftKey,
+      text,
+      rawText: combined,
+      attachments: savedAttachments,
+      isSlash: false,
+      beforeSlashLines: null,
+      fromQueueItem: null,
+      cx,
+    });
   }
 
   async sendComposerMessage(cx, { fromSubmit = false } = {}) {
@@ -4540,12 +4636,18 @@ export default class AgentChat extends View {
     if (cmds.length === 0) return null;
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
-    const metrics = computeDropdownMetrics(cmds.length, { rowHeight: 30, maxBodyHeight: 210 });
+    const metrics = computeDropdownMetrics({
+      items: cmds.map((cmd) => ({ type: "option", label: cmd.name, height: 30 })),
+      maxHeight: 210,
+      defaultRowHeight: 30,
+      itemGap: 0,
+      padding: 8,
+    });
 
     return v_flex()
       .w_full()
       .rounded(RADIUS_MD)
-      .bg(p.surface)
+      .bg(p.popover)
       .border_1()
       .border_color(p.lineStrong)
       .shadow_lg()
@@ -5257,8 +5359,19 @@ export default class AgentChat extends View {
     }
   }
 
+  closeQuickMenu(cx) {
+    if (!this.activeQuickMenu) return;
+    const prev = this.activeQuickMenu;
+    this.activeQuickMenu = null;
+    if (prev === "model") {
+      this.modelFilterQuery = "";
+      try { this.modelFilterInput?.set_value?.(""); } catch {}
+    }
+    cx?.notify?.();
+  }
+
   toggleQuickMenu(menuName, agent, cx) {
-    if (menuName !== "model" && menuName !== "usage") return;
+    if (menuName !== "model" && menuName !== "usage" && menuName !== "send-actions") return;
     if (this.activeQuickMenu === menuName) {
       this.activeQuickMenu = null;
       if (menuName === "model") {
@@ -5270,6 +5383,10 @@ export default class AgentChat extends View {
     }
     this.activeQuickMenu = menuName;
     this.slashOpen = false;
+    if (menuName === "send-actions") {
+      cx.notify();
+      return;
+    }
     if (menuName === "model") {
       this.modelFilterQuery = "";
       try { this.modelFilterInput?.set_value?.(""); } catch {}
@@ -5501,9 +5618,10 @@ export default class AgentChat extends View {
           ];
 
       return v_flex()
-        .w_full()
+        .w(360)
+        .max_w(400)
         .rounded(RADIUS_MD)
-        .bg(p.surface)
+        .bg(p.popover)
         .border_1()
         .border_color(p.lineStrong)
         .shadow_lg()
@@ -5604,32 +5722,28 @@ export default class AgentChat extends View {
       const isRefreshing = Boolean(this.loadingQuota);
       const BAR_TRACK_PX = 336;
 
-      return h_flex()
-        .w_full()
-        .justify_start()
+      return v_flex()
+        .id("agent-chat-usage-popover")
+        .w(360)
+        .max_w(380)
+        .rounded(RADIUS_MD)
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.lineStrong)
+        .shadow_lg()
+        .overflow_hidden()
         .child(
-          v_flex()
-            .id("agent-chat-usage-popover")
-            .w(380)
-            .max_w(400)
-            .rounded(RADIUS_MD)
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.lineStrong)
-            .shadow_lg()
-            .overflow_hidden()
+          h_flex()
+            .h(34)
+            .px(12)
+            .gap(8)
+            .items_center()
+            .justify_between()
+            .bg(p.canvas)
+            .border_b(1)
+            .border_color(p.line)
             .child(
               h_flex()
-                .h(34)
-                .px(12)
-                .gap(8)
-                .items_center()
-                .justify_between()
-                .bg(p.canvas)
-                .border_b(1)
-                .border_color(p.line)
-                .child(
-                  h_flex()
                     .gap(6)
                     .items_center()
                     .min_w(0)
@@ -5938,16 +6052,16 @@ export default class AgentChat extends View {
                       .child(formatRelativeAge(cachedQuota.fetchedAt))
                   )
                 )
-            )
-        );
+            );
     }
 
     if (menu === "resume") {
       const list = this.recentSessions || [];
       return v_flex()
-        .w_full()
+        .w(360)
+        .max_w(400)
         .rounded(RADIUS_MD)
-        .bg(p.surface)
+        .bg(p.popover)
         .border_1()
         .border_color(p.lineStrong)
         .shadow_lg()
@@ -6010,6 +6124,139 @@ export default class AgentChat extends View {
                 )
               )
             )
+        );
+    }
+
+    if (menu === "send-actions") {
+      const actions = this.getSendActions();
+      const metricItems = actions.map((act) => ({
+        type: "option",
+        label: act.name,
+        height: 32,
+      }));
+      const metrics = computeDropdownMetrics({
+        items: metricItems,
+        maxHeight: 240,
+        defaultRowHeight: 32,
+        itemGap: 1,
+        padding: 10,
+      });
+
+      const listBody = v_flex()
+        .w_full()
+        .px(5)
+        .pb(5)
+        .gap(1)
+        .when(actions.length === 0, (el) =>
+          el.child(
+            div()
+              .h(32)
+              .px(8)
+              .flex()
+              .items_center()
+              .font_family(fonts.sans)
+              .text_size(12)
+              .text_color(p.inkMuted)
+              .child("No actions yet"),
+          ),
+        )
+        .children(
+          actions.map((act) =>
+            h_flex()
+              .id(`quick-send-action-${act.id}`)
+              .w_full()
+              .h(32)
+              .px(8)
+              .flex_none()
+              .items_center()
+              .rounded(RADIUS_SM)
+              .cursor_pointer()
+              .tooltip(act.prompt)
+              .hover((st) => st.bg(p.hover))
+              .on_click((_e, clickCx) => clickCx.spawn((sCx) => this.sendActionMessage(act, sCx)))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .font_family(fonts.sans)
+                  .text_size(12.5)
+                  .font_medium()
+                  .text_color(p.inkPrimary)
+                  .child(act.name),
+              ),
+          ),
+        );
+
+      return v_flex()
+        .id("agent-quick-popover")
+        .w(248)
+        .rounded(RADIUS_MD)
+        .bg(p.popover)
+        .border_1()
+        .border_color(p.lineStrong)
+        .shadow_lg()
+        .overflow_hidden()
+        .child(
+          div()
+            .px(12)
+            .pt(9)
+            .pb(3)
+            .font_family(fonts.sans)
+            .text_size(11)
+            .font_medium()
+            .text_color(p.inkMuted)
+            .child("Actions"),
+        )
+        .child(
+          metrics.shouldScroll
+            ? div()
+                .w_full()
+                .h(metrics.bodyHeight)
+                .overflow_y_scrollbar()
+                .track_scroll(this.sendActionsScrollHandle)
+                .child(listBody)
+            : listBody,
+        )
+        .child(div().w_full().h(1).bg(p.line))
+        .child(
+          div()
+            .w_full()
+            .px(5)
+            .py(5)
+            .child(
+              h_flex()
+                .id("quick-manage-send-actions")
+                .w_full()
+                .h(32)
+                .px(8)
+                .gap(8)
+                .items_center()
+                .rounded(RADIUS_SM)
+                .cursor_pointer()
+                .text_color(p.inkSecondary)
+                .hover((st) => st.bg(p.hover).text_color(p.inkPrimary))
+                .on_click((_e, clickCx) => {
+                  this.activeQuickMenu = null;
+                  clickCx.notify();
+                  openOverlay({
+                    mod: "foundry-modals",
+                    kind: "dialog",
+                    frame: "none",
+                    width: 520,
+                    height: 500,
+                    props: { role: "layout-settings", tab: "actions" },
+                  });
+                })
+                .child(svg(ICON.settings).size(13).flex_none())
+                .child(
+                  div()
+                    .font_family(fonts.sans)
+                    .text_size(12)
+                    .font_medium()
+                    .child("Manage actions…"),
+                ),
+            ),
         );
     }
 
@@ -6249,8 +6496,6 @@ export default class AgentChat extends View {
     const pad = this.columnPad();
     const { chatFont, chatFontSize } = this.getLayoutSettings();
     const bodyFont = chatFont || fonts.sans;
-    const slashPopover = this.slashOpen ? this.renderSlashPopover(agent, t, mono, cx) : null;
-    const quickPopover = this.activeQuickMenu ? this.renderQuickActionPopover(agent, t, mono, cx) : null;
     const { activeState } = this.getActiveModelInfo(agent, pane);
     const modelShort = activeState.displayLabel || "Model";
 
@@ -6282,6 +6527,8 @@ export default class AgentChat extends View {
     };
 
     const sendActive = canSend || isWorking;
+    const splitMenuOpen = this.activeQuickMenu === "send-actions";
+    const splitDividerColor = sendActive ? withHexAlpha(p.accentForeground, "38") : p.lineStrong;
 
     return div()
       .id("agent-chat-composer-shell")
@@ -6295,12 +6542,20 @@ export default class AgentChat extends View {
       .border_t(1)
       .border_color(p.line)
       .font_family(bodyFont)
+      .on_size_change((size, sCx) => {
+        const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
+        const nextH = Math.round((size?.height || 108) / zoom);
+        if (nextH > 0 && Math.abs(nextH - (this.composerShellHeight || 108)) >= 2) {
+          this.composerShellHeight = nextH;
+          if (this.activeQuickMenu || this.slashOpen) {
+            sCx.notify();
+          }
+        }
+      })
       .child(
         v_flex()
           .w_full()
           .gap(6)
-          .when(Boolean(quickPopover), (el) => el.child(quickPopover))
-          .when(Boolean(slashPopover), (el) => el.child(slashPopover))
           .child(
             v_flex()
               .w_full()
@@ -6487,42 +6742,70 @@ export default class AgentChat extends View {
                   )
                   .child(
                     h_flex()
-                      .id("agent-chat-send")
+                      .id("agent-chat-send-group")
                       .h(26)
-                      .px(10)
-                      .gap(5)
                       .flex_none()
                       .items_center()
-                      .justify_center()
                       .rounded(RADIUS_SM)
                       .bg(sendActive ? p.signalRed : p.recessed)
                       .border_1()
                       .border_color(sendActive ? p.signalRed : p.line)
-                      .cursor_pointer()
-                      .when(sendActive, (el) => el.hover((s) => s.opacity(0.92)))
-                      .tooltip(
-                        canSend
-                          ? (willQueue ? "Queue message while agent is working (Enter)" : "Send message (Enter)")
-                          : isWorking
-                            ? "Interrupt agent (Ctrl+C)"
-                            : "Type a message"
-                      )
-                      .on_click((_e, clickCx) => {
-                        if (canSend) clickCx.spawn((sCx) => this.sendComposerMessage(sCx));
-                        else if (isWorking) clickCx.spawn((sCx) => this.interruptAgent(sCx));
-                      })
+                      .overflow_hidden()
                       .child(
-                        svg(canSend ? ICON.send : isWorking ? ICON.stop : ICON.send)
-                          .size(11.5)
-                          .text_color(sendActive ? p.accentForeground : p.inkMuted)
+                        h_flex()
+                          .id("agent-chat-send")
+                          .h_full()
+                          .px(9)
+                          .gap(5)
+                          .items_center()
+                          .justify_center()
+                          .cursor_pointer()
+                          .when(sendActive, (el) => el.hover((s) => s.opacity(0.92)))
+                          .tooltip(
+                            canSend
+                              ? (willQueue ? "Queue message while agent is working (Enter)" : "Send message (Enter)")
+                              : isWorking
+                                ? "Interrupt agent (Ctrl+C)"
+                                : "Type a message"
+                          )
+                          .on_click((_e, clickCx) => {
+                            if (canSend) clickCx.spawn((sCx) => this.sendComposerMessage(sCx));
+                            else if (isWorking) clickCx.spawn((sCx) => this.interruptAgent(sCx));
+                          })
+                          .child(
+                            svg(canSend ? ICON.send : isWorking ? ICON.stop : ICON.send)
+                              .size(12)
+                              .text_color(sendActive ? p.accentForeground : p.inkMuted)
+                          )
+                          .when(canSend && willQueue, (el) =>
+                            el.child(
+                              div()
+                                .font_family(fonts.sans)
+                                .text_size(11.5)
+                                .font_semibold()
+                                .text_color(p.accentForeground)
+                                .child("Queue")
+                            )
+                          )
                       )
+                      .child(div().w(1).h(14).bg(splitDividerColor))
                       .child(
-                        div()
-                          .font_family(fonts.sans)
-                          .text_size(11.5)
-                          .font_semibold()
-                          .text_color(sendActive ? p.accentForeground : p.inkMuted)
-                          .child(!canSend && isWorking ? "Stop" : (willQueue ? "Queue" : "Send"))
+                        h_flex()
+                          .id("agent-chat-send-menu")
+                          .w(22)
+                          .h_full()
+                          .items_center()
+                          .justify_center()
+                          .cursor_pointer()
+                          .when(splitMenuOpen, (m) => m.bg(withHexAlpha(p.inkPrimary, "14")))
+                          .hover((s) => s.opacity(0.85))
+                          .tooltip("Send with preconfigured action")
+                          .on_click((_e, clickCx) => this.toggleQuickMenu("send-actions", agent, clickCx))
+                          .child(
+                            svg(ICON.chevDown)
+                              .size(10)
+                              .text_color(sendActive ? p.accentForeground : p.inkSecondary)
+                          )
                       )
                   ),
               ),
@@ -6617,9 +6900,14 @@ export default class AgentChat extends View {
       const blockedCardEl = this.blockedCard ? this.renderBlockedCard(t, mono, cx) : null;
       const latestLinksEl = !blockedCardEl ? this.renderLatestLinksBar(t) : null;
       const queuedCardEl = this.renderQueuedMessagesCard(activeTab, agent, t, cx);
+      const slashPopover = this.slashOpen ? this.renderSlashPopover(agent, t, mono, cx) : null;
+      const quickPopover = this.activeQuickMenu ? this.renderQuickActionPopover(agent, t, mono, cx) : null;
+      const floatingBottom = Math.max(56, (this.composerShellHeight || 108) - 2);
+      const quickPopoverAlign = this.activeQuickMenu === "send-actions" ? "right" : "left";
 
       return v_flex()
         .id("agent-chat-root")
+        .relative()
         .size_full()
         .min_w(0)
         .bg(p.surface)
@@ -6930,7 +7218,44 @@ export default class AgentChat extends View {
         .when(Boolean(blockedCardEl), (el) => el.child(blockedCardEl))
         .when(Boolean(latestLinksEl), (el) => el.child(latestLinksEl))
         .when(Boolean(queuedCardEl), (el) => el.child(queuedCardEl))
-        .child(this.renderComposer(agent, pane, t, mono, cx));
+        .child(this.renderComposer(agent, pane, t, mono, cx))
+        .when(Boolean(slashPopover), (el) =>
+          el.child(
+            div()
+              .id("agent-chat-slash-layer")
+              .absolute()
+              .bottom(floatingBottom)
+              .left(pad)
+              .right(pad)
+              .child(slashPopover),
+          ),
+        )
+        .when(Boolean(quickPopover), (el) =>
+          el.child(
+            div()
+              .id("agent-chat-popover-backdrop")
+              .absolute()
+              .inset_0()
+              .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+              .on_scroll_wheel((_e, sCx) => sCx.stop_propagation())
+              .on_click((_e, clickCx) => {
+                clickCx.stop_propagation();
+                this.closeQuickMenu(clickCx);
+              })
+              .child(
+                div()
+                  .id("agent-chat-popover-anchor")
+                  .absolute()
+                  .bottom(floatingBottom)
+                  .when(quickPopoverAlign === "right", (a) => a.right(pad))
+                  .when(quickPopoverAlign !== "right", (a) => a.left(pad))
+                  .on_mouse_down("left", (_e, mCx) => mCx.stop_propagation())
+                  .on_scroll_wheel((_e, sCx) => sCx.stop_propagation())
+                  .on_click((_e, cCx) => cCx.stop_propagation())
+                  .child(quickPopover),
+              ),
+          ),
+        );
     } catch (err) {
       const ser = this.logger?.recordRenderError?.(err, { agent: this.activeAgentKey || null }, cx);
       const summary = ser ? `${ser.name}: ${ser.message}` : String(err?.message || err);

@@ -301,6 +301,11 @@ moduleApi.registerHooks({
             return p;
           };
           export const pickFiles = async () => null;
+          export const openOverlay = (opts) => {
+            if (!Array.isArray(st().overlayCalls)) st().overlayCalls = [];
+            st().overlayCalls.push(opts);
+            return "ov-1";
+          };
           export const notify = (arg) => { st().notifyCalls.push(arg); return "toast-1"; };
           export const exec = async (cmd, args) => {
             st().execCalls.push({ cmd, args });
@@ -2997,5 +3002,165 @@ describe("AgentChat end-to-end functional flows", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("renders always-available icon-only split Send button, opens actions menu, sends/queues actions, and opens layout settings", async () => {
+    const findById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const ch of node._children || []) {
+        const hit = findById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectText = (node, out = []) => {
+      if (typeof node === "string") {
+        out.push(node);
+        return out;
+      }
+      if (!node || typeof node !== "object") return out;
+      for (const ch of node._children || []) collectText(ch, out);
+      return out;
+    };
+
+    const sentPayloads = [];
+    mockState.overlayCalls = [];
+    mockState.hcImpl = async (args) => {
+      if (args?.[0] === "send") {
+        sentPayloads.push(args[args.length - 1]);
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+
+    const setStatus = (status) => {
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status }],
+      });
+    };
+    setStatus("done");
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    await cx.flush();
+    view.activeAgent = mockState.agents[0];
+    view.activeAgentKey = "tb-a::t1";
+    view.composerDraftKey = "tb-a::t1";
+    view.groupedItems = [];
+
+    // 1. Empty chat: icon-only Send (no "Send" text) and split chevron menu are present
+    let tree = view.render(cx);
+    const sendBtn = findById(tree, "agent-chat-send");
+    assert.ok(sendBtn, "expected #agent-chat-send");
+    assert.equal(collectText(sendBtn).join("").includes("Send"), false, "Send button must be icon-only without 'Send' label");
+    const menuBtn = findById(tree, "agent-chat-send-menu");
+    assert.ok(menuBtn, "expected #agent-chat-send-menu on empty chat");
+
+    // 2. After user messages exist, split Send menu must STILL be available
+    view.groupedItems = [{ id: "u-1", kind: "user", text: "Previous question" }];
+    tree = view.render(cx);
+    assert.ok(findById(tree, "agent-chat-send-menu"), "expected #agent-chat-send-menu after prior turns");
+
+    // 3. Toggle open and closed via #agent-chat-send-menu; popover must float outside composer shell
+    findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
+    assert.equal(view.activeQuickMenu, "send-actions");
+    tree = view.render(cx);
+    const shell = findById(tree, "agent-chat-composer-shell");
+    assert.equal(findById(shell, "agent-quick-popover"), null, "send-actions popover must float outside #agent-chat-composer-shell");
+    const backdrop = findById(tree, "agent-chat-popover-backdrop");
+    assert.ok(backdrop, "expected floating #agent-chat-popover-backdrop on #agent-chat-root");
+    const popover = findById(tree, "agent-quick-popover");
+    assert.ok(popover, "expected #agent-quick-popover to open");
+    const popoverText = collectText(popover).join(" ");
+    assert.ok(popoverText.includes("Actions"), "expected sentence-case Actions label");
+    assert.equal(popoverText.includes("ACTIONS"), false, "must not use all-caps ACTIONS label");
+    assert.equal(findById(popover, "quick-close-send-actions"), null, "floating menu must not render close X button");
+    assert.ok(popoverText.includes("Plan"), "expected Plan label");
+    assert.ok(popoverText.includes("Implement"), "expected Implement label");
+    assert.ok(popoverText.includes("Review"), "expected Review label");
+    assert.ok(popoverText.includes("Manage actions…"), "expected Manage actions… footer label");
+    assert.ok(findById(tree, "quick-send-action-plan"), "expected default Plan action");
+    assert.ok(findById(tree, "quick-manage-send-actions"), "expected Manage actions footer");
+
+    // Clicking outside on the backdrop dismisses the floating popover
+    backdrop._handlers.click({ stop_propagation() {} }, cx);
+    assert.equal(view.activeQuickMenu, null, "clicking backdrop must close activeQuickMenu");
+    tree = view.render(cx);
+    assert.equal(findById(tree, "agent-quick-popover"), null, "expected popover to close after backdrop click");
+
+    // Second toggle via menu button also opens & closes cleanly
+    findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
+    assert.equal(view.activeQuickMenu, "send-actions");
+    findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
+    assert.equal(view.activeQuickMenu, null);
+    tree = view.render(cx);
+    assert.equal(findById(tree, "agent-quick-popover"), null, "expected popover to close on second click");
+
+    // Usage popover also floats outside #agent-chat-composer-shell
+    findById(tree, "agent-quick-usage")._handlers.click({}, cx);
+    tree = view.render(cx);
+    assert.equal(findById(findById(tree, "agent-chat-composer-shell"), "agent-chat-usage-popover"), null, "usage popover must float outside composer shell");
+    assert.ok(findById(tree, "agent-chat-usage-popover"), "expected floating #agent-chat-usage-popover");
+    findById(tree, "agent-chat-popover-backdrop")._handlers.click({ stop_propagation() {} }, cx);
+    assert.equal(view.activeQuickMenu, null);
+    await cx.flush();
+    sentPayloads.length = 0;
+
+    // 4. Open menu with composer text and click Plan -> sends "<plan prompt>\n\n<user text>", clears composer
+    view.composer.set_value("Refactor auth middleware");
+    findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
+    tree = view.render(cx);
+    findById(tree, "quick-send-action-plan")._handlers.click({}, cx);
+    await cx.flush();
+    assert.equal(sentPayloads.length, 1);
+    assert.ok(sentPayloads[0].includes("implementation plan"), "expected Plan prompt prefix");
+    assert.ok(sentPayloads[0].endsWith("\n\nRefactor auth middleware"), "expected user text appended after blank line");
+    assert.equal(view.composer.value(), "", "composer should clear after sending action");
+    assert.equal(view.activeQuickMenu, null, "menu should close after selecting action");
+
+    // 5. Open menu with empty composer and click Review -> sends Review prompt alone
+    tree = view.render(cx);
+    findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
+    tree = view.render(cx);
+    findById(tree, "quick-send-action-review")._handlers.click({}, cx);
+    await cx.flush();
+    assert.equal(sentPayloads.length, 2);
+    assert.ok(sentPayloads[1].includes("Review the code"), "expected Review prompt sent standalone");
+
+    // 6. While agent is working: empty composer renders icon-only Stop (no "Stop" text),
+    //    and clicking Implement with text queues the message instead of sending immediately
+    setStatus("working");
+    view.activeAgent = mockState.agents[0];
+    tree = view.render(cx);
+    assert.equal(
+      collectText(findById(tree, "agent-chat-send")).join("").includes("Stop"),
+      false,
+      "Stop button must be icon-only without 'Stop' label",
+    );
+    view.composer.set_value("Fix edge case");
+    tree = view.render(cx);
+    assert.ok(findById(tree, "agent-chat-send-menu"), "expected #agent-chat-send-menu while working");
+    findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
+    tree = view.render(cx);
+    findById(tree, "quick-send-action-implement")._handlers.click({}, cx);
+    await cx.flush();
+    assert.equal(sentPayloads.length, 2, "action while working must queue instead of calling hc send immediately");
+    assert.equal(view.messageQueue.count("tb-a::t1"), 1, "expected queued action message");
+    assert.equal(view.composer.value(), "", "composer should clear after queueing action");
+
+    // 7. Clicking Manage Actions… closes popover and opens foundry-modals layout-settings on actions tab
+    tree = view.render(cx);
+    findById(tree, "agent-chat-send-menu")._handlers.click({}, cx);
+    tree = view.render(cx);
+    findById(tree, "quick-manage-send-actions")._handlers.click({}, cx);
+    assert.equal(view.activeQuickMenu, null);
+    assert.equal(mockState.overlayCalls.length, 1);
+    assert.equal(mockState.overlayCalls[0].mod, "foundry-modals");
+    assert.deepEqual(mockState.overlayCalls[0].props, { role: "layout-settings", tab: "actions" });
+
+    view.close();
   });
 });
