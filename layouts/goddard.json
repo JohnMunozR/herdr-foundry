@@ -95,7 +95,10 @@
       },
       "window_drag": true,
       "content": {
-        "mod": "goddard-tabs"
+        "mod": "goddard-tabs",
+        "props": {
+          "role": "chrome"
+        }
       }
     },
     {
@@ -183,32 +186,54 @@
           "gap": 0,
           "children": [
             {
-              "id": "main-stack",
-              "type": "stack",
-              "active": "main-terminal",
+              "id": "main-column",
+              "type": "column",
+              "padding": 0,
+              "gap": 0,
+              "resizable": false,
               "children": [
                 {
-                  "id": "main-terminal",
+                  "id": "main-tabs",
                   "type": "block",
-                  "background": "border",
+                  "size": {
+                    "px": 30
+                  },
                   "content": {
-                    "tab": "active",
-                    "pane": {
-                      "gap": 1,
-                      "radius": 0,
-                      "background": "background",
-                      "lone": true,
-                      "veil": 0.25
+                    "mod": "goddard-tabs",
+                    "props": {
+                      "role": "tabs"
                     }
                   }
                 },
                 {
-                  "id": "main-chat",
-                  "type": "block",
-                  "background": "background",
-                  "content": {
-                    "mod": "agent-chat"
-                  }
+                  "id": "main-stack",
+                  "type": "stack",
+                  "active": "main-terminal",
+                  "children": [
+                    {
+                      "id": "main-terminal",
+                      "type": "block",
+                      "background": "border",
+                      "content": {
+                        "tab": "active",
+                        "pane": {
+                          "gap": 1,
+                          "radius": 0,
+                          "background": "background",
+                          "lone": true,
+                          "veil": 0.25
+                        }
+                      }
+                    },
+                    {
+                      "id": "main-chat",
+                      "type": "block",
+                      "background": "background",
+                      "content": {
+                        "mod": "agent-chat"
+                      }
+                    }
+                  ]
                 }
               ]
             },

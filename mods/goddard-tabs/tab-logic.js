@@ -383,3 +383,11 @@ export function isToggleChatCommand(rawCmd) {
     name === "goddard-tabs:toggle_chat"
   );
 }
+
+export function resolveTabsRole(propsObj) {
+  if (!propsObj || typeof propsObj !== "object") return "full";
+  if (propsObj.tabMenu) return "tabMenu";
+  const raw = typeof propsObj.role === "string" ? propsObj.role.trim().toLowerCase() : "";
+  if (raw === "chrome" || raw === "tabs") return raw;
+  return "full";
+}

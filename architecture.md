@@ -26,31 +26,31 @@ The root UI topology is defined by `layouts/goddard.json` (`[[module-layouts]]`)
 
 ```text
 +------------------------------------------------------------------------------------------------------------+
-| #tabs (36px full-width, mod: goddard-tabs — [|] [::] | flush tabs + ▾ | Search Files Review Git)        |
+| #tabs (44px full-width, goddard-tabs role: "chrome" — [|] [::]                       Search Files Review Git) |
 +------------------+---------------------------------------------------------+-------------------------------+
-| #sidebar (244px) | #main (Edge-to-Edge Active Agent & Terminal Panes)      | #panel-body    #panel         |
-| goddard-      | (headerless, radius: 0, 1px split hairlines, veil: 0.25)| [stack active] (Collapsible)  |
-| sidebar          | (split/zoom/close via right-click tab context menu)     | - files-search                |
-| - Header + ×     |                                                         | - changes-review              |
-| - SPACES ▾  +    |   $ claude "Implement PROJ-412..."                      | - git-history                 |
-| - AGENTS ▾  sort |   +-------------------------------------------+         |                               |
-| - Footer (36px)  |   | files-search-win (Ctrl+P / Alt+F)         |         |                               |
-|                  |   +-------------------------------------------+         |                               |
+| #sidebar (244px) | #main-tabs (30px, goddard-tabs role: "tabs" — tabs + ▾) | #panel-body    #panel         |
+| goddard-         +---------------------------------------------------------+ [stack active] (Collapsible)  |
+| sidebar          | #main-stack (#main-terminal | #main-chat Edge-to-Edge)  | - files-search                |
+| - Header + ×     | (headerless, radius: 0, 1px split hairlines, veil: 0.25)| - changes-review              |
+| - SPACES ▾  +    | (split/zoom/close via right-click tab context menu)     | - git-history                 |
+| - AGENTS ▾  sort |                                                         |                               |
+| - Footer (36px)  |   $ claude "Implement PROJ-412..."                      |                               |
 +------------------+---------------------------------------------------------+-------------------------------+
-| #status (26px full-width, mod: goddard-status — micro-chips: machine, services, files, path, git, logs) |
+| #status (28px full-width, mod: goddard-status — micro-chips: machine, services, files, git, logs, Chat/Term) |
 +------------------------------------------------------------------------------------------------------------+
 ```
 
 ### Zone Breakdown
 
-- **`#tabs` (`36px` full-width, `goddard-tabs`):** Warp-style top bar with `[|]` sidebar toggle, `[::]` quick picker, flush hairline-separated tabs with organic auto-naming (Jira key + prompt/branch summary), double-click inline rename, drag reorder, `goddard.spacePanels` per-space panel memory, and drawer toggles (`files`, `changes`, `git`).
+- **`#tabs` (`44px` full-width, `goddard-tabs` `role: "chrome"`):** Top chrome bar with `[|]` sidebar toggle, `[::]` quick picker, search trigger, `goddard.spacePanels` per-space panel memory, `#main-stack` auto-switch/`Ctrl+T` orchestration, and drawer toggles (`files`, `changes`, `git`).
+- **`#main-column` / `#main-tabs` (`30px`, `goddard-tabs` `role: "tabs"`):** Compact flush hairline-separated workspace tab strip positioned directly above `#main-stack` with organic auto-naming (Jira key + prompt/branch summary), double-click inline rename, drag reorder, and `+ ▾` new tab trigger.
 - **`#sidebar` (`244px`, `goddard-sidebar`):** Warp Drive-inspired collapsible left drawer hosting header micro-actions, uppercase `SPACES` (worktrees, git ahead/behind, multi-machine grouping), uppercase `AGENTS` (pinned/priority/grouped roster + sub-agents), and a `36px` footer (`Settings`, `+ Machine`).
 - **`#main`:** Headerless edge-to-edge primary terminal workspace (`radius: 0`, `gap: 1px` split dividers, `veil: 0.25` unfocused dimming) hosting feature agents and reusable single-tab `role: "viewer"` tabs (`files-search`, `changes-review`, `git-history`), with pane split/zoom/close controls centralized in `goddard-tabs`'s right-click tab menu.
 - **`#panel` / `#panel-body`:** Collapsible flush right-hand mutually exclusive stack hosting:
   - `#files` (`[[submodule-mod-files-search]]`): Session-scoped multi-repo file tree with git status decorators and Search Everywhere overlay (`files-search-win`).
   - `#changes` (`[[submodule-mod-changes-review]]`): Unified origin-branch session diff across only session-touched repositories (distinguished by per-file `[serviceName]` badges without commit pickers or repo filter bars), side-aware inline review notes, commit-resilient per-file `Approve` / `Approved ✓` tracking, and safe dirty-only batch commits.
   - `#git` (`[[submodule-mod-git-history]]`): All-repo (clean + dirty) commit graph, branch/text filters, and modified files driving a reusable `#main` Before/After comparison tab.
-- **`#status` (`26px` full-width, `goddard-status`):** Slim bottom micro-chip telemetry bar displaying active host, service/dirty counts, quick `Files` toggle, active folder/branch, agent summary, diagnostics export, and palette shortcut.
+- **`#status` (`28px` full-width, `goddard-status`):** Slim bottom micro-chip telemetry bar displaying active host, service/dirty counts, quick `Files` toggle, active folder/branch, agent summary, diagnostics export, palette shortcut, and the far-right `[Chat | Term]` switcher for eligible single-pane AI agent tabs.
 
 ---
 
@@ -120,7 +120,7 @@ Communication between mods occurs exclusively over Herdr's persisted reactive bu
 | `goddard.diagnostics` | All active mods | `goddard-status` | `{ errorCount: number, lastErrorAt?: number, lastErrorMod?: string, lastErrorEvent?: string, lastErrorSummary?: string, lastExportPath?: string, lastExportAt?: number, ts: number }` | Tracks unread diagnostic errors across mods and last exported JSON report path for one-click status-bar export. |
 | `goddard.sidebar` | `goddard-sidebar` | `goddard-sidebar` | `{ foldedMachines?: Record<string, boolean>, reconnectingMachines?: Record<string, number>, width?: number }` | Persisted sidebar fold/width state replacing `localStorage` in built-in `spaces` / `workspace-chrome`. |
 | `goddard.agentsState` | `goddard-sidebar` | `goddard-sidebar` | `{ sort?: "priority" \| "grouped", changed?: Record<string, number> }` | Persisted agent sort preference and state-transition timestamps replacing `localStorage` in built-in `agents`. |
-| `goddard.chatView` | `goddard-tabs`, `agent-chat` | `goddard-tabs`, `agent-chat` | `Record<tabId, { mode: "auto" \| "chat" \| "terminal", updatedAt: number }>` | Per-tab `#main-stack` view override (`main-chat` vs `main-terminal`) without `localStorage`. |
+| `goddard.chatView` | `goddard-tabs`, `goddard-status`, `agent-chat` | `goddard-tabs`, `goddard-status`, `agent-chat` | `Record<tabId, { mode: "auto" \| "chat" \| "terminal", updatedAt: number }>` | Per-tab `#main-stack` view override (`main-chat` vs `main-terminal`) without `localStorage`. |
 | `goddard.layoutSettings` | `goddard-modals` | `agent-chat`, `goddard-tabs`, `goddard-modals` | `{ chatFont: string, chatFontSize: number, autoSwitchChat: boolean }` | User-selected system font family, font size, and auto-switch preference for Goddard Layout Settings. |
 
 All bus keys outside mod-private namespaces MUST carry the `goddard.*` prefix.

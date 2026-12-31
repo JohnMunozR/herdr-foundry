@@ -24,9 +24,10 @@ In the `goddard` layout, the shell chrome, root modal hooks (`terminal_menu`, `t
 - **Public surface:**
   - Layout name: `goddard` (activated via `herdr-app do layout.switch '{"name":"goddard"}'`).
   - Controllable element IDs:
-    - `#tabs`: Full-width `36px` top workspace tab strip (`mod: "goddard-tabs"`).
+    - `#tabs`: Full-width `44px` top chrome bar (`mod: "goddard-tabs"`, `props: { role: "chrome" }`).
     - `#workspace`: Middle horizontal row housing `#sidebar` and `#work-body`.
-    - `#sidebar`: Collapsible `244px` left navigation drawer (`mod: "goddard-sidebar"`).
+    - `#main-column`: Primary vertical column (`padding: 0, gap: 0, resizable: false`) containing `#main-tabs` (`30px`, `mod: "goddard-tabs"`, `props: { role: "tabs" }`) directly above `#main-stack`.
+    - `#main-tabs`: Workspace tab strip (`[Tab ×] [+ ▾]`) placed immediately above the active terminal/chat canvas.
     - `#main-stack`: Mutually exclusive primary workspace stack switching between `#main-terminal` (headerless active terminal/viewer pane container with `gap: 1`, `radius: 0`, `veil: 0.25`) and `#main-chat` (`mod: "agent-chat"`, auto-selected for single-pane AI agent tabs).
     - `#panel`: Collapsible flush right-hand auxiliary drawer.
     - `#panel-body`: Mutually exclusive view stack housing `#files`, `#changes`, and `#git`.
@@ -54,7 +55,7 @@ The layout tree forms a strict edge-to-edge nested structure:
 
 ```text
 root (column, resizable: false, divider: 1px border)
-├── tabs (block, height: 36px, mod: "goddard-tabs", window_drag)
+├── tabs (block, height: 44px, mod: "goddard-tabs", props: { role: "chrome" }, window_drag)
 ├── workspace (row, flex)
 │   ├── sidebar (column, width: 244px, min: 44px, max: 420px, chrome background, resizable: false)
 │   │   ├── brand (block, height: 56px, mod: "goddard-sidebar", props: { role: "header" }, window_drag)
@@ -63,9 +64,11 @@ root (column, resizable: false, divider: 1px border)
 │   │   │   └── agents (block, weight: 1, min: 90px, mod: "goddard-sidebar", props: { role: "agents" })
 │   │   └── sidebar-footer (block, height: 36px, mod: "goddard-sidebar", props: { role: "footer" })
 │   └── work-body (row, flex, padding: 0, gap: 0)
-│       ├── main-stack (stack, active: "main-terminal" | "main-chat")
-│       │   ├── main-terminal (block, flex, tab: active, background: border, pane gap: 1px, radius: 0, veil: 0.25, headerless)
-│       │   └── main-chat (block, flex, mod: "agent-chat")
+│       ├── main-column (column, flex, padding: 0, gap: 0, resizable: false)
+│       │   ├── main-tabs (block, height: 30px, mod: "goddard-tabs", props: { role: "tabs" })
+│       │   └── main-stack (stack, active: "main-terminal" | "main-chat")
+│       │       ├── main-terminal (block, flex, tab: active, background: border, pane gap: 1px, radius: 0, veil: 0.25, headerless)
+│       │       └── main-chat (block, flex, mod: "agent-chat")
 │       └── panel (column, width: 420px, min: 300px, max: 960px, hidden: true)
 │           └── panel-body (stack, active: "files")
 │               ├── files (block, mod: "files-search")
@@ -80,7 +83,9 @@ root (column, resizable: false, divider: 1px border)
 | Block ID | Container Type | Dimensions | Attached Mod / Role |
 | :--- | :--- | :--- | :--- |
 | `root` | `column` | Full window | Top-level frameless container (`titlebar: "none"`, `traffic_lights: [12, 12]`, `divider: 1px border`) |
-| `tabs` | `block` | `px: 36` | `goddard-tabs` — full-width Warp top bar with sidebar toggle, quick picker, flush hairline-separated tabs, `+ ▾`, `Files`/`Review`/`Git` toggles, and window drag |
+| `tabs` | `block` | `px: 44` | `goddard-tabs` (`role: "chrome"`) — full-width top bar with sidebar toggle, quick picker, search, `Files`/`Review`/`Git` toggles, window controls, and window drag |
+| `main-column` | `column` | Flex remaining (`padding: 0`, `gap: 0`, `resizable: false`) | Vertical wrapper holding `#main-tabs` directly above `#main-stack` |
+| `main-tabs` | `block` | `px: 30` | `goddard-tabs` (`role: "tabs"`) — compact workspace tab strip (`[Tab ×] [+ ▾]`) directly above `#main-stack` |
 | `workspace` | `row` | Flex remaining | Middle horizontal split containing `#sidebar` and `#work-body` |
 | `sidebar` | `column` | `px: 244` (44-420 bounds) | Collapsible left drawer hosting `goddard-sidebar` roles |
 | `brand` | `block` | `px: 56` | `goddard-sidebar` (`role: "header"`) — micro-icon strip, sidebar close `×`, title, and window drag |

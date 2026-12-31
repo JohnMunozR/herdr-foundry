@@ -1,5 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   findNode,
   resolveSpacePanelTarget,
@@ -20,6 +22,7 @@ import {
   resolveMainStackTarget,
   toggleTabChatMode,
   isToggleChatCommand,
+  resolveTabsRole,
 } from "../mods/goddard-tabs/tab-logic.js";
 
 describe("goddard-tabs tab-logic", () => {
@@ -255,5 +258,40 @@ describe("goddard-tabs tab-logic", () => {
     assert.equal(isToggleChatCommand({ name: "toggle_chat" }), true);
     assert.equal(isToggleChatCommand("focus"), false);
     assert.equal(isToggleChatCommand(null), false);
+  });
+
+  test("resolveTabsRole classifies chrome, tabs, tabMenu, and full default cleanly", () => {
+    assert.equal(resolveTabsRole({ role: "chrome" }), "chrome");
+    assert.equal(resolveTabsRole({ role: "  TABS  " }), "tabs");
+    assert.equal(resolveTabsRole({ tabMenu: true }), "tabMenu");
+    assert.equal(resolveTabsRole({ tabMenu: true, role: "chrome" }), "tabMenu");
+    assert.equal(resolveTabsRole({ role: "unknown" }), "full");
+    assert.equal(resolveTabsRole({}), "full");
+    assert.equal(resolveTabsRole(null), "full");
+  });
+
+  test("regression: main-tabs sits directly above main-stack and agent-chat header/buttons are removed", () => {
+    const root = resolve(import.meta.dirname, "..");
+    const layoutJson = JSON.parse(readFileSync(resolve(root, "layouts/goddard.json"), "utf8"));
+    const tabsBlock = findNode(layoutJson, "tabs");
+    assert.equal(tabsBlock?.content?.mod, "goddard-tabs");
+    assert.equal(tabsBlock?.content?.props?.role, "chrome");
+
+    const mainCol = findNode(layoutJson, "main-column");
+    assert.equal(mainCol?.type, "column");
+    assert.ok(Array.isArray(mainCol?.children) && mainCol.children.length === 2);
+    assert.equal(mainCol.children[0]?.id, "main-tabs");
+    assert.equal(mainCol.children[0]?.size?.px, 30);
+    assert.equal(mainCol.children[0]?.content?.mod, "goddard-tabs");
+    assert.equal(mainCol.children[0]?.content?.props?.role, "tabs");
+    assert.equal(mainCol.children[1]?.id, "main-stack");
+
+    const tabsSrc = readFileSync(resolve(root, "mods/goddard-tabs/main.js"), "utf8");
+    assert.match(tabsSrc, /\.id\("goddard-main-tabs"\)[\s\S]{0,80}\.h\(30\)/);
+
+    const chatSrc = readFileSync(resolve(root, "mods/agent-chat/main.js"), "utf8");
+    assert.equal(chatSrc.includes('"agent-chat-header"'), false);
+    assert.equal(chatSrc.includes('"agent-chat-toggle-tools"'), false);
+    assert.equal(chatSrc.includes('"agent-chat-open-terminal"'), false);
   });
 });

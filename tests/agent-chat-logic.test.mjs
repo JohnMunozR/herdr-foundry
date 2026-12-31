@@ -43,6 +43,7 @@ import {
   detectUnexpectedScrollTopReset,
   escapePlainTextForMarkdown,
   estimateChatRowHeight,
+  extractAddressFromChatKey,
   extractFirstPromptFromTranscriptHead,
   extractMarkdownLinks,
   extractModelFromTerminalLines,
@@ -122,6 +123,8 @@ import {
   resolveClaudeSessionFile,
   resolveAgySessionFile,
   extractPidsFromHcGet,
+  extractProcessPidsFromHcGet,
+  planSessionLocateTransition,
 } from "../mods/agent-chat/session-locator.js";
 
 import {
@@ -311,6 +314,206 @@ test("session-locator resolves Antigravity CLI session via /proc/<pid>/fd presen
     sessionId: "brand-new-sess",
     source: "pid-empty",
   });
+});
+
+test("planSessionLocateTransition switches, clears stale sessions on restart/empty, and fails safe on transient errors", () => {
+  // 1. New concrete transcript -> switch
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 1001,
+      located: { path: "/claude/new.jsonl", sessionId: "new", source: "pid" },
+      livePids: [2002],
+    }),
+    { action: "switch", path: "/claude/new.jsonl", sessionId: "new", source: "pid", pid: 2002 },
+  );
+
+  // 2. Same concrete transcript -> keep & backfill pid
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/same.jsonl",
+      currentSessionId: null,
+      currentPid: null,
+      located: { path: "/claude/same.jsonl", sessionId: "same", source: "pid" },
+      livePids: [1001],
+    }),
+    { action: "keep", path: "/claude/same.jsonl", sessionId: "same", source: "pid", pid: 1001 },
+  );
+
+  // 3. Brand-new Claude pid-empty -> clear old transcript
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 1001,
+      located: { path: null, sessionId: "brand-new", source: "pid-empty" },
+      livePids: [2002],
+    }),
+    { action: "clear", path: null, sessionId: "brand-new", source: "pid-empty", pid: 2002 },
+  );
+
+  // 4. Brand-new Antigravity presence-lock-empty -> clear old transcript
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/agy/old/transcript_full.jsonl",
+      currentSessionId: "old",
+      currentPid: 3003,
+      located: { path: null, sessionId: "new-agy", source: "presence-lock-empty" },
+      livePids: [4004],
+    }),
+    { action: "clear", path: null, sessionId: "new-agy", source: "presence-lock-empty", pid: 4004 },
+  );
+
+  // 5. OS PID changed before new session lock/pid file exists -> clear stale transcript
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 1001,
+      located: null,
+      livePids: [2002],
+    }),
+    { action: "clear", path: null, sessionId: null, source: "pid-changed", pid: 2002 },
+  );
+
+  // 6. Transient hc get failure (livePids empty) -> fail-safe keep
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 1001,
+      located: null,
+      livePids: [],
+    }),
+    { action: "keep", path: "/claude/old.jsonl", sessionId: "old", source: null, pid: 1001 },
+  );
+
+  // 7. Same PID with located === null -> fail-safe keep
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 1001,
+      located: null,
+      livePids: [1001],
+    }),
+    { action: "keep", path: "/claude/old.jsonl", sessionId: "old", source: null, pid: 1001 },
+  );
+
+  // 8. liveAgentPid distinguishes child agent restart even when shell PID stays unchanged in livePids
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 205,
+      located: null,
+      livePids: [309, 100],
+      liveAgentPid: 309,
+    }),
+    { action: "clear", path: null, sessionId: null, source: "pid-changed", pid: 309 },
+  );
+
+  // Even if currentPid mistakenly held the shell PID (100), liveAgentPid (309) !== 100 clears stale session
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 100,
+      located: null,
+      livePids: [309, 100],
+      liveAgentPid: 309,
+    }),
+    { action: "clear", path: null, sessionId: null, source: "pid-changed", pid: 309 },
+  );
+
+  // 9. Terminal returned to shell with no agent transcript -> clear stale session
+  assert.deepEqual(
+    planSessionLocateTransition({
+      currentPath: "/claude/old.jsonl",
+      currentSessionId: "old",
+      currentPid: 205,
+      located: null,
+      livePids: [100],
+      liveAgentPid: null,
+      foregroundIsShell: true,
+    }),
+    { action: "clear", path: null, sessionId: null, source: "foreground-shell", pid: null },
+  );
+});
+
+test("extractProcessPidsFromHcGet separates persistent shell PID from foreground agent PID", () => {
+  // Bash shell hosting child agent
+  assert.deepEqual(
+    extractProcessPidsFromHcGet({
+      pid: 470636,
+      foreground: { pid: 470765, name: "agy", argv: ["agy"] },
+      status: { app: "antigravity", state: "working" },
+    }),
+    {
+      pids: [470765, 470636],
+      foregroundPid: 470765,
+      shellPid: 470636,
+      agentPid: 470765,
+      foregroundIsShell: false,
+    },
+  );
+
+  // Terminal exited back to bash shell
+  assert.deepEqual(
+    extractProcessPidsFromHcGet({
+      pid: 577711,
+      foreground: { pid: 577711, name: "bash", argv: ["/usr/bin/bash"] },
+      status: null,
+    }),
+    {
+      pids: [577711],
+      foregroundPid: 577711,
+      shellPid: 577711,
+      agentPid: null,
+      foregroundIsShell: true,
+    },
+  );
+
+  // Direct-exec agent terminal where foreground.pid === pid
+  assert.deepEqual(
+    extractProcessPidsFromHcGet({
+      pid: 9001,
+      foreground: { pid: 9001, name: "claude", argv: ["claude"] },
+      status: { app: "claude-code", state: "idle" },
+    }),
+    {
+      pids: [9001],
+      foregroundPid: 9001,
+      shellPid: 9001,
+      agentPid: 9001,
+      foregroundIsShell: false,
+    },
+  );
+});
+
+test("createChatTranscriptCache persists session identity metadata and exposes entries/keys", () => {
+  const cache = createChatTranscriptCache({ maxEntries: 4 });
+  cache.set("tb-1::t1", {
+    address: "t1",
+    sessionPath: "/claude/s1.jsonl",
+    sessionId: "s1",
+    sessionPid: 205,
+    agentApp: "claude-code",
+    groupedItems: [{ kind: "user", text: "hi" }],
+  });
+  const entry = cache.get("tb-1::t1");
+  assert.equal(entry.address, "t1");
+  assert.equal(entry.sessionId, "s1");
+  assert.equal(entry.sessionPid, 205);
+  assert.equal(entry.agentApp, "claude-code");
+  assert.deepEqual(cache.keys(), ["tb-1::t1"]);
+  assert.equal(cache.entries().length, 1);
+  assert.equal(cache.entries()[0][0], "tb-1::t1");
+  assert.equal(extractAddressFromChatKey("tb-1::t1"), "t1");
+  assert.equal(extractAddressFromChatKey("tb-1::nested::t2"), "t2");
+  assert.equal(extractAddressFromChatKey("invalid"), null);
+  assert.equal(extractAddressFromChatKey(""), null);
 });
 
 // ---------------------------------------------------------------------------

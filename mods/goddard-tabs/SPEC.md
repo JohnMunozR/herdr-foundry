@@ -11,10 +11,15 @@ tags: [mod, tabs, navigation, auto-naming]
 
 ## Responsibility
 
-The `submodule-mod-goddard-tabs` implements the full-width `36px` Warp-style top tab bar (`#tabs`) for `layouts/goddard.json` (`[[module-layouts]]`, `[[module-mods]]`). Evolving Herdr's core `tabs` view with flush architectural flat tabs separated by `1px` hairlines and dynamic `theme()` tokens, it preserves native Herdr window dragging (`window_drag: true`), macOS traffic-light padding, Windows/Linux window buttons, tab selection/drag-reordering, hover/active close controls, right-click tab context menus, and flush `+ ▾` `new-menu` creation while providing:
+The `submodule-mod-goddard-tabs` powers both the top `44px` chrome bar (`#tabs`, `props: { role: "chrome" }`) and the compact `30px` workspace tab strip (`#main-tabs`, `props: { role: "tabs" }`) directly above `#main-stack` in `layouts/goddard.json` (`[[module-layouts]]`, `[[module-mods]]`), plus the right-click `tabMenu: true` popup. (Omitting `role` renders `"full"` mode with all sections combined.)
+
+- **`role: "chrome"` (`#tabs`):** Owns `leftCluster` (`#sidebar-toggle`, `#quick-picker`), `rightCluster` (`#search-everywhere`, `Files`/`Review`/`Git`, native window controls), `syncPanel`, `layoutOptions()` modals, `nextCommand()` (`Ctrl+T`), and `#main-stack` auto-switching (`resolveMainStackTarget` + `pendingMainStackTask`).
+- **`role: "tabs"` (`#main-tabs`):** Owns `#tab-scroll`, `+ ▾` `new-menu` trigger, inline rename `InputState`, `probeCache`, and the `5000ms` `scanUnnamedTabs` auto-naming loop.
+
+Evolving Herdr's core `tabs` view with flush architectural flat tabs separated by `1px` hairlines and dynamic `theme()` tokens, it preserves native Herdr window dragging (`window_drag: true`), macOS traffic-light padding, Windows/Linux window buttons, tab selection/drag-reordering, hover/active close controls, right-click tab context menus, and flush `+ ▾` `new-menu` creation while providing:
 
 1. **Left Chrome Cluster:** Sidebar visibility toggle (`#sidebar-toggle`, toggling `#sidebar` via `layout.show` / `layout.hide`) and quick workspace/command picker trigger (`#quick-picker`, `mod.open:picker`), separated from the tab strip by a full-height `1px` vertical hairline.
-2. **Right Utility & Panel Switcher:** Search Everywhere trigger (`#search-everywhere`, `mod.open:files-search`) plus flat toggle buttons for `#panel-body` stack children (`files` -> `Files`, `changes` -> `Review`, `git` -> `Git`), alongside native window controls when enabled.
+2. **Right Utility & Panel Switcher:** Search Everywhere trigger (`#search-everywhere`, `mod.open:files-search`) plus flat toggle buttons for `#panel-body` stack children (`files` -> `Files`, `changes` -> `Review`, `git` -> `Git`), alongside native window controls when enabled. (`#main-stack` auto-switching via `resolveMainStackTarget` and the `Ctrl+T` `goddard-tabs.toggle_chat` command stay owned by `goddard-tabs`, while the interactive `[Chat | Term]` segmented toggle resides in `[[submodule-mod-goddard-status]]`.)
 3. **Space Panel Persistence (`goddard.spacePanels`):** Zero-`localStorage` per-space panel memory stored on Herdr's persisted reactive bus (`shared("goddard.spacePanels")`).
 4. **Organic Tab Auto-Naming & Inline Rename:** Non-blocking, cooldown-throttled (`8000ms`) detection of generic/unnamed agent tabs using `hc get` / `hc read` and lock-free `git rev-parse --abbrev-ref HEAD` to derive concise Jira-key + prompt/branch titles via `run("tab.rename")`, plus double-click inline `Input` renaming (`Enter` saves with `manualTitle: true`, `Esc` cancels).
 
@@ -27,8 +32,8 @@ The `submodule-mod-goddard-tabs` implements the full-width `36px` Warp-style top
   - Synced shared diagnostics modules (`[[module-shared]]`): `mods/goddard-tabs/diagnostics-logic.js`, `mods/goddard-tabs/diagnostics.js`.
   - Self-contained SVG icon assets: `mods/goddard-tabs/icons/*.svg` (`files.svg`, `changes.svg`, `git.svg`, `close.svg`, `plus.svg`, `chevron-down.svg`, `rename.svg`, `split-right.svg`, `split-down.svg`, `zoom.svg`, `unzoom.svg`, `spinner.svg`, `win-min.svg`, `win-max.svg`, `win-restore.svg`, `win-close.svg`).
 - **Public surface:**
-  - Registered mod identifier: `goddard-tabs` (primary `#tabs` strip plus right-click `tabMenu: true` popup context menu offering `Rename`, `New tab`, `Split right`, `Split down`, `Zoom pane`/`Restore pane`, `Close pane`, and `Close tab`).
-  - Layout slot: `#tabs` (`36px`, `window_drag: true`) in `layouts/goddard.json`.
+  - Registered mod identifier: `goddard-tabs` (`role: "chrome"` in `#tabs`, `role: "tabs"` in `#main-tabs`, default `"full"` combined bar, plus right-click `tabMenu: true` popup context menu offering `Rename`, `New tab`, `Split right`, `Split down`, `Zoom pane`/`Restore pane`, `Close pane`, and `Close tab`).
+  - Layout slots: `#tabs` (`44px`, `role: "chrome"`, `window_drag: true`) and `#main-tabs` (`30px`, `role: "tabs"`, directly above `#main-stack`) in `layouts/goddard.json`.
   - Shared state channels:
     - Reads/writes `goddard.spacePanels`: `Record<spaceId, "files" | "changes" | "git" | null>`.
     - Reads/writes `goddard.flows`: `Record<tabId, GoddardFlowTabState>` (`ticket`, `derivedTitle`, `autoNamed`, `manualTitle`, `leadTerminal`, `reviewedServices`, `sessionRepos`, `updatedAt`).
@@ -51,17 +56,15 @@ The `submodule-mod-goddard-tabs` implements the full-width `36px` Warp-style top
 ## Architecture & Interaction Flow
 
 ```text
+Top chrome bar (#tabs, role: "chrome", 44px):
 +------------------------------------------------------------------------------------------------------------+
-| [lights] [|] [::] | icon Title  ● × | icon PROJ-412 · Checkout  ⟳ × | + ▾       | ⌕ | Files Review Git [−□×]|
+| [lights] [|] [::]                                                              | ⌕ | Files Review Git [−□×]|
 +------------------------------------------------------------------------------------------------------------+
-       │                   │                                                        │      │
-       ├─ #sidebar-toggle  ├─ Flush flat tabs (h_full, border_r hairline,           │      └─ Toggle -> layout.select
-       │   layout.show/hide│   t.raised active + 1.5px t.accent top hairline)       │          + show/hide #panel
-       └─ #quick-picker    ├─ Double-click -> Input.new(renameInput)                └─ #search-everywhere -> mod.open
-           mod.open:picker │    Enter -> run("tab.rename") + manualTitle: true
-                           │    Esc / Blur -> cancel inline edit
-                           └─ Unnamed generic tab -> probeCache (8000ms cooldown)
-                                └─ hc get / hc read + lock-free git branch -> run("tab.rename") + goddard.flows[tabId]
+
+Workspace tab strip (#main-tabs, role: "tabs", 30px, directly above #main-stack):
++------------------------------------------------------------------------------------------------------------+
+| icon Title  ● × | icon PROJ-412 · Checkout  ⟳ × | + ▾                                                      |
++------------------------------------------------------------------------------------------------------------+
 ```
 
 ### Space Panel Persistence (`syncPanel`)

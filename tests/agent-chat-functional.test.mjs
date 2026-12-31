@@ -2846,7 +2846,9 @@ describe("AgentChat end-to-end functional flows", () => {
       view.rebuildVisibleRows();
       const tree = view.render(cx);
       assert.ok(findById(tree, "agent-chat-root"), "root container must have stable id");
-      assert.ok(findById(tree, "agent-chat-header"), "header must have stable id");
+      assert.equal(findById(tree, "agent-chat-header"), null, "agent-chat-header must be removed");
+      assert.equal(findById(tree, "agent-chat-toggle-tools"), null, "Expand sources button must be removed");
+      assert.equal(findById(tree, "agent-chat-open-terminal"), null, "header Terminal button must be removed");
       assert.ok(findById(tree, "agent-chat-earlier-bar"), "earlier bar must have stable id");
       assert.ok(findById(tree, "agent-chat-viewport"), "viewport must have stable id");
       assert.ok(findById(tree, "agent-chat-list"), "scroll list must have stable id");
@@ -3461,6 +3463,364 @@ describe("AgentChat end-to-end functional flows", () => {
     } finally {
       Date.now = prevDateNow;
       globalThis.window = prevWindow;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("clears stale transcript when closing and reopening a new agent session in the same terminal", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "goddard-restart-"));
+    try {
+      const oldJsonl = path.join(tmpDir, "sess-old.jsonl");
+      const newEmptyJsonl = path.join(tmpDir, "sess-new-empty.jsonl");
+      await fs.writeFile(
+        oldJsonl,
+        `${JSON.stringify({ type: "user", message: { role: "user", content: "Old session interaction" } })}\n` +
+          `${JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Old reply" }] } })}\n`,
+        "utf8",
+      );
+      await fs.writeFile(newEmptyJsonl, "", "utf8");
+
+      const collectText = (node, out = []) => {
+        if (typeof node === "string") {
+          out.push(node);
+          return out;
+        }
+        if (node && typeof node === "object" && Array.isArray(node._children)) {
+          for (const ch of node._children) collectText(ch, out);
+        }
+        return out;
+      };
+
+      mockState.appHome = tmpDir;
+      let currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "pid" },
+        livePids: [1111],
+      };
+
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "done" }],
+      });
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.locateSession = async () => currentLocate;
+      await cx.flush();
+
+      // 1. Load Session 1 (PID 1111, sess-old.jsonl)
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.sessionPath, oldJsonl);
+      assert.equal(view.sessionPid, 1111);
+      assert.ok(view.groupedItems.some((it) => String(it.text || "").includes("Old session interaction")));
+
+      // 2. Switch to Terminal mode, close Session 1, open brand-new Session 2 (PID 2222, pid-empty)
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-terminal",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "idle" }],
+      });
+      view.render(cx); // marks wasVisible = false
+      currentLocate = {
+        located: { path: null, sessionId: "sess-new", source: "pid-empty" },
+        livePids: [2222],
+      };
+
+      // Return to Chat mode: becameVisible MUST forceLocate and clear old session!
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "idle" }],
+      });
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.sessionPath, null, "brand-new pid-empty session must clear stale sessionPath");
+      assert.equal(view.sessionId, "sess-new");
+      assert.equal(view.sessionPid, 2222);
+      assert.equal(view.groupedItems.length, 0);
+      assert.equal(view.transcriptCache.get("tb-a::t1"), null);
+      assert.equal(mockState.sharedData["goddard.agentSessions"]?.t1, undefined);
+      const readyTree = view.render(cx);
+      assert.equal(collectText(readyTree).join(" ").includes("Old session interaction"), false);
+      assert.equal(collectText(readyTree).join(" ").includes("Ready for launch"), true);
+
+      // 3. Reload Session 1, then restart with PID 3333 before new PID/lock file exists (located: null)
+      currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "pid" },
+        livePids: [1111],
+      };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionPath, oldJsonl);
+      currentLocate = { located: null, livePids: [3333] };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionPath, null, "OS PID change must clear stale session even when located is null");
+      assert.equal(view.sessionPid, 3333);
+      assert.equal(view.groupedItems.length, 0);
+
+      // 4. Reload Session 1, then switch to Antigravity presence-lock-empty
+      currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "pid" },
+        livePids: [1111],
+      };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionPath, oldJsonl);
+      currentLocate = {
+        located: { path: null, sessionId: "new-agy", source: "presence-lock-empty" },
+        livePids: [4444],
+      };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionPath, null, "presence-lock-empty must clear stale session");
+      assert.equal(view.groupedItems.length, 0);
+
+      // 5. Exiting agent on the same tab (agent: null) evicts transcriptCache instead of saving dead session
+      currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "pid" },
+        livePids: [1111],
+      };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionPath, oldJsonl);
+      view.saveTranscriptSnapshot("tb-a::t1");
+      assert.ok(view.transcriptCache.get("tb-a::t1"));
+      view.scheduleAgentSwitch(null, "tb-a", "/repo", cx);
+      assert.equal(view.transcriptCache.get("tb-a::t1"), null, "agent exit on same tab must evict transcriptCache");
+      await cx.flush();
+      assert.equal(mockState.sharedData["goddard.agentSessions"]?.t1, undefined);
+
+      // 6. Switching to a newly created 0-message JSONL clears previous session rows
+      view.scheduleAgentSwitch({ address: "t1", tab: "tb-a", app: "claude", status: "done" }, "tb-a", "/repo", cx);
+      await cx.flush();
+      assert.equal(view.sessionPath, oldJsonl);
+      assert.ok(view.groupedItems.length > 0);
+      currentLocate = {
+        located: { path: newEmptyJsonl, sessionId: "sess-new-empty", source: "pid" },
+        livePids: [5555],
+      };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionPath, newEmptyJsonl);
+      assert.equal(view.groupedItems.length, 0, "empty new JSONL must not retain previous session rows");
+
+      view.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("evicts exited agent sessions while hidden, preserves active toggles, prunes background cache, and retries unconfirmed locates", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-hidden-exit-"));
+    const collectText = (node, out = []) => {
+      if (typeof node === "string") {
+        out.push(node);
+        return out;
+      }
+      if (node && typeof node === "object" && Array.isArray(node._children)) {
+        for (const ch of node._children) collectText(ch, out);
+      }
+      return out;
+    };
+
+    try {
+      const oldJsonl = path.join(tmpDir, "sess-old.jsonl");
+      await fs.writeFile(
+        oldJsonl,
+        `${JSON.stringify({ type: "user", message: { role: "user", content: "Previous terminal chat" } })}\n` +
+          `${JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Previous reply" }] } })}\n`,
+        "utf8",
+      );
+      mockState.appHome = tmpDir;
+
+      let currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "pid" },
+        livePids: [1111, 100],
+        liveAgentPid: 1111,
+        foregroundIsShell: false,
+      };
+
+      // --- 1. Hidden exit caught by onPollTick -> frame 0 on reopen has zero old messages ---
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "done" }],
+      });
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.locateSession = async () => currentLocate;
+      await cx.flush();
+
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.sessionPath, oldJsonl);
+      assert.ok(view.visibleRows.length > 0);
+
+      // Switch to terminal mode with agent still alive -> session must stay preserved
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-terminal",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "done" }],
+      });
+      view.render(cx);
+      view.onPollTick(cx);
+      assert.equal(view.sessionPath, oldJsonl, "same running agent must survive hidden toggle");
+
+      // Reopen chat mode -> frame 0 still renders active conversation immediately
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "done" }],
+      });
+      const preservedTree = view.render(cx);
+      assert.ok(view.visibleRows.length > 0, "frame 0 must retain active conversation rows");
+      assert.equal(
+        view.visibleRows.some((r) => String(r?.text || "").includes("Previous terminal chat")),
+        true,
+        "frame 0 must retain previous conversation text for same running agent",
+      );
+      assert.equal(collectText(preservedTree).join(" ").includes("Ready for launch"), false);
+      await cx.flush();
+
+      // Switch to terminal mode, exit agent (agentsList empty) -> hidden onPollTick wipes it
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-terminal",
+        agentsList: [],
+      });
+      view.onPollTick(cx);
+      assert.equal(view.activeAgentKey, null);
+      assert.equal(view.sessionPath, null);
+      assert.equal(view.visibleRows.length, 0);
+      assert.equal(mockState.sharedData["goddard.agentSessions"]?.t1, undefined);
+
+      // Brand-new agent opens on same tab & terminal -> frame 0 BEFORE flush shows NO old text
+      currentLocate = { located: null, livePids: [2222, 100], liveAgentPid: 2222, foregroundIsShell: false };
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "idle" }],
+      });
+      const frame0 = view.render(cx);
+      assert.equal(view.visibleRows.length, 0, "frame 0 must not flash previous session rows");
+      assert.equal(collectText(frame0).join(" ").includes("Previous terminal chat"), false);
+      await cx.flush();
+
+      // --- 2. Hidden exit caught directly by render() without waiting for onPollTick ---
+      currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "pid" },
+        livePids: [1111, 100],
+        liveAgentPid: 1111,
+        foregroundIsShell: false,
+      };
+      await view.refreshTranscript(cx, { forceLocate: true });
+      assert.equal(view.sessionPath, oldJsonl);
+
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-terminal",
+        agentsList: [],
+      });
+      view.render(cx);
+      assert.equal(view.activeAgentKey, null);
+      assert.equal(view.sessionPath, null);
+      assert.equal(view.visibleRows.length, 0);
+      await cx.flush();
+      assert.equal(mockState.sharedData["goddard.agentSessions"]?.t1, undefined);
+
+      // --- 3. Background tab cache eviction when its agent exits ---
+      currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "pid" },
+        livePids: [1111, 100],
+        liveAgentPid: 1111,
+        foregroundIsShell: false,
+      };
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [
+          { address: "t1", tab: "tb-a", app: "claude", status: "done" },
+          { address: "t2", tab: "tb-b", app: "claude", status: "done" },
+        ],
+      });
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.sessionPath, oldJsonl);
+
+      // Switch to Tab B so Tab A lives in transcriptCache
+      setWorld({
+        activeTabId: "tb-b",
+        mainStackActive: "main-chat",
+        agentsList: [
+          { address: "t1", tab: "tb-a", app: "claude", status: "done" },
+          { address: "t2", tab: "tb-b", app: "claude", status: "done" },
+        ],
+      });
+      view.render(cx);
+      await cx.flush();
+      assert.ok(view.transcriptCache.get("tb-a::t1"), "Tab A should be cached");
+
+      // t1 exits while viewing Tab B -> onPollTick evicts cached Tab A
+      setWorld({
+        activeTabId: "tb-b",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t2", tab: "tb-b", app: "claude", status: "done" }],
+      });
+      view.onPollTick(cx);
+      assert.equal(view.transcriptCache.get("tb-a::t1"), null, "exited background tab must be evicted");
+      assert.equal(mockState.sharedData["goddard.agentSessions"]?.t1, undefined);
+
+      // --- 4. Bounded fast retry (400ms) on becameVisible clears stale session without 12s cooldown ---
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "agy", status: "done" }],
+      });
+      currentLocate = {
+        located: { path: oldJsonl, sessionId: "sess-old", source: "presence-lock" },
+        livePids: [1111, 100],
+        liveAgentPid: 1111,
+        foregroundIsShell: false,
+      };
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.sessionPath, oldJsonl);
+
+      // Toggle terminal -> chat; brand-new session hasn't written lock yet on first probe
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-terminal",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "agy", status: "idle" }],
+      });
+      view.render(cx);
+
+      currentLocate = {
+        located: null,
+        livePids: [1111, 100],
+        liveAgentPid: 1111,
+        foregroundIsShell: false,
+      };
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "agy", status: "idle" }],
+      });
+      view.render(cx);
+      await cx.flush();
+      assert.ok(view.locateRetryTask, "unconfirmed locate on becameVisible must schedule fast retry");
+
+      // On the 400ms retry, lock appears as presence-lock-empty -> clears old session immediately
+      currentLocate = {
+        located: { path: null, sessionId: "new-agy", source: "presence-lock-empty" },
+        livePids: [1111, 100],
+        liveAgentPid: 1111,
+        foregroundIsShell: false,
+      };
+      await cx.flush({ maxAfterMs: 400 });
+      assert.equal(view.sessionPath, null, "400ms fast retry must clear stale session");
+      assert.equal(view.sessionId, "new-agy");
+      assert.equal(view.groupedItems.length, 0);
+
+      view.close();
+    } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });

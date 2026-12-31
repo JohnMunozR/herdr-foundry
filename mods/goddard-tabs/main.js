@@ -24,6 +24,7 @@ import {
   resolveMainStackTarget,
   toggleTabChatMode,
   isToggleChatCommand,
+  resolveTabsRole,
 } from "./tab-logic.js";
 import { createModLogger, renderErrorFallbackCard } from "./diagnostics.js";
 import {
@@ -88,7 +89,10 @@ export default class GoddardTabs extends View {
       initialProps && typeof initialProps === "object" && Object.keys(initialProps).length > 0
         ? { ...hostProps, ...initialProps }
         : hostProps;
-    this.isTabMenu = Boolean(p.tabMenu);
+    this.role = resolveTabsRole(p);
+    this.isTabMenu = this.role === "tabMenu";
+    this.hasChrome = this.role === "chrome" || this.role === "full";
+    this.hasTabs = this.role === "tabs" || this.role === "full";
     if (this.isTabMenu) {
       this.menuAt = 0;
       this.menuFocus = cx.focus_handle();
@@ -96,8 +100,10 @@ export default class GoddardTabs extends View {
       return;
     }
 
+    this.closed = false;
     this.pressed = null;
-    this.scroll = ScrollHandle.new();
+    this.scroll = null;
+    this.renameInput = null;
     this.probeCache = new Map();
     this.editingTabId = null;
     this.editingStartedAt = 0;
@@ -109,52 +115,61 @@ export default class GoddardTabs extends View {
     this.pendingMainStackTask = null;
     this.lastMainStackTarget = null;
     this.pendingFontPickerTask = null;
-    try {
-      const initLo = typeof layoutOptions === "function" ? layoutOptions() : null;
-      this.lastLayoutChatFont = typeof initLo?.chat_font === "string" ? initLo.chat_font : null;
-    } catch {
-      this.lastLayoutChatFont = null;
-    }
-
-    this.renameInput = InputState.new({ placeholder: "Tab name" });
-    this.renameInput.on("submit", (_e, cx) => this.commitRename(cx));
-    this.renameInput.on("blur", (_e, cx) => {
-      if (this.editingTabId && Date.now() - this.editingStartedAt > 150) {
-        this.cancelRename(cx);
-      }
-    });
-
-    this.closed = false;
+    this.lastLayoutChatFont = null;
+    this.lastLayoutSendActions = null;
     this.pendingCommandPromise = null;
-    this.scanUnnamedTabs(cx);
-    cx.timer.every(5000, (cx) => this.scanUnnamedTabs(cx));
 
-    const isCheckMode = (() => {
-      try {
-        return typeof checking === "function" ? Boolean(checking()) : false;
-      } catch {
-        return false;
-      }
-    })();
-    if (!isCheckMode && typeof nextCommand === "function") {
-      cx.spawn(async (loopCx) => {
-        while (!this.closed) {
-          let cmd;
-          try {
-            const p = nextCommand();
-            this.pendingCommandPromise = p;
-            cmd = await p;
-          } catch {
-            break;
-          } finally {
-            this.pendingCommandPromise = null;
-          }
-          if (this.closed || !cmd) break;
-          if (isToggleChatCommand(cmd)) {
-            this.toggleActiveTabChatView(loopCx);
-          }
+    if (this.hasTabs) {
+      this.scroll = ScrollHandle.new();
+      this.renameInput = InputState.new({ placeholder: "Tab name" });
+      this.renameInput.on("submit", (_e, cx) => this.commitRename(cx));
+      this.renameInput.on("blur", (_e, cx) => {
+        if (this.editingTabId && Date.now() - this.editingStartedAt > 150) {
+          this.cancelRename(cx);
         }
       });
+
+      this.scanUnnamedTabs(cx);
+      cx.timer.every(5000, (cx) => this.scanUnnamedTabs(cx));
+    }
+
+    if (this.hasChrome) {
+      try {
+        const initLo = typeof layoutOptions === "function" ? layoutOptions() : null;
+        this.lastLayoutChatFont = typeof initLo?.chat_font === "string" ? initLo.chat_font : null;
+        this.lastLayoutSendActions = typeof initLo?.send_actions === "string" ? initLo.send_actions : null;
+      } catch {
+        this.lastLayoutChatFont = null;
+        this.lastLayoutSendActions = null;
+      }
+
+      const isCheckMode = (() => {
+        try {
+          return typeof checking === "function" ? Boolean(checking()) : false;
+        } catch {
+          return false;
+        }
+      })();
+      if (!isCheckMode && typeof nextCommand === "function") {
+        cx.spawn(async (loopCx) => {
+          while (!this.closed) {
+            let cmd;
+            try {
+              const p = nextCommand();
+              this.pendingCommandPromise = p;
+              cmd = await p;
+            } catch {
+              break;
+            } finally {
+              this.pendingCommandPromise = null;
+            }
+            if (this.closed || !cmd) break;
+            if (isToggleChatCommand(cmd)) {
+              this.toggleActiveTabChatView(loopCx);
+            }
+          }
+        });
+      }
     }
   }
 
@@ -713,132 +728,139 @@ export default class GoddardTabs extends View {
     const shown = space?.tabs ?? [];
     const active = shown.findIndex((tab) => tab.active);
     const selected = shown[active]?.id;
-    if (selected !== this.selected || active !== this.selectedIndex) {
-      this.selected = selected;
-      this.selectedIndex = active;
-      if (active >= 0) this.scroll.scroll_to_item(active);
-    }
-
-    const allPanes = panes();
-    const openFileTabs = safeReadSharedObject("goddard.openFileTabs");
     const stop = (_e, cx) => cx.stop_propagation();
 
     const root = layout();
-    const sidebar = findNode(root, "sidebar");
-    const sidebarVisible = Boolean(sidebar && !sidebar.hidden);
     const w = window();
+    const panel = findNode(root, "panel");
+    const body = findNode(root, "panel-body");
+    const enabled = PANEL_DEFS.map((d) => d.id);
+
+    if (this.hasChrome) {
+      this.syncPanel(space, panel, body, enabled, cx);
+
+      const allPanes = panes();
+      const openFileTabs = safeReadSharedObject("goddard.openFileTabs");
+      const activeTabObj = active >= 0 ? shown[active] : null;
+      const mainStack = findNode(root, "main-stack");
+      const chatViewOverrides = safeReadSharedObject("goddard.chatView");
+      let autoSwitchChat = true;
+      let layoutChatFont = null;
+      let layoutSendActions = null;
+      try {
+        const lo = typeof layoutOptions === "function" ? layoutOptions() : null;
+        if (lo && (lo.auto_switch_chat === false || lo.auto_switch_chat === "off")) autoSwitchChat = false;
+        if (typeof lo?.chat_font === "string") layoutChatFont = lo.chat_font;
+        if (typeof lo?.send_actions === "string") layoutSendActions = lo.send_actions;
+      } catch {}
+      if (layoutChatFont === "pick" && this.lastLayoutChatFont !== "pick" && !this.pendingFontPickerTask) {
+        this.pendingFontPickerTask = cx.timer.after(0, (spawnCx) => {
+          this.pendingFontPickerTask = null;
+          openOverlay({
+            mod: "goddard-modals",
+            kind: "dialog",
+            frame: "none",
+            width: 480,
+            height: 440,
+            props: { role: "layout-settings" },
+          });
+          // Reset chat_font option back to "active" in settings.json so Pick… is immediately clickable again
+          spawnCx.spawn(async () => {
+            try {
+              const settingsPath = `${appHome()}/settings.json`;
+              const raw = await fs.readFile(settingsPath, "utf8");
+              const data = JSON.parse(raw);
+              if (data?.layouts?.goddard?.chat_font === "pick") {
+                data.layouts.goddard.chat_font = "active";
+                await fs.writeFile(settingsPath, `${JSON.stringify(data, null, 2)}\n`);
+              }
+            } catch {}
+          });
+        });
+      }
+      if (layoutChatFont !== null) {
+        this.lastLayoutChatFont = layoutChatFont;
+      }
+      if (layoutSendActions === "manage" && this.lastLayoutSendActions !== "manage" && !this.pendingFontPickerTask) {
+        this.pendingFontPickerTask = cx.timer.after(0, (spawnCx) => {
+          this.pendingFontPickerTask = null;
+          openOverlay({
+            mod: "goddard-modals",
+            kind: "dialog",
+            frame: "none",
+            width: 520,
+            height: 500,
+            props: { role: "layout-settings", tab: "actions" },
+          });
+          spawnCx.spawn(async () => {
+            try {
+              const settingsPath = `${appHome()}/settings.json`;
+              const raw = await fs.readFile(settingsPath, "utf8");
+              const data = JSON.parse(raw);
+              if (data?.layouts?.goddard?.send_actions === "manage") {
+                data.layouts.goddard.send_actions = "active";
+                await fs.writeFile(settingsPath, `${JSON.stringify(data, null, 2)}\n`);
+              }
+            } catch {}
+          });
+        });
+      }
+      if (layoutSendActions !== null) {
+        this.lastLayoutSendActions = layoutSendActions;
+      }
+      const chatStack = resolveMainStackTarget({
+        activeTab: activeTabObj,
+        panes: allPanes,
+        agents: agents() ?? [],
+        terminals: terminals() ?? [],
+        chatViewOverrides,
+        openFileEntry: activeTabObj ? openFileTabs[activeTabObj.id] ?? null : null,
+        autoSwitchChat,
+      });
+      if (mainStack && mainStack.active !== chatStack.target && !this.pendingMainStackTask) {
+        this.lastMainStackTarget = chatStack.target;
+        const desiredChild = chatStack.target;
+        this.pendingMainStackTask = cx.timer.after(0, () => {
+          this.pendingMainStackTask = null;
+          run("layout.select", { stack: "main-stack", child: desiredChild });
+        });
+      } else if (mainStack && mainStack.active === chatStack.target) {
+        this.lastMainStackTarget = chatStack.target;
+      }
+    }
+
+    if (this.hasTabs) {
+      if (selected !== this.selected || active !== this.selectedIndex) {
+        this.selected = selected;
+        this.selectedIndex = active;
+        if (active >= 0) this.scroll?.scroll_to_item(active);
+      }
+
+      let hasNewUnseenTab = false;
+      for (const tab of shown) {
+        if (tab?.id && !this.knownTabIds.has(tab.id)) {
+          this.knownTabIds.add(tab.id);
+          hasNewUnseenTab = true;
+        }
+      }
+      if (hasNewUnseenTab && !this.pendingTabScanTask) {
+        this.pendingTabScanTask = cx.timer.after(0, (cx) => {
+          this.pendingTabScanTask = null;
+          this.scanUnnamedTabs(cx);
+        });
+      }
+    }
+
+    const allPanes = this.hasTabs ? panes() : [];
+    const openFileTabs = this.hasTabs ? safeReadSharedObject("goddard.openFileTabs") : {};
+    const sidebar = this.hasChrome ? findNode(root, "sidebar") : null;
+    const sidebarVisible = Boolean(sidebar && !sidebar.hidden);
     const hasMacTrafficLights = Boolean(
       w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights,
     );
     const leftClusterPl = hasMacTrafficLights
       ? Math.max(76, (root.traffic_lights[0] + 64) / (settings()?.zoom || 1))
       : 6;
-
-    const panel = findNode(root, "panel");
-    const body = findNode(root, "panel-body");
-    const enabled = PANEL_DEFS.map((d) => d.id);
-    this.syncPanel(space, panel, body, enabled, cx);
-
-    const activeTabObj = active >= 0 ? shown[active] : null;
-    const mainStack = findNode(root, "main-stack");
-    const chatViewOverrides = safeReadSharedObject("goddard.chatView");
-    let autoSwitchChat = true;
-    let layoutChatFont = null;
-    let layoutSendActions = null;
-    try {
-      const lo = typeof layoutOptions === "function" ? layoutOptions() : null;
-      if (lo && (lo.auto_switch_chat === false || lo.auto_switch_chat === "off")) autoSwitchChat = false;
-      if (typeof lo?.chat_font === "string") layoutChatFont = lo.chat_font;
-      if (typeof lo?.send_actions === "string") layoutSendActions = lo.send_actions;
-    } catch {}
-    if (layoutChatFont === "pick" && this.lastLayoutChatFont !== "pick" && !this.pendingFontPickerTask) {
-      this.pendingFontPickerTask = cx.timer.after(0, (spawnCx) => {
-        this.pendingFontPickerTask = null;
-        openOverlay({
-          mod: "goddard-modals",
-          kind: "dialog",
-          frame: "none",
-          width: 480,
-          height: 440,
-          props: { role: "layout-settings" },
-        });
-        // Reset chat_font option back to "active" in settings.json so Pick… is immediately clickable again
-        spawnCx.spawn(async () => {
-          try {
-            const settingsPath = `${appHome()}/settings.json`;
-            const raw = await fs.readFile(settingsPath, "utf8");
-            const data = JSON.parse(raw);
-            if (data?.layouts?.goddard?.chat_font === "pick") {
-              data.layouts.goddard.chat_font = "active";
-              await fs.writeFile(settingsPath, `${JSON.stringify(data, null, 2)}\n`);
-            }
-          } catch {}
-        });
-      });
-    }
-    if (layoutChatFont !== null) {
-      this.lastLayoutChatFont = layoutChatFont;
-    }
-    if (layoutSendActions === "manage" && this.lastLayoutSendActions !== "manage" && !this.pendingFontPickerTask) {
-      this.pendingFontPickerTask = cx.timer.after(0, (spawnCx) => {
-        this.pendingFontPickerTask = null;
-        openOverlay({
-          mod: "goddard-modals",
-          kind: "dialog",
-          frame: "none",
-          width: 520,
-          height: 500,
-          props: { role: "layout-settings", tab: "actions" },
-        });
-        spawnCx.spawn(async () => {
-          try {
-            const settingsPath = `${appHome()}/settings.json`;
-            const raw = await fs.readFile(settingsPath, "utf8");
-            const data = JSON.parse(raw);
-            if (data?.layouts?.goddard?.send_actions === "manage") {
-              data.layouts.goddard.send_actions = "active";
-              await fs.writeFile(settingsPath, `${JSON.stringify(data, null, 2)}\n`);
-            }
-          } catch {}
-        });
-      });
-    }
-    if (layoutSendActions !== null) {
-      this.lastLayoutSendActions = layoutSendActions;
-    }
-    const chatStack = resolveMainStackTarget({
-      activeTab: activeTabObj,
-      panes: allPanes,
-      agents: agents() ?? [],
-      terminals: terminals() ?? [],
-      chatViewOverrides,
-      openFileEntry: activeTabObj ? openFileTabs[activeTabObj.id] ?? null : null,
-      autoSwitchChat,
-    });
-    if (mainStack && mainStack.active !== chatStack.target && !this.pendingMainStackTask) {
-      this.lastMainStackTarget = chatStack.target;
-      const desiredChild = chatStack.target;
-      this.pendingMainStackTask = cx.timer.after(0, () => {
-        this.pendingMainStackTask = null;
-        run("layout.select", { stack: "main-stack", child: desiredChild });
-      });
-    } else if (mainStack && mainStack.active === chatStack.target) {
-      this.lastMainStackTarget = chatStack.target;
-    }
-
-    let hasNewUnseenTab = false;
-    for (const tab of shown) {
-      if (tab?.id && !this.knownTabIds.has(tab.id)) {
-        this.knownTabIds.add(tab.id);
-        hasNewUnseenTab = true;
-      }
-    }
-    if (hasNewUnseenTab && !this.pendingTabScanTask) {
-      this.pendingTabScanTask = cx.timer.after(0, (cx) => {
-        this.pendingTabScanTask = null;
-        this.scanUnnamedTabs(cx);
-      });
-    }
 
     const iconButton = (id, child, action, { activeTint = false, tooltip = null } = {}) =>
       div()
@@ -888,6 +910,8 @@ export default class GoddardTabs extends View {
       .child(h_flex().gap(2).child(gridDot()).child(gridDot()))
       .child(h_flex().gap(2).child(gridDot()).child(gridDot()));
 
+    const compactTabs = this.role === "tabs";
+
     const item = (c, i) => {
       const tabPanes = allPanes.filter((p) => p.tab === c.id);
       const program =
@@ -907,16 +931,16 @@ export default class GoddardTabs extends View {
         .id(`tab-${c.id}`)
         .relative()
         .h_full()
-        .min_w(112)
-        .max_w(210)
-        .px(10)
-        .gap(6)
+        .min_w(compactTabs ? 104 : 112)
+        .max_w(compactTabs ? 200 : 210)
+        .px(compactTabs ? 9 : 10)
+        .gap(compactTabs ? 5 : 6)
         .rounded(0)
         .items_center()
         .flex_none()
         .border_r(1)
         .border_color(p.line)
-        .text_size(12.2)
+        .text_size(compactTabs ? 11.5 : 12.2)
         .when(c.active, (el) => el.font_semibold())
         .when(!c.active, (el) => el.font_medium())
         .when(Boolean(openFileEntry?.displayPath), (el) => el.tooltip(openFileEntry.displayPath))
@@ -994,19 +1018,19 @@ export default class GoddardTabs extends View {
         .when(Boolean(program?.icon), (el) =>
           el.child(
             program.tint
-              ? svg(program.icon).size(13.5).flex_none().text_color(c.active ? p.inkPrimary : p.inkSecondary)
-              : image(program.icon).size(13.5).flex_none(),
+              ? svg(program.icon).size(compactTabs ? 12.5 : 13.5).flex_none().text_color(c.active ? p.inkPrimary : p.inkSecondary)
+              : image(program.icon).size(compactTabs ? 12.5 : 13.5).flex_none(),
           ),
         )
         .when(!program?.icon && Boolean(modIconPath), (el) =>
-          el.child(svg(modIconPath).size(13).flex_none().text_color(modIconColor)),
+          el.child(svg(modIconPath).size(compactTabs ? 12 : 13).flex_none().text_color(modIconColor)),
         )
         .when(isEditing, (el) =>
           el.child(
             div()
               .id(`tab-rename-${c.id}`)
               .w(140)
-              .h(22)
+              .h(compactTabs ? 20 : 22)
               .px(6)
               .flex()
               .items_center()
@@ -1026,7 +1050,7 @@ export default class GoddardTabs extends View {
                 Input.new(this.renameInput)
                   .w_full()
                   .h_full()
-                  .text_size(12)
+                  .text_size(compactTabs ? 11.5 : 12)
                   .text_color(p.inkPrimary),
               ),
           ),
@@ -1054,7 +1078,7 @@ export default class GoddardTabs extends View {
             showClose
               ? div()
                   .id(`close-${c.id}`)
-                  .size(16)
+                  .size(compactTabs ? 15 : 16)
                   .flex_none()
                   .flex()
                   .items_center()
@@ -1072,8 +1096,8 @@ export default class GoddardTabs extends View {
                       run("tab.close", { id: c.id });
                     }
                   })
-                  .child(svg("mods/goddard-tabs/icons/close.svg").size(11))
-              : div().size(16).flex_none(),
+                  .child(svg("mods/goddard-tabs/icons/close.svg").size(compactTabs ? 10 : 11))
+              : div().size(compactTabs ? 15 : 16).flex_none(),
           ),
         );
     };
@@ -1112,8 +1136,8 @@ export default class GoddardTabs extends View {
     const newTabTrigger = h_flex()
       .id("tab-new")
       .h_full()
-      .px(9)
-      .gap(4)
+      .px(compactTabs ? 8 : 9)
+      .gap(compactTabs ? 3.5 : 4)
       .flex_none()
       .items_center()
       .justify_center()
@@ -1132,10 +1156,10 @@ export default class GoddardTabs extends View {
           props: { role: "new-menu", spaceId: space?.id ?? null },
         }),
       )
-      .child(svg("mods/goddard-tabs/icons/plus.svg").size(13).flex_none())
+      .child(svg("mods/goddard-tabs/icons/plus.svg").size(compactTabs ? 12 : 13).flex_none())
       .child(
         svg("mods/goddard-tabs/icons/chevron-down.svg")
-          .size(10.5)
+          .size(compactTabs ? 10 : 10.5)
           .flex_none()
           .text_color(p.inkMuted),
       );
@@ -1161,71 +1185,6 @@ export default class GoddardTabs extends View {
       .items_center()
       .px(8)
       .gap(6)
-      .when(chatStack.eligible, (el) => {
-        const inChat = (mainStack?.active ?? chatStack.target) === "main-chat";
-        const switchMode = (targetChild) => {
-          if (!activeTabObj?.id) return;
-          const currentChild = inChat ? "main-chat" : "main-terminal";
-          if (currentChild === targetChild) return;
-          const nextOverrides = toggleTabChatMode(
-            safeReadSharedObject("goddard.chatView"),
-            activeTabObj.id,
-            currentChild,
-          );
-          this.lastMainStackTarget = targetChild;
-          setShared("goddard.chatView", nextOverrides);
-          run("layout.select", { stack: "main-stack", child: targetChild });
-        };
-        return el.child(
-          h_flex()
-            .id("toggle-agent-chat")
-            .items_center()
-            .p(2)
-            .gap(2)
-            .flex_none()
-            .rounded(RADIUS_SM)
-            .bg(p.recessed)
-            .border_1()
-            .border_color(p.line)
-            .on_mouse_down("left", stop)
-            .child(
-              h_flex()
-                .id("mode-chat")
-                .h(20)
-                .px(7)
-                .gap(4)
-                .items_center()
-                .rounded(RADIUS_XS)
-                .font_family(fonts.sans)
-                .text_size(11)
-                .cursor_pointer()
-                .tooltip("Switch to Agent Chat view (Ctrl+T)")
-                .when(inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
-                .when(!inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
-                .on_click(() => switchMode("main-chat"))
-                .child(svg("mods/goddard-tabs/icons/chat.svg").size(11).flex_none().text_color(inChat ? p.signalRed : p.inkMuted))
-                .child("Chat"),
-            )
-            .child(
-              h_flex()
-                .id("mode-term")
-                .h(20)
-                .px(7)
-                .gap(4)
-                .items_center()
-                .rounded(RADIUS_XS)
-                .font_family(fonts.sans)
-                .text_size(11)
-                .cursor_pointer()
-                .tooltip("Switch to raw terminal (Ctrl+T)")
-                .when(!inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
-                .when(inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
-                .on_click(() => switchMode("main-terminal"))
-                .child(svg("mods/goddard-tabs/icons/terminal.svg").size(11).flex_none().text_color(!inChat ? p.signalRed : p.inkMuted))
-                .child("Term"),
-            ),
-        );
-      })
       .child(
         iconButton(
           "search-everywhere",
@@ -1267,26 +1226,8 @@ export default class GoddardTabs extends View {
         ),
     );
 
-    return h_flex()
-      .size_full()
-      .w_full()
-      .h(44)
-      .min_w(0)
-      .px(0)
-      .gap(0)
-      .items_center()
-      .font_family(fonts.sans)
-      .bg(p.canvas)
-      .border_b(1)
-      .border_color(p.line)
-      .on_mouse_up("left", () => {
-        this.pressed = null;
-      })
-      .on_scroll_wheel((e) => {
-        if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next");
-      })
-      .child(
-        h_flex()
+    const leftCluster = this.hasChrome
+      ? h_flex()
           .h_full()
           .flex_none()
           .items_center()
@@ -1316,11 +1257,11 @@ export default class GoddardTabs extends View {
                 }),
               { tooltip: "Quick picker" },
             ),
-          ),
-      )
-      .child(div().w(1).h_full().flex_none().bg(p.line))
-      .child(
-        h_flex()
+          )
+      : null;
+
+    const tabStrip = this.hasTabs
+      ? h_flex()
           .id("tab-scroll")
           .flex_1()
           .min_w(0)
@@ -1331,13 +1272,77 @@ export default class GoddardTabs extends View {
           .track_scroll(this.scroll)
           .on_size_change((_size, cx) => {
             if (active >= 0) {
-              this.scroll.scroll_to_item(active);
+              this.scroll?.scroll_to_item(active);
               cx.notify();
             }
           })
           .children(shown.map(item))
-          .child(newTabTrigger),
-      )
+          .child(newTabTrigger)
+      : null;
+
+    if (this.role === "chrome") {
+      return h_flex()
+        .id("goddard-chrome-bar")
+        .size_full()
+        .w_full()
+        .h(44)
+        .min_w(0)
+        .px(0)
+        .gap(0)
+        .items_center()
+        .font_family(fonts.sans)
+        .bg(p.canvas)
+        .border_b(1)
+        .border_color(p.line)
+        .child(leftCluster)
+        .child(div().flex_1().h_full().min_w(0))
+        .child(rightCluster);
+    }
+
+    if (this.role === "tabs") {
+      return h_flex()
+        .id("goddard-main-tabs")
+        .size_full()
+        .w_full()
+        .h(30)
+        .min_w(0)
+        .px(0)
+        .gap(0)
+        .items_center()
+        .font_family(fonts.sans)
+        .bg(p.canvas)
+        .border_b(1)
+        .border_color(p.line)
+        .on_mouse_up("left", () => {
+          this.pressed = null;
+        })
+        .on_scroll_wheel((e) => {
+          if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next");
+        })
+        .child(tabStrip);
+    }
+
+    return h_flex()
+      .size_full()
+      .w_full()
+      .h(44)
+      .min_w(0)
+      .px(0)
+      .gap(0)
+      .items_center()
+      .font_family(fonts.sans)
+      .bg(p.canvas)
+      .border_b(1)
+      .border_color(p.line)
+      .on_mouse_up("left", () => {
+        this.pressed = null;
+      })
+      .on_scroll_wheel((e) => {
+        if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next");
+      })
+      .child(leftCluster)
+      .child(div().w(1).h_full().flex_none().bg(p.line))
+      .child(tabStrip)
       .child(rightCluster);
   }
 }

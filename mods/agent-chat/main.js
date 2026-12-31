@@ -46,7 +46,6 @@ import {
   EFFORT_OPTIONS,
   LOADING_INDICATOR_DELAY_MS,
   MODE_OPTIONS,
-  agentDisplayName,
   basenameOf,
   buildChatDraftKey,
   buildEffortSwitchCommand,
@@ -84,6 +83,7 @@ import {
   detectModelSwitchRejection,
   detectUnexpectedScrollTopReset,
   escapePlainTextForMarkdown,
+  extractAddressFromChatKey,
   extractFirstPromptFromTranscriptHead,
   extractMarkdownLinks,
   extractModelFromTerminalLines,
@@ -146,7 +146,8 @@ import {
 } from "./chat-logic.js";
 import {
   encodeClaudeProjectDir,
-  extractPidsFromHcGet,
+  extractProcessPidsFromHcGet,
+  planSessionLocateTransition,
   resolveAgySessionFile,
   resolveClaudeSessionFile,
 } from "./session-locator.js";
@@ -385,6 +386,19 @@ function publishAgentSessionPath(address, sessionPath, sessionId = "", cwd = "")
   }
 }
 
+function clearAgentSessionPath(address) {
+  if (!address) return;
+  try {
+    const prev = safeSharedObj("goddard.agentSessions");
+    if (!(address in prev)) return;
+    const next = { ...prev };
+    delete next[address];
+    setShared("goddard.agentSessions", next);
+  } catch {
+    // ignore shared bus errors
+  }
+}
+
 function dirnameOf(p) {
   const s = String(p || "").replace(/\\/g, "/");
   const idx = s.lastIndexOf("/");
@@ -530,6 +544,9 @@ export default class AgentChat extends View {
     this.activeSpaceMachine = null;
 
     this.sessionPath = null;
+    this.sessionId = null;
+    this.sessionPid = null;
+    this.activeAgentApp = null;
     this.sessionSource = null;
     this.lastLocateAt = 0;
     this.parserState = null;
@@ -655,6 +672,10 @@ export default class AgentChat extends View {
     this.resizeTask = null;
     this.scrollFollowUpTask = null;
     this.refreshFollowUpTask = null;
+    this.locateRetryTask = null;
+    this.locateRetryCount = 0;
+    this.hiddenClearSharedTask = null;
+    this.pendingClearSharedAddresses = new Set();
     this.dispatchRefreshTasks = [];
     this.copiedResetTask = null;
     this.pollCounter = 0;
@@ -714,6 +735,12 @@ export default class AgentChat extends View {
     try { this.scrollCheckTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
+    try { this.locateRetryTask?.cancel?.(); } catch {}
+    try { this.hiddenClearSharedTask?.cancel?.(); } catch {}
+    this.locateRetryTask = null;
+    this.locateRetryCount = 0;
+    this.hiddenClearSharedTask = null;
+    this.pendingClearSharedAddresses?.clear?.();
     try { this.copiedResetTask?.cancel(); } catch {}
     try { this.pasteCaretTask?.cancel(); } catch {}
     this.scrollFollowUpTask = null;
@@ -761,6 +788,66 @@ export default class AgentChat extends View {
       try { task?.cancel?.(); } catch {}
     }
     this.dispatchRefreshTasks = [];
+  }
+
+  cancelLocateRetryTask() {
+    try { this.locateRetryTask?.cancel?.(); } catch {}
+    this.locateRetryTask = null;
+    this.locateRetryCount = 0;
+  }
+
+  scheduleDeferredClearAgentSessionPath(address, cx) {
+    if (!address) return;
+    if (!this.pendingClearSharedAddresses) this.pendingClearSharedAddresses = new Set();
+    this.pendingClearSharedAddresses.add(address);
+    if (!this.hiddenClearSharedTask && cx?.timer?.after) {
+      this.hiddenClearSharedTask = cx.timer.after(0, () => {
+        this.hiddenClearSharedTask = null;
+        const addrs = Array.from(this.pendingClearSharedAddresses);
+        this.pendingClearSharedAddresses.clear();
+        for (const a of addrs) clearAgentSessionPath(a);
+      });
+    }
+  }
+
+  pruneExitedSessions({ includeActive = false } = {}) {
+    if (
+      (!includeActive || !this.activeAgentKey) &&
+      (!this.transcriptCache || this.transcriptCache.size() === 0)
+    ) {
+      return;
+    }
+    const liveAgents = agents() ?? [];
+    const liveByAddress = new Map();
+    for (const a of liveAgents) {
+      if (a?.address) liveByAddress.set(a.address, a);
+    }
+    if (includeActive && this.activeAgent?.address) {
+      const live = liveByAddress.get(this.activeAgent.address) || null;
+      if (!live || (this.activeAgentApp && live.app && live.app !== this.activeAgentApp)) {
+        const prevKey = this.activeAgentKey;
+        const prevAddr = this.activeAgent.address;
+        const prevKind = detectAgentKind(this.activeAgent);
+        this.activeAgentKey = null;
+        this.activeAgent = null;
+        this.activeAgentApp = null;
+        this.activeTabId = null;
+        this.refreshGate.bumpEpoch();
+        this.resetActiveSessionToEmpty(prevKey, prevAddr, prevKind);
+      }
+    }
+    if (this.transcriptCache && typeof this.transcriptCache.entries === "function") {
+      for (const [key, snap] of this.transcriptCache.entries()) {
+        if (!includeActive && key === this.activeAgentKey) continue;
+        const snapAddr = snap?.address || extractAddressFromChatKey(key);
+        const live = snapAddr ? liveByAddress.get(snapAddr) : null;
+        if (!live || (snap?.agentApp && live.app && live.app !== snap.agentApp)) {
+          this.transcriptCache.delete(key);
+          this.pendingUserMessages?.delete?.(key);
+          if (snapAddr) clearAgentSessionPath(snapAddr);
+        }
+      }
+    }
   }
 
   stopWatcher() {
@@ -988,8 +1075,10 @@ export default class AgentChat extends View {
   onPollTick(cx) {
     if (!isMainChatVisible()) {
       this.cancelPendingSeenTask();
+      this.pruneExitedSessions({ includeActive: true });
       return;
     }
+    this.pruneExitedSessions({ includeActive: false });
     const { activeTab, agent, terminal } = this.resolveCurrentContext();
     if (!agent) {
       this.cancelPendingSeenTask();
@@ -1317,7 +1406,11 @@ export default class AgentChat extends View {
     );
     if (!hasContent) return;
     this.transcriptCache?.set?.(chatKey, {
+      address: this.activeAgent?.address || null,
       sessionPath: this.sessionPath,
+      sessionId: this.sessionId,
+      sessionPid: this.sessionPid,
+      agentApp: this.activeAgentApp,
       sessionSource: this.sessionSource,
       lastLocateAt: this.lastLocateAt,
       lastTranscriptFileSig: this.lastTranscriptFileSig,
@@ -1330,11 +1423,57 @@ export default class AgentChat extends View {
     });
   }
 
+  clearActiveSessionInMemory(chatKey, kind, { sessionId = null, source = null, pid = null } = {}) {
+    this.stopWatcher();
+    this.cancelLocateRetryTask();
+    this.sessionPath = null;
+    this.sessionId = sessionId;
+    this.sessionSource = source;
+    this.sessionPid = pid;
+    this.lastTranscriptFileSig = "";
+    this.transientEmptyReadCount = 0;
+    this.lastSliceStart = null;
+    this.lastFallbackRaw = "";
+    this.parserState = createParserState(kind);
+    this.groupedItems = [];
+    this.visibleRows = [];
+    this.seenRowIds = new Set();
+    this.hasLoadedInitialRows = false;
+    this.blockedCard = null;
+    this.slashOutputs = [];
+    this.workingStartedAt = 0;
+    this.awaitingReplyUntil = 0;
+    this.mascotDockPresence = 0;
+    this.mascotDockLastNow = 0;
+    this.lastWorkingActivity = null;
+    this.mascotDockFlight = null;
+    this.mascotEmptyReadyChatKey = null;
+    if (chatKey) {
+      this.transcriptCache?.delete?.(chatKey);
+      this.pendingUserMessages?.delete?.(chatKey);
+    }
+    this.refreshGate.markTranscriptMutated();
+    this.rebuildVisibleRows();
+    this.refreshGate.markVisibleSynced();
+  }
+
+  resetActiveSessionToEmpty(chatKey, address, kind, meta = {}) {
+    this.clearActiveSessionInMemory(chatKey, kind, meta);
+    if (address) {
+      clearAgentSessionPath(address);
+    }
+  }
+
   scheduleAgentSwitch(agent, tabId, spaceFolder, cx, spaceMachine = null) {
     const nextKey = buildChatDraftKey(tabId, agent?.address);
     if (nextKey === this.activeAgentKey) return;
     const prevKey = this.activeAgentKey;
-    if (prevKey) {
+    const prevAddress = this.activeAgent?.address || null;
+    const agentExitedOnSameTab = Boolean(prevKey && !nextKey && tabId && tabId === this.activeTabId);
+    if (agentExitedOnSameTab) {
+      this.transcriptCache?.delete?.(prevKey);
+      if (prevAddress) this.scheduleDeferredClearAgentSessionPath(prevAddress, cx);
+    } else if (prevKey) {
       this.saveTranscriptSnapshot(prevKey);
     }
     if (this.composerDraftKey) {
@@ -1342,6 +1481,7 @@ export default class AgentChat extends View {
     }
     this.activeAgentKey = nextKey;
     this.activeAgent = agent;
+    this.activeAgentApp = agent?.app || null;
     this.activeTabId = tabId;
     this.activeSpaceFolder = spaceFolder || "";
     this.activeSpaceMachine = spaceMachine || null;
@@ -1355,6 +1495,7 @@ export default class AgentChat extends View {
     this.refreshGate.bumpEpoch();
     this.cancelPendingComposerFocus();
     this.cancelLoadingRevealTask();
+    this.cancelLocateRetryTask();
     try { this.pendingSwitchTask?.cancel(); } catch {}
     try { this.scrollFollowUpTask?.cancel(); } catch {}
     try { this.refreshFollowUpTask?.cancel(); } catch {}
@@ -1364,7 +1505,11 @@ export default class AgentChat extends View {
     // Synchronously swap pure in-memory transcript state so frame 0 either
     // paints the cached chat immediately (zero flash) or enters clean cold-load
     // state without showing stale messages from the previous chat or "is ready".
-    const cached = nextKey ? this.transcriptCache?.get?.(nextKey) : null;
+    let cached = nextKey ? this.transcriptCache?.get?.(nextKey) : null;
+    if (cached && cached.agentApp && agent?.app && cached.agentApp !== agent.app) {
+      this.transcriptCache?.delete?.(nextKey);
+      cached = null;
+    }
     this.activeSelectionText = "";
     this.autoScrollUntil = 0;
     this.lastRowMeasuredH = 0;
@@ -1391,6 +1536,8 @@ export default class AgentChat extends View {
 
     if (cached) {
       this.sessionPath = cached.sessionPath;
+      this.sessionId = cached.sessionId || null;
+      this.sessionPid = cached.sessionPid || null;
       this.sessionSource = cached.sessionSource;
       this.lastLocateAt = cached.lastLocateAt;
       this.lastTranscriptFileSig = cached.lastTranscriptFileSig;
@@ -1405,6 +1552,8 @@ export default class AgentChat extends View {
       this.rebuildVisibleRows();
     } else {
       this.sessionPath = null;
+      this.sessionId = null;
+      this.sessionPid = null;
       this.sessionSource = null;
       this.lastLocateAt = 0;
       this.lastTranscriptFileSig = "";
@@ -1466,12 +1615,14 @@ export default class AgentChat extends View {
             machine: this.activeSpaceMachine,
           }),
         );
-        cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: !hadCachedSession }));
+        cx.spawn((sCx) =>
+          this.refreshTranscript(sCx, { forceLocate: true, retryOnUnconfirmed: hadCachedSession }),
+        );
       }
     });
   }
 
-  async refreshTranscript(cx, { forceLocate = false } = {}) {
+  async refreshTranscript(cx, { forceLocate = false, retryOnUnconfirmed = false } = {}) {
     if (!isMainChatVisible()) return;
     const runToken = this.refreshGate.tryStart(forceLocate);
     if (!runToken) return;
@@ -1523,25 +1674,94 @@ export default class AgentChat extends View {
 
       if (shouldRelocate && (kind === "claude" || kind === "agy")) {
         this.lastLocateAt = now;
-        const located = await this.locateSession(agent.address, kind, cwd);
+        const {
+          located,
+          livePids,
+          liveAgentPid = null,
+          foregroundIsShell = false,
+        } = await this.locateSession(agent.address, kind, cwd);
         if (!this.refreshGate.isCurrentEpoch(epoch)) return;
-        if (located?.path) {
-          publishAgentSessionPath(agent.address, located.path, located.sessionId || "", cwd);
-        }
-        if (located?.path && located.path !== this.sessionPath) {
-          this.sessionPath = located.path;
-          this.sessionSource = located.source;
+        const decision = planSessionLocateTransition({
+          currentPath: this.sessionPath,
+          currentSessionId: this.sessionId,
+          currentPid: this.sessionPid,
+          located,
+          livePids,
+          liveAgentPid,
+          foregroundIsShell,
+        });
+        if (decision.action === "clear") {
+          this.resetActiveSessionToEmpty(chatKey, agent.address, kind, {
+            sessionId: decision.sessionId,
+            source: decision.source,
+            pid: decision.pid,
+          });
+          needsRender = true;
+        } else if (decision.action === "switch") {
+          this.cancelLocateRetryTask();
+          const prevPath = this.sessionPath;
+          this.groupedItems = [];
+          this.visibleRows = [];
+          this.seenRowIds = new Set();
+          this.hasLoadedInitialRows = false;
+          this.blockedCard = null;
+          this.slashOutputs = [];
+          if (chatKey) {
+            this.transcriptCache?.delete?.(chatKey);
+            if (prevPath) {
+              this.pendingUserMessages?.delete?.(chatKey);
+            }
+          }
+          this.sessionPath = decision.path;
+          this.sessionId = decision.sessionId;
+          this.sessionSource = decision.source;
+          this.sessionPid = decision.pid;
           this.lastTranscriptFileSig = "";
           this.transientEmptyReadCount = 0;
           this.lastSliceStart = null;
           this.parserState = createParserState(kind);
+          publishAgentSessionPath(agent.address, decision.path, decision.sessionId || "", cwd);
           this.refreshGate.markTranscriptMutated();
-          this.ensureWatcher(dirnameOf(located.path), cx);
+          this.ensureWatcher(dirnameOf(decision.path), cx);
           if (!this.userScrolledUp) {
             this.pendingScrollToBottom = true;
             this.lastSettleActivityAt = Date.now();
           }
           needsRender = true;
+        } else {
+          if (located?.path) this.cancelLocateRetryTask();
+          if (decision.pid) this.sessionPid = decision.pid;
+          if (decision.sessionId && !this.sessionId) this.sessionId = decision.sessionId;
+          if (decision.path) {
+            publishAgentSessionPath(agent.address, decision.path, decision.sessionId || "", cwd);
+          }
+          if (
+            retryOnUnconfirmed &&
+            this.sessionPath &&
+            !located &&
+            this.locateRetryCount < 2 &&
+            cx?.timer?.after
+          ) {
+            const delayMs = [400, 1200][this.locateRetryCount];
+            this.locateRetryCount += 1;
+            const expectedKey = chatKey;
+            const expectedPath = this.sessionPath;
+            try { this.locateRetryTask?.cancel?.(); } catch {}
+            this.locateRetryTask = cx.timer.after(delayMs, (retryCx) => {
+              this.locateRetryTask = null;
+              if (
+                this.closed ||
+                !isMainChatVisible() ||
+                this.activeAgentKey !== expectedKey ||
+                this.sessionPath !== expectedPath
+              ) {
+                return;
+              }
+              retryCx.spawn((sCx) =>
+                this.refreshTranscript(sCx, { forceLocate: true, retryOnUnconfirmed: true }),
+              );
+            });
+          }
         }
       }
 
@@ -1686,12 +1906,17 @@ export default class AgentChat extends View {
 
   async locateSession(address, kind, cwd) {
     let pids = [];
+    let liveAgentPid = null;
+    let foregroundIsShell = false;
     let resolvedCwd = cwd;
     try {
       const info = await hc(["get", address, "--json"]);
       const raw = typeof info === "string" ? info : info?.stdout || "";
       const parsed = raw ? JSON.parse(raw) : info;
-      pids = extractPidsFromHcGet(parsed);
+      const procInfo = extractProcessPidsFromHcGet(parsed);
+      pids = procInfo.pids;
+      liveAgentPid = procInfo.agentPid;
+      foregroundIsShell = procInfo.foregroundIsShell;
       if (parsed?.foreground?.cwd) resolvedCwd = parsed.foreground.cwd;
       else if (parsed?.cwd) resolvedCwd = parsed.cwd;
     } catch {
@@ -1699,10 +1924,10 @@ export default class AgentChat extends View {
     }
 
     const userHome = typeof home === "function" ? home() : "";
-    if (!userHome) return null;
+    if (!userHome) return { located: null, livePids: pids, liveAgentPid, foregroundIsShell };
 
     if (kind === "claude") {
-      return resolveClaudeSessionFile({
+      const located = await resolveClaudeSessionFile({
         pids,
         cwd: resolvedCwd,
         claudeSessionsDir: `${userHome}/.claude/sessions`,
@@ -1719,10 +1944,11 @@ export default class AgentChat extends View {
           }
         },
       });
+      return { located, livePids: pids, liveAgentPid, foregroundIsShell };
     }
 
     if (kind === "agy") {
-      return resolveAgySessionFile({
+      const located = await resolveAgySessionFile({
         pids,
         agyDir: `${userHome}/.gemini/antigravity-cli`,
         exists: (p) => fs.exists(p),
@@ -1740,9 +1966,10 @@ export default class AgentChat extends View {
           }
         },
       });
+      return { located, livePids: pids, liveAgentPid, foregroundIsShell };
     }
 
-    return null;
+    return { located: null, livePids: pids, liveAgentPid, foregroundIsShell };
   }
 
   async readFileByteSlice(filePath, startByte, length, fileSize, mode = "tail") {
@@ -3346,156 +3573,6 @@ export default class AgentChat extends View {
       );
   }
 
-  renderHeader(agent, t, mono, cx) {
-    const p = resolveEditorialPalette(t);
-    const fonts = resolveEditorialFonts(settings?.());
-    const kind = detectAgentKind(agent);
-    const name = agentDisplayName(agent);
-    const status = agent?.status || "idle";
-    const isThinking =
-      status === "working" || this.sending || Date.now() < this.awaitingReplyUntil;
-    const ledTone = isThinking ? "pulse" : status === "blocked" ? "red" : "green";
-    const statusLabel = isThinking
-      ? "Working"
-      : status === "blocked"
-        ? "Needs input"
-        : status === "done"
-          ? "Completed"
-          : "Ready";
-
-    const usage = this.parserState?.usage;
-    const { activeState } = this.getActiveModelInfo(agent);
-    const modelLabel = activeState.id ? activeState.displayLabel : "";
-    const tokenTotal = (usage?.inputTokens || 0) + (usage?.outputTokens || 0);
-
-    return h_flex()
-      .id("agent-chat-header")
-      .h(44)
-      .px(16)
-      .gap(10)
-      .items_center()
-      .justify_between()
-      .flex_none()
-      .bg(p.canvas)
-      .border_b(1)
-      .border_color(p.line)
-      .font_family(fonts.sans)
-      .child(
-        h_flex()
-          .gap(10)
-          .items_center()
-          .min_w(0)
-          .child(renderHardwareLed({ tone: ledTone, size: 8, palette: p }))
-          .child(
-            div()
-              .font_family(fonts.sans)
-              .text_size(14)
-              .font_semibold()
-              .text_color(p.inkPrimary)
-              .child(name)
-          )
-          .child(
-            div()
-              .font_family(fonts.sans)
-              .text_size(11.5)
-              .font_medium()
-              .text_color(isThinking || status === "blocked" ? p.signalRedInk : p.inkMuted)
-              .child(statusLabel)
-          )
-          .when(Boolean(modelLabel), (el) =>
-            el.child(
-              div()
-                .text_size(10.5)
-                .font_family(fonts.mono)
-                .text_color(p.inkMuted)
-                .truncate()
-                .child(modelLabel)
-            )
-          )
-          .when(tokenTotal > 0, (el) =>
-            el.child(
-              div()
-                .px(6)
-                .py(1)
-                .rounded(RADIUS_XS)
-                .bg(p.recessed)
-                .border_1()
-                .border_color(p.line)
-                .text_size(10)
-                .font_family(fonts.mono)
-                .text_color(p.inkSecondary)
-                .child(`${formatTokenCount(tokenTotal)} tok`)
-            )
-          )
-          .when(kind === "other" && !this.sessionPath, (el) =>
-            el.child(
-              div()
-                .font_family(fonts.mono)
-                .text_size(10.5)
-                .text_color(p.inkMuted)
-                .child("(terminal transcript)")
-            )
-          )
-      )
-      .child(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .flex_none()
-          .child(
-            h_flex()
-              .id("agent-chat-toggle-tools")
-              .h(26)
-              .px(10)
-              .items_center()
-              .rounded(RADIUS_SM)
-              .border_1()
-              .border_color(this.allToolsExpanded ? p.lineInk : p.line)
-              .bg(this.allToolsExpanded ? p.recessed : p.surface)
-              .cursor_pointer()
-              .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
-              .on_click((_e, cx) => {
-                this.allToolsExpanded = !this.allToolsExpanded;
-                this.rebuildVisibleRows();
-                cx.notify();
-              })
-              .child(
-                div()
-                  .font_family(fonts.sans)
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(this.allToolsExpanded ? p.inkPrimary : p.inkSecondary)
-                  .child(this.allToolsExpanded ? "Hide sources" : "Expand sources")
-              )
-          )
-          .child(
-            h_flex()
-              .id("agent-chat-open-terminal")
-              .h(26)
-              .px(10)
-              .gap(5)
-              .items_center()
-              .rounded(RADIUS_SM)
-              .border_1()
-              .border_color(p.lineStrong)
-              .bg(p.surface)
-              .cursor_pointer()
-              .hover((s) => s.bg(p.recessed).border_color(p.lineInk))
-              .tooltip("Switch to raw terminal view")
-              .on_click((_e, cx) => this.switchToTerminal(cx))
-              .child(svg(ICON.terminal).size(11).text_color(p.inkSecondary))
-              .child(
-                div()
-                  .font_family(fonts.sans)
-                  .text_size(11.5)
-                  .font_medium()
-                  .text_color(p.inkPrimary)
-                  .child("Terminal")
-              )
-          )
-      );
-  }
-
   columnPad() {
     const inner = computeEffectiveColumnWidth(this.contentWidth);
     const total = Math.max(320, Number(this.contentWidth) || 740);
@@ -4634,10 +4711,10 @@ export default class AgentChat extends View {
     const composerH = Math.max(56, this.composerShellHeight || 108);
     const rootH = this.rootHeight > 0
       ? this.rootHeight
-      : (44 + Math.max(180, this.viewportHeight || 420) + composerH);
-    const emptyVpH = Math.max(180, rootH - 44 - composerH);
+      : (Math.max(180, this.viewportHeight || 420) + composerH);
+    const emptyVpH = Math.max(180, rootH - composerH);
     const startCenterX = w / 2;
-    const startCenterY = 44 + Math.max(76, emptyVpH / 2 - 29);
+    const startCenterY = Math.max(76, emptyVpH / 2 - 29);
 
     this.mascotDockFlight = {
       chatKey: this.activeAgentKey,
@@ -4664,7 +4741,7 @@ export default class AgentChat extends View {
     const composerH = Math.max(56, this.composerShellHeight || 108);
     const rootH = this.rootHeight > 0
       ? this.rootHeight
-      : (44 + Math.max(180, this.viewportHeight || 420) + 36 + composerH);
+      : (Math.max(180, this.viewportHeight || 420) + 36 + composerH);
     const endCenterX = pad + 14;
     const endCenterY = Math.max(80, rootH - composerH - 18);
 
@@ -7629,6 +7706,22 @@ export default class AgentChat extends View {
       this.wasVisible = false;
       this.cancelPendingSeenTask();
       this.cancelPendingComposerFocus();
+      if (this.activeAgent?.address) {
+        const activeAddr = this.activeAgent.address;
+        const liveAgents = agents() ?? [];
+        const live = liveAgents.find((a) => a?.address === activeAddr) || null;
+        if (!live || (this.activeAgentApp && live.app && live.app !== this.activeAgentApp)) {
+          const prevKey = this.activeAgentKey;
+          const prevKind = detectAgentKind(this.activeAgent);
+          this.activeAgentKey = null;
+          this.activeAgent = null;
+          this.activeAgentApp = null;
+          this.activeTabId = null;
+          this.refreshGate.bumpEpoch();
+          this.clearActiveSessionInMemory(prevKey, prevKind);
+          this.scheduleDeferredClearAgentSessionPath(activeAddr, cx);
+        }
+      }
       return div().size_full();
     }
 
@@ -7653,7 +7746,13 @@ export default class AgentChat extends View {
       this.scheduleAgentSwitch(agent, activeTab?.id || null, space?.folder || "", cx, space?.machine || null);
       this.scheduleMarkAgentSeen(agent, terminal, cx);
       if (becameVisible && agent && prevKey === this.activeAgentKey && !this.pendingSwitchTask) {
+        if (agent.app && this.activeAgentApp && agent.app !== this.activeAgentApp) {
+          this.activeAgentApp = agent.app;
+          this.clearActiveSessionInMemory(this.activeAgentKey, detectAgentKind(agent));
+          this.scheduleDeferredClearAgentSessionPath(agent.address, cx);
+        }
         const targetKey = this.activeAgentKey;
+        const hasSessionToVerify = Boolean(this.sessionPath);
         this.pendingSwitchTask = cx.timer.after(0, (cx) => {
           this.pendingSwitchTask = null;
           this.activeAgent = agent;
@@ -7673,7 +7772,9 @@ export default class AgentChat extends View {
               allowTerminalProbe: false,
             }),
           );
-          cx.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: !this.sessionPath }));
+          cx.spawn((sCx) =>
+            this.refreshTranscript(sCx, { forceLocate: true, retryOnUnconfirmed: hasSessionToVerify }),
+          );
         });
       }
 
@@ -7746,7 +7847,6 @@ export default class AgentChat extends View {
           if (h > 0) this.rootHeight = h;
         })
         .on_drop((e, dropCx) => this.addAttachedFiles(e?.paths, dropCx))
-        .child(this.renderHeader(agent, t, mono, cx))
         .when(hasEarlier, (el) =>
           el.child(
             h_flex()

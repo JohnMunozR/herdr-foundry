@@ -42,6 +42,72 @@ export function buildAgyTranscriptPaths(agyDir, conversationId) {
   return [`${base}/transcript_full.jsonl`, `${base}/transcript.jsonl`];
 }
 
+const SHELL_PROCESS_NAMES = new Set([
+  "bash",
+  "zsh",
+  "fish",
+  "sh",
+  "dash",
+  "ksh",
+  "nu",
+  "pwsh",
+  "powershell",
+  "cmd",
+  "cmd.exe",
+]);
+
+function normalizePid(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 1 ? n : null;
+}
+
+function resolveForegroundName(hcJson) {
+  const rawName = typeof hcJson?.foreground?.name === "string" ? hcJson.foreground.name.trim() : "";
+  if (rawName) return rawName.toLowerCase();
+  const argv0 = Array.isArray(hcJson?.foreground?.argv) && typeof hcJson.foreground.argv[0] === "string"
+    ? hcJson.foreground.argv[0].trim()
+    : "";
+  if (!argv0) return "";
+  const normalized = argv0.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return (idx >= 0 ? normalized.slice(idx + 1) : normalized).toLowerCase();
+}
+
+export function extractProcessPidsFromHcGet(hcJson) {
+  const pids = extractPidsFromHcGet(hcJson);
+  if (!hcJson || typeof hcJson !== "object") {
+    return {
+      pids,
+      foregroundPid: null,
+      shellPid: null,
+      agentPid: null,
+      foregroundIsShell: false,
+    };
+  }
+  const shellPid = normalizePid(hcJson.pid);
+  const foregroundPid = normalizePid(hcJson.foreground?.pid);
+  const fgName = resolveForegroundName(hcJson);
+  const foregroundIsShell = Boolean(
+    foregroundPid &&
+    shellPid &&
+    foregroundPid === shellPid &&
+    (SHELL_PROCESS_NAMES.has(fgName) || hcJson.status === null),
+  );
+  let agentPid = null;
+  if (foregroundPid && shellPid && foregroundPid !== shellPid) {
+    agentPid = foregroundPid;
+  } else if (foregroundPid && !foregroundIsShell) {
+    agentPid = foregroundPid;
+  }
+  return {
+    pids,
+    foregroundPid,
+    shellPid,
+    agentPid,
+    foregroundIsShell,
+  };
+}
+
 export function extractPidsFromHcGet(hcJson) {
   const pids = [];
   const push = (v) => {
@@ -187,4 +253,136 @@ export async function resolveAgySessionFile({
   }
 
   return null;
+}
+
+/**
+ * Decide whether the active chat view should switch to a new transcript,
+ * clear a stale transcript (e.g. closed/restarted agent in the same terminal),
+ * or keep the current transcript state.
+ */
+export function planSessionLocateTransition({
+  currentPath = null,
+  currentSessionId = null,
+  currentPid = null,
+  located = null,
+  livePids = [],
+  liveAgentPid = null,
+  foregroundIsShell = false,
+} = {}) {
+  const validLivePids = Array.isArray(livePids)
+    ? livePids.map(Number).filter((p) => Number.isInteger(p) && p > 1)
+    : [];
+  const validAgentPid = normalizePid(liveAgentPid);
+  const hasCurrentPid = Number.isInteger(currentPid) && currentPid > 1;
+
+  let primaryLivePid;
+  let pidChanged;
+  if (validAgentPid !== null) {
+    primaryLivePid = validAgentPid;
+    pidChanged = Boolean(hasCurrentPid && validAgentPid !== currentPid);
+  } else if (foregroundIsShell) {
+    primaryLivePid = null;
+    pidChanged = false;
+  } else {
+    primaryLivePid = validLivePids[0] ?? null;
+    pidChanged = Boolean(
+      hasCurrentPid && validLivePids.length > 0 && !validLivePids.includes(currentPid),
+    );
+  }
+
+  // Case 1: Located a different concrete transcript file
+  if (located?.path && located.path !== currentPath) {
+    return {
+      action: "switch",
+      path: located.path,
+      sessionId: located.sessionId || null,
+      source: located.source || null,
+      pid: primaryLivePid,
+    };
+  }
+
+  // Case 2: Located the same concrete transcript file
+  if (located?.path && located.path === currentPath) {
+    return {
+      action: "keep",
+      path: currentPath,
+      sessionId: located.sessionId || currentSessionId || null,
+      source: located.source || null,
+      pid: primaryLivePid || (hasCurrentPid ? currentPid : null),
+    };
+  }
+
+  // Case 3: Brand-new empty session reported explicitly by PID file or presence lock
+  if (
+    located &&
+    located.path === null &&
+    (located.source === "pid-empty" || located.source === "presence-lock-empty")
+  ) {
+    const nextSessionId = located.sessionId || null;
+    if (currentPath || currentSessionId !== nextSessionId || pidChanged) {
+      return {
+        action: "clear",
+        path: null,
+        sessionId: nextSessionId,
+        source: located.source,
+        pid: primaryLivePid,
+      };
+    }
+    return {
+      action: "keep",
+      path: null,
+      sessionId: nextSessionId,
+      source: located.source,
+      pid: primaryLivePid,
+    };
+  }
+
+  // Case 4: Foreground OS PID changed and no transcript is associated with the new process yet
+  if (pidChanged && !located) {
+    if (currentPath || currentSessionId) {
+      return {
+        action: "clear",
+        path: null,
+        sessionId: null,
+        source: "pid-changed",
+        pid: primaryLivePid,
+      };
+    }
+    return {
+      action: "keep",
+      path: null,
+      sessionId: null,
+      source: null,
+      pid: primaryLivePid,
+    };
+  }
+
+  // Case 4b: Terminal returned to its shell with no associated agent transcript
+  if (foregroundIsShell && !located) {
+    if (currentPath || currentSessionId) {
+      return {
+        action: "clear",
+        path: null,
+        sessionId: null,
+        source: "foreground-shell",
+        pid: null,
+      };
+    }
+    return {
+      action: "keep",
+      path: null,
+      sessionId: null,
+      source: null,
+      pid: null,
+    };
+  }
+
+  // Case 5: Fail-safe for transient hc get / exec failures or same PID before lock file appears
+  return {
+    action: "keep",
+    path: currentPath || null,
+    sessionId: currentSessionId || null,
+    source: null,
+    pid: primaryLivePid || (hasCurrentPid ? currentPid : null),
+  };
 }

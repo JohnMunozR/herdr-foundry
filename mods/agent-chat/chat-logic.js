@@ -2931,6 +2931,14 @@ export function buildChatDraftKey(tabId, agentAddress) {
   return `${tab}::${addr}`;
 }
 
+export function extractAddressFromChatKey(chatKey) {
+  if (typeof chatKey !== "string" || !chatKey) return null;
+  const idx = chatKey.lastIndexOf("::");
+  if (idx < 0) return null;
+  const addr = chatKey.slice(idx + 2).trim();
+  return addr || null;
+}
+
 /**
  * Clamp a `{ start, end }` selection range to `[0, textLength]` with `start <= end`.
  * Defaults to the end of text when the range is missing or non-finite.
@@ -4378,7 +4386,11 @@ export function createChatTranscriptCache({ maxEntries = DEFAULT_TRANSCRIPT_CACH
         ? new Set(snapshot.seenRowIds)
         : new Set(Array.isArray(snapshot.seenRowIds) ? snapshot.seenRowIds : []);
       map.set(key, {
+        address: typeof snapshot.address === "string" && snapshot.address ? snapshot.address : null,
         sessionPath: typeof snapshot.sessionPath === "string" ? snapshot.sessionPath : null,
+        sessionId: typeof snapshot.sessionId === "string" && snapshot.sessionId ? snapshot.sessionId : null,
+        sessionPid: Number.isInteger(Number(snapshot.sessionPid)) && Number(snapshot.sessionPid) > 1 ? Number(snapshot.sessionPid) : null,
+        agentApp: typeof snapshot.agentApp === "string" && snapshot.agentApp ? snapshot.agentApp : null,
         sessionSource: typeof snapshot.sessionSource === "string" ? snapshot.sessionSource : null,
         lastLocateAt: Number(snapshot.lastLocateAt) || 0,
         lastTranscriptFileSig: typeof snapshot.lastTranscriptFileSig === "string" ? snapshot.lastTranscriptFileSig : "",
@@ -4401,6 +4413,12 @@ export function createChatTranscriptCache({ maxEntries = DEFAULT_TRANSCRIPT_CACH
     delete(key) {
       if (!key) return false;
       return map.delete(key);
+    },
+    entries() {
+      return Array.from(map.entries());
+    },
+    keys() {
+      return Array.from(map.keys());
     },
     clear() {
       map.clear();

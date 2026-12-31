@@ -1,32 +1,34 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { spaces, agents, theme, settings, shared, run, window, keys, layout } from "herdr";
+import {
+  spaces, panes, terminals, agents, theme, settings, shared, setShared,
+  run, window, keys, layout, layoutOptions,
+} from "herdr";
 import { createModLogger } from "./diagnostics.js";
 import {
   RADIUS_XS,
+  RADIUS_SM,
   resolveEditorialPalette,
   resolveEditorialFonts,
   renderHardwareLed,
 } from "./editorial-ui.js";
+import {
+  normPath,
+  shortFolder,
+  findNode,
+  asPlainObject,
+  resolveMainStackTarget,
+  setTabChatMode,
+  resolveTerminalFocusTarget,
+  formatKeyBinding,
+} from "./status-logic.js";
 
-function normPath(p) {
-  return String(p || "").replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
-function shortFolder(folder) {
-  const norm = normPath(folder);
-  if (!norm) return "";
-  const parts = norm.split("/").filter(Boolean);
-  return parts[parts.length - 1] || norm;
-}
-
-function findNode(node, id) {
-  if (node?.id === id) return node;
-  for (const child of node?.children ?? []) {
-    const found = findNode(child, id);
-    if (found) return found;
+function safeReadSharedObject(key) {
+  try {
+    return asPlainObject(shared(key));
+  } catch {
+    return {};
   }
-  return null;
 }
 
 export default class GoddardStatus extends View {
@@ -58,20 +60,32 @@ export default class GoddardStatus extends View {
     cx.notify();
   }
 
+  switchChatMode(targetChild, { activeTabId, currentChild, agent, panesList }, cx) {
+    if (!activeTabId || currentChild === targetChild) return false;
+    const nextOverrides = setTabChatMode(
+      safeReadSharedObject("goddard.chatView"),
+      activeTabId,
+      targetChild,
+    );
+    setShared("goddard.chatView", nextOverrides);
+    run("layout.select", { stack: "main-stack", child: targetChild });
+    if (targetChild === "main-terminal") {
+      const focusTarget = resolveTerminalFocusTarget({
+        activeTabId,
+        agent,
+        panes: panesList,
+      });
+      if (focusTarget) {
+        run("pane.focus", focusTarget);
+      }
+    }
+    cx?.notify?.();
+    return true;
+  }
+
   // Format the actual bound key for app.palette; returns null when unbound.
   paletteBinding() {
-    const mac = window()?.platform === "macos";
-    const mod = {
-      cmd: mac ? "⌘" : "Ctrl+",
-      ctrl: mac ? "⌃" : "Ctrl+",
-      shift: mac ? "⇧" : "Shift+",
-      alt: mac ? "⌥" : "Alt+",
-      option: mac ? "⌥" : "Alt+",
-    };
-    const allKeys = keys() ?? [];
-    const b = allKeys.find((k) => k.section === "global" && k.action === "app.palette");
-    const parts = b && b.keys.endsWith("--") ? [...b.keys.slice(0, -2).split("-"), "-"] : b?.keys?.split("-");
-    return parts ? parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("") : null;
+    return formatKeyBinding(keys(), "app.palette", window()?.platform);
   }
 
   render() {
@@ -114,6 +128,32 @@ export default class GoddardStatus extends View {
     const workingCount = agentList.filter((a) => a.status === "working").length;
     const agentLedTone = blockedCount > 0 || workingCount > 0 ? "red" : "hollow";
     const agentNoun = agentList.length === 1 ? "agent" : "agents";
+
+    const activeTabObj = space?.tabs?.find((tab) => tab.active) ?? null;
+    const allPanes = panes() ?? [];
+    const allTerminals = terminals() ?? [];
+    const mainStack = findNode(root, "main-stack");
+    const chatViewOverrides = safeReadSharedObject("goddard.chatView");
+    const openFileTabs = safeReadSharedObject("goddard.openFileTabs");
+    let autoSwitchChat = true;
+    try {
+      const lo = typeof layoutOptions === "function" ? layoutOptions() : null;
+      if (lo && (lo.auto_switch_chat === false || lo.auto_switch_chat === "off")) {
+        autoSwitchChat = false;
+      }
+    } catch {}
+    const chatStack = resolveMainStackTarget({
+      activeTab: activeTabObj,
+      panes: allPanes,
+      agents: agentList,
+      terminals: allTerminals,
+      chatViewOverrides,
+      openFileEntry: activeTabObj ? openFileTabs[activeTabObj.id] ?? null : null,
+      autoSwitchChat,
+    });
+    const inChat = (mainStack?.active ?? chatStack.target) === "main-chat";
+    const currentChild = inChat ? "main-chat" : "main-terminal";
+    const toggleChatKey = formatKeyBinding(keys(), "goddard-tabs.toggle_chat", window()?.platform) || "Ctrl+T";
 
     const diag = shared("goddard.diagnostics");
     const diagErrors = Number(diag?.errorCount) || 0;
@@ -277,6 +317,67 @@ export default class GoddardStatus extends View {
         ),
       );
 
+    const chatModeToggle = chatStack.eligible
+      ? h_flex()
+          .id("toggle-agent-chat")
+          .items_center()
+          .p(1)
+          .gap(1.5)
+          .flex_none()
+          .rounded(RADIUS_SM)
+          .bg(p.recessed)
+          .border_1()
+          .border_color(p.line)
+          .child(
+            h_flex()
+              .id("mode-chat")
+              .h(18)
+              .px(6)
+              .gap(4)
+              .items_center()
+              .rounded(RADIUS_XS)
+              .font_family(fonts.sans)
+              .text_size(11)
+              .cursor_pointer()
+              .tooltip(`Switch to Agent Chat view (${toggleChatKey})`)
+              .when(inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
+              .when(!inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
+              .on_click((_e, cx) =>
+                this.switchChatMode(
+                  "main-chat",
+                  { activeTabId: activeTabObj?.id, currentChild, agent: chatStack.agent, panesList: allPanes },
+                  cx,
+                ),
+              )
+              .child(svg("mods/goddard-status/icons/chat.svg").size(11).flex_none().text_color(inChat ? p.signalRed : p.inkMuted))
+              .child("Chat"),
+          )
+          .child(
+            h_flex()
+              .id("mode-term")
+              .h(18)
+              .px(6)
+              .gap(4)
+              .items_center()
+              .rounded(RADIUS_XS)
+              .font_family(fonts.sans)
+              .text_size(11)
+              .cursor_pointer()
+              .tooltip(`Switch to raw terminal (${toggleChatKey})`)
+              .when(!inChat, (b) => b.bg(p.surface).border_1().border_color(p.line).font_semibold().text_color(p.inkPrimary))
+              .when(inChat, (b) => b.font_medium().text_color(p.inkSecondary).hover((s) => s.text_color(p.inkPrimary)))
+              .on_click((_e, cx) =>
+                this.switchChatMode(
+                  "main-terminal",
+                  { activeTabId: activeTabObj?.id, currentChild, agent: chatStack.agent, panesList: allPanes },
+                  cx,
+                ),
+              )
+              .child(svg("mods/goddard-status/icons/terminal.svg").size(11).flex_none().text_color(!inChat ? p.signalRed : p.inkMuted))
+              .child("Term"),
+          )
+      : null;
+
     return h_flex()
       .id("goddard-status")
       .size_full()
@@ -308,7 +409,8 @@ export default class GoddardStatus extends View {
           .child(sep())
           .child(logsItem)
           .child(sep())
-          .child(paletteItem),
+          .child(paletteItem)
+          .when(Boolean(chatModeToggle), (el) => el.child(sep()).child(chatModeToggle)),
       );
   }
 }
