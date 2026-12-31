@@ -66,6 +66,7 @@ moduleApi.registerHooks({
           export class View {}
           export const div = () => makeEl("div");
           export const svg = (p) => makeEl("svg", p);
+          export const PathBuilder = { fill: () => ({}), stroke: () => ({}) };
         `,
       };
     }

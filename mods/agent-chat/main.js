@@ -173,7 +173,12 @@ import {
   renderEditorialSectionLabel,
   renderSourceCard,
   renderCitationPill,
+  MASCOT_FRAME_MS,
+  createGoddardMascotRig,
+  stepGoddardMascotRig,
   renderEditorialEmptyState,
+  renderGoddardMascot,
+  resolveNewSessionMascotState,
   extractSourceCardsFromTools,
   withHexAlpha,
 } from "./editorial-ui.js";
@@ -597,6 +602,7 @@ export default class AgentChat extends View {
     this.workingStartedAt = 0;
     this.workingPulse = 0;
     this.breathPhase = 0;
+    this.mascotRig = createGoddardMascotRig("idle", Date.now());
     this.shimmerNow = Date.now();
     this.seenRowIds = new Set();
     this.rowEnterTimes = new Map();
@@ -653,7 +659,7 @@ export default class AgentChat extends View {
     this.loadingStartedAt = 0;
 
     this.pollTask = cx.timer.every(WORKING_POLL_MS, (cx) => this.onPollTick(cx));
-    this.breathTask = cx.timer.every(80, (cx) => this.onBreathTick(cx));
+    this.breathTask = cx.timer.every(MASCOT_FRAME_MS, (cx) => this.onBreathTick(cx));
     this.pendingCommandPromise = null;
     if (!safeIsChecking() && typeof nextCommand === "function") {
       cx.spawn(async (loopCx) => {
@@ -865,9 +871,28 @@ export default class AgentChat extends View {
       this.activeAgent?.status === "working" ||
       this.sending ||
       now < this.awaitingReplyUntil;
-    if (!isThinking && !isLoadingShimmer && !hasEnteringRows) return;
+    let isMascotActive = false;
+    if ((this.visibleRows?.length || 0) === 0 && this.activeAgent) {
+      const emptyState = resolveEmptyViewportState({
+        visibleRowCount: 0,
+        loadingTranscript: this.loadingTranscript,
+        loadingStartedAt: this.loadingStartedAt,
+        now,
+      });
+      if (emptyState === "ready" || emptyState === "loading_indicator") {
+        const targetState = resolveNewSessionMascotState({
+          emptyState,
+          composerHasText: this.composerHasText,
+          isWorking: this.activeAgent?.status === "working",
+          isSending: this.sending,
+        });
+        stepGoddardMascotRig(this.mascotRig, targetState, now);
+        isMascotActive = true;
+      }
+    }
+    if (!isThinking && !isLoadingShimmer && !hasEnteringRows && !isMascotActive) return;
     if (isThinking || isLoadingShimmer) {
-      // Smooth 80ms tick for left-to-right text shimmer wave (zero work when idle)
+      // Smooth ~31 FPS tick for left-to-right text shimmer wave (zero work when idle)
       this.shimmerNow = now;
       const CYCLE_MS = 1800;
       this.breathPhase = ((now % CYCLE_MS) / CYCLE_MS) * Math.PI * 2;
@@ -7439,6 +7464,12 @@ export default class AgentChat extends View {
           .bg(p.surface)
           .child(
             renderEditorialEmptyState({
+              mediaEl: renderGoddardMascot({
+                modName: "agent-chat",
+                state: "idle",
+                size: 64,
+                palette: p,
+              }),
               title: "No active agent in this tab",
               subtitle: "Start an AI agent or switch to the terminal view.",
               palette: p,
@@ -7608,6 +7639,16 @@ export default class AgentChat extends View {
                     .size_full()
                     .items_center()
                     .justify_center()
+                    .gap(10)
+                    .child(
+                      renderGoddardMascot({
+                        modName: "agent-chat",
+                        state: "thinking",
+                        rig: this.mascotRig,
+                        size: 72,
+                        palette: p,
+                      }),
+                    )
                     .child(
                       h_flex()
                         .items_center()
@@ -7625,10 +7666,25 @@ export default class AgentChat extends View {
                     ),
                 );
               }
+              const mascotState = resolveNewSessionMascotState({
+                emptyState,
+                composerHasText: this.composerHasText,
+                isWorking: agent?.status === "working",
+                isSending: this.sending,
+              });
               return el.child(
                 renderEditorialEmptyState({
+                  mediaEl: renderGoddardMascot({
+                    modName: "agent-chat",
+                    state: mascotState,
+                    rig: this.mascotRig,
+                    size: 78,
+                    palette: p,
+                  }),
                   title: `${agentDisplayName(agent)} is ready`,
-                  subtitle: "Ask a follow-up question below or switch to Terminal anytime.",
+                  subtitle: mascotState === "reading"
+                    ? "Listening… press Enter to send or switch to Terminal anytime."
+                    : "Ask a follow-up question below or switch to Terminal anytime.",
                   palette: p,
                   sansFont: fonts.sans,
                 })

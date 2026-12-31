@@ -207,6 +207,13 @@ for mod in "${MODS[@]}"; do
         cp "$pet_svg" "$target_mods/$mod/icons/$(basename "$pet_svg")"
       fi
     done
+    if [ "$mod" = "agent-chat" ] || [ "$mod" = "goddard-sidebar" ]; then
+      for mascot_svg in "$pkg_root/shared/icons"/goddard-mark.svg "$pkg_root/shared/icons"/goddard-mascot-*.svg; do
+        if [ -f "$mascot_svg" ]; then
+          cp "$mascot_svg" "$target_mods/$mod/icons/$(basename "$mascot_svg")"
+        fi
+      done
+    fi
     if [ -f "$pkg_root/shared/icons/refresh.svg" ] && { [ "$mod" = "agent-chat" ] || [ "$mod" = "files-search" ] || [ "$mod" = "git-history" ] || [ "$mod" = "changes-review" ]; }; then
       cp "$pkg_root/shared/icons/refresh.svg" "$target_mods/$mod/icons/refresh.svg"
     fi

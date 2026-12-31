@@ -330,7 +330,7 @@ describe("shared diagnostics engine & cross-mod sync parity", () => {
         },
         load(url, ctx, next) {
           if (url === "diagclock:gpui-kit") {
-            return { shortCircuit: true, format: "module", source: "export const div = () => ({}); export const svg = () => ({});" };
+            return { shortCircuit: true, format: "module", source: "export const div = () => ({}); export const svg = () => ({}); export const PathBuilder = { fill: () => ({}), stroke: () => ({}) };" };
           }
           if (url === "diagclock:gpui-base") {
             return { shortCircuit: true, format: "module", source: "export const v_flex = () => ({}); export const h_flex = () => ({});" };

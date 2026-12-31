@@ -35,6 +35,7 @@ import {
   resolveEditorialPalette,
   resolveEditorialFonts,
   renderHardwareLed,
+  renderGoddardMark,
 } from "./editorial-ui.js";
 import {
   SIDE_MIN,
@@ -679,9 +680,9 @@ export default class GoddardSidebar extends View {
           .child(
             h_flex()
               .items_center()
-              .gap(9)
+              .gap(8)
               .min_w(0)
-              .child(div().w(10).h(10).rounded(2).flex_none().bg(p.signalRed))
+              .child(renderGoddardMark({ modName: "goddard-sidebar", size: 20, palette: p }))
               .child(
                 div()
                   .min_w(0)

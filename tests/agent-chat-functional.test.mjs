@@ -222,7 +222,19 @@ moduleApi.registerHooks({
           export const div = () => makeEl("div");
           export const svg = (p) => makeEl("svg", p);
           export const image = (p) => makeEl("image", p);
-          export const PathBuilder = { fill: () => ({ add_polygon() { return this; }, build() { return {}; } }) };
+          const makePathBuilder = () => ({
+            move_to() { return this; },
+            line_to() { return this; },
+            curve_to() { return this; },
+            cubic_bezier_to() { return this; },
+            add_polygon() { return this; },
+            close() { return this; },
+            build() { return {}; },
+          });
+          export const PathBuilder = {
+            fill: () => makePathBuilder(),
+            stroke: () => makePathBuilder(),
+          };
         `,
       };
     }
@@ -3176,5 +3188,144 @@ describe("AgentChat end-to-end functional flows", () => {
     assert.deepEqual(mockState.overlayCalls[0].props, { role: "layout-settings", tab: "actions" });
 
     view.close();
+  });
+
+  it("animates interactive Goddard UFO mascot smoothly at >= 30 FPS with constant color", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "goddard-mascot-"));
+    const prevWindow = globalThis.window;
+    const prevDateNow = Date.now;
+    const paintCalls = [];
+    try {
+      globalThis.window = {
+        ...(prevWindow && typeof prevWindow === "object" ? prevWindow : {}),
+        paint_path: (builtPath, color) => {
+          paintCalls.push({ builtPath, color });
+          return {
+            _kind: "paint_path",
+            _color: color,
+            _children: [],
+            absolute() { return this; },
+            inset_0() { return this; },
+          };
+        },
+      };
+      let fakeNow = 10000;
+      Date.now = () => fakeNow;
+
+      mockState.appHome = tmpDir;
+      setWorld({
+        activeTabId: "tb-a",
+        mainStackActive: "main-chat",
+        agentsList: [{ address: "t1", tab: "tb-a", app: "claude", status: "done" }],
+      });
+      const collectPaintPaths = (node, out = []) => {
+        if (!node || typeof node !== "object") return out;
+        if (node._kind === "paint_path") out.push(node);
+        if (Array.isArray(node._children)) {
+          for (const ch of node._children) collectPaintPaths(ch, out);
+        }
+        return out;
+      };
+      const findById = (node, id) => {
+        if (!node || typeof node !== "object") return null;
+        if (node._id === id) return node;
+        if (Array.isArray(node._children)) {
+          for (const ch of node._children) {
+            const hit = findById(ch, id);
+            if (hit) return hit;
+          }
+        }
+        return null;
+      };
+      const collectText = (node, out = []) => {
+        if (typeof node === "string") {
+          out.push(node);
+          return out;
+        }
+        if (!node || typeof node !== "object") return out;
+        if (Array.isArray(node._children)) {
+          for (const ch of node._children) collectText(ch, out);
+        }
+        return out;
+      };
+
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      await cx.flush();
+      view.activeAgent = mockState.agents[0];
+      view.activeAgentKey = "tb-a::t1";
+      view.composerDraftKey = "tb-a::t1";
+
+      // 1. Confirmed empty new chat renders painted mascot and advances continuously on 32ms onBreathTick
+      view.loadingTranscript = false;
+      view.visibleRows = [];
+      let tree = view.render(cx);
+      const idlePainted = collectPaintPaths(tree);
+      assert.equal(idlePainted.length, 2, "expected stroke + fill paint_path layers for mascot");
+      const idleColor = idlePainted[0]._color;
+      assert.equal(collectText(tree).join(" ").includes("is ready"), true);
+
+      const y0 = view.mascotRig.floatY;
+      for (let i = 0; i < 10; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.ok(Math.abs(view.mascotRig.floatY - y0) > 0.3, "expected smooth continuous hover float");
+
+      // 2. Typing eases smoothly into reading (no instant jump) with the exact same constant color
+      view.composer._userType("Help me refactor", cx);
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      assert.ok(view.mascotRig.readingWeight > 0 && view.mascotRig.readingWeight < 0.5, "reading should ease in smoothly");
+      for (let i = 0; i < 15; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.ok(view.mascotRig.readingWeight > 0.95);
+      tree = view.render(cx);
+      const readingPainted = collectPaintPaths(tree);
+      assert.equal(readingPainted.length, 2);
+      assert.equal(readingPainted[0]._color, idleColor, "mascot color must stay constant when switching to reading");
+
+      // 3. Clearing composer eases smoothly back toward idle
+      view.composer._userType("", cx);
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      assert.ok(view.mascotRig.readingWeight > 0.5 && view.mascotRig.readingWeight < 1, "reading should ease out smoothly");
+
+      // 4. Slow cold load (>= 150ms) tilts smoothly into thinking with constant color and no "is ready"
+      view.loadingTranscript = true;
+      view.loadingStartedAt = fakeNow - 220;
+      for (let i = 0; i < 18; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.ok(view.mascotRig.thinkingWeight > 0.9);
+      assert.ok(view.mascotRig.tiltDeg < -2);
+      tree = view.render(cx);
+      const loadingEl = findById(tree, "agent-chat-loading-state");
+      assert.ok(loadingEl, "expected #agent-chat-loading-state");
+      const thinkingPainted = collectPaintPaths(loadingEl);
+      assert.equal(thinkingPainted.length, 2);
+      assert.equal(thinkingPainted[0]._color, idleColor, "mascot color must stay constant when switching to thinking");
+      assert.equal(collectText(tree).join(" ").includes("is ready"), false);
+
+      // 5. Active transcript (visibleRows.length > 0) does not advance mascotRig or render mascot layers
+      view.loadingTranscript = false;
+      view.visibleRows = [{ kind: "user", id: "u1", text: "Hello" }];
+      const phaseBefore = view.mascotRig.phaseMs;
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      assert.equal(view.mascotRig.phaseMs, phaseBefore);
+      tree = view.render(cx);
+      assert.equal(collectPaintPaths(tree).length, 0);
+
+      view.close();
+    } finally {
+      Date.now = prevDateNow;
+      globalThis.window = prevWindow;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

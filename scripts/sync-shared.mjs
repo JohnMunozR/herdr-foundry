@@ -191,6 +191,22 @@ const SHARED_TARGETS = [
       `mods/git-history/icons/${icon}`,
     ],
   })),
+  ...[
+    "goddard-mark.svg",
+    "goddard-mascot-idle.svg",
+    "goddard-mascot-idle-float.svg",
+    "goddard-mascot-idle-blink.svg",
+    "goddard-mascot-thinking.svg",
+    "goddard-mascot-thinking-float.svg",
+    "goddard-mascot-reading.svg",
+    "goddard-mascot-celebrating.svg",
+  ].map((icon) => ({
+    source: `shared/icons/${icon}`,
+    targets: [
+      `mods/goddard-sidebar/icons/${icon}`,
+      `mods/agent-chat/icons/${icon}`,
+    ],
+  })),
   {
     source: "shared/icons/refresh.svg",
     targets: [

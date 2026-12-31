@@ -24,7 +24,7 @@ The `submodule-mod-goddard-sidebar` replaces Herdr's built-in `workspace-chrome`
   - Manifest: `mods/goddard-sidebar/mod.json` (`{ "place": "none", "title": "Goddard Sidebar" }`).
   - View implementation: `mods/goddard-sidebar/main.js` (`GoddardSidebar` view).
   - Pure logic helpers: `mods/goddard-sidebar/sidebar-logic.js` (zero GPUI/Herdr imports).
-  - Self-contained SVG icons: `mods/goddard-sidebar/icons/*.svg` (`search.svg`, `command.svg`, `plus.svg`, `x.svg`, `sidebar.svg`, `settings.svg`, `chevron-right.svg`, `chevron-down.svg`, `branch.svg`, `monitor.svg`, `server.svg`, `clock.svg`, `layers.svg`, `check.svg`, `pin.svg`, `pin-off.svg`, `spinner.svg`).
+  - Self-contained SVG icons: `mods/goddard-sidebar/icons/*.svg` (`search.svg`, `command.svg`, `plus.svg`, `x.svg`, `sidebar.svg`, `settings.svg`, `chevron-right.svg`, `chevron-down.svg`, `branch.svg`, `monitor.svg`, `server.svg`, `clock.svg`, `layers.svg`, `check.svg`, `pin.svg`, `pin-off.svg`, `spinner.svg`, plus synced brand/mascot SVGs `goddard-mark.svg` and `goddard-mascot-*.svg`).
 - **Public surface:**
   - Registered mod identifier: `goddard-sidebar`.
   - Layout slots in `layouts/goddard.json`: `#brand` (`role: "header"`), `#spaces` (`role: "spaces"`), `#agents` (`role: "agents"`), `#sidebar-footer` (`role: "footer"`), plus popup overlay (`sortMenu: true`).

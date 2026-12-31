@@ -1,14 +1,17 @@
 // Shared GPUI instrument UI primitives (Open Factory / Teenage Engineering Design System).
 // Synced across consuming mods via scripts/sync-shared.mjs & install.sh.
-import { div, svg } from "gpui-kit";
+import { div, svg, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   RADIUS_XS,
   RADIUS_SM,
   RADIUS_MD,
+  GODDARD_MARK_ICON,
   resolveEditorialPalette,
   resolveEditorialFonts,
   resolveSignalPetFrame,
+  resolveGoddardMascotFrame,
+  computeGoddardMascotGeometry,
   formatSectionLabel,
 } from "./editorial-ui-logic.js";
 
@@ -16,9 +19,17 @@ export {
   RADIUS_XS,
   RADIUS_SM,
   RADIUS_MD,
+  GODDARD_MARK_ICON,
+  GODDARD_MASCOT_ICON_FILES,
+  MASCOT_FRAME_MS,
   resolveEditorialPalette,
   resolveEditorialFonts,
   resolveSignalPetFrame,
+  resolveGoddardMascotFrame,
+  resolveNewSessionMascotState,
+  createGoddardMascotRig,
+  stepGoddardMascotRig,
+  computeGoddardMascotGeometry,
   formatSectionLabel,
   withHexAlpha,
   nextEditorialThemeName,
@@ -327,6 +338,91 @@ export function renderSignalPet({
 }
 
 /**
+ * Render the monochrome theme-adaptive Goddard UFO brand mark.
+ */
+export function renderGoddardMark({
+  modName = "goddard-sidebar",
+  size = 20,
+  color,
+  palette,
+  t,
+} = {}) {
+  const p = palette || resolveEditorialPalette(t);
+  return svg(`mods/${modName}/icons/${GODDARD_MARK_ICON}`)
+    .size(size)
+    .flex_none()
+    .text_color(color || p.signalRed);
+}
+
+function buildGpuiPath(builder, paths) {
+  for (let i = 0; i < paths.length; i += 1) {
+    const cmds = paths[i];
+    for (let j = 0; j < cmds.length; j += 1) {
+      const cmd = cmds[j];
+      if (cmd.op === "M") {
+        builder.move_to(cmd.x, cmd.y);
+      } else if (cmd.op === "L") {
+        builder.line_to(cmd.x, cmd.y);
+      } else if (cmd.op === "Q") {
+        // GPUI curve_to takes (to_x, to_y, control_x, control_y)
+        builder.curve_to(cmd.x, cmd.y, cmd.cx, cmd.cy);
+      } else if (cmd.op === "C") {
+        // GPUI cubic_bezier_to takes (to_x, to_y, control_a_x, control_a_y, control_b_x, control_b_y)
+        builder.cubic_bezier_to(cmd.x, cmd.y, cmd.c1x, cmd.c1y, cmd.c2x, cmd.c2y);
+      } else if (cmd.op === "Z") {
+        builder.close();
+      }
+    }
+  }
+  return builder;
+}
+
+/**
+ * Render the monochrome theme-adaptive Goddard UFO mascot
+ * using a continuous parametric vector rig painted via GPUI PathBuilder + window.paint_path.
+ * Keeps a single constant color across all actions (no abrupt state-based color shifts).
+ */
+export function renderGoddardMascot({
+  modName = "agent-chat",
+  state = "idle",
+  tick = 0,
+  rig = null,
+  size = 72,
+  color,
+  palette,
+  t,
+} = {}) {
+  const p = palette || resolveEditorialPalette(t);
+  const resolvedColor = color || p.inkSecondary;
+  const paintPath = globalThis.window?.paint_path;
+  if (
+    typeof paintPath === "function" &&
+    typeof PathBuilder?.stroke === "function" &&
+    typeof PathBuilder?.fill === "function"
+  ) {
+    const geom = computeGoddardMascotGeometry(rig || state, size);
+    const strokePath = buildGpuiPath(PathBuilder.stroke(geom.strokeWidth), geom.strokePaths).build();
+    const fillPath = buildGpuiPath(PathBuilder.fill(), geom.fillPaths).build();
+    return div()
+      .relative()
+      .w(geom.size)
+      .h(geom.size)
+      .flex_shrink_0()
+      .child(paintPath(strokePath, resolvedColor).absolute().inset_0())
+      .child(paintPath(fillPath, resolvedColor).absolute().inset_0());
+  }
+  const frame = resolveGoddardMascotFrame(state, tick);
+  return div()
+    .flex()
+    .items_center()
+    .justify_center()
+    .w(size)
+    .h(size)
+    .flex_shrink_0()
+    .child(svg(`mods/${modName}/icons/${frame.file}`).size(size).text_color(resolvedColor));
+}
+
+/**
  * Calm sentence-case section label with compact tabular mono count chip.
  */
 export function renderEditorialSectionLabel({
@@ -498,6 +594,7 @@ export function renderCitationPill({
 export function renderEditorialEmptyState({
   title,
   subtitle,
+  mediaEl = null,
   palette,
   t,
   sansFont,
@@ -511,6 +608,7 @@ export function renderEditorialEmptyState({
     .justify_center()
     .gap(6)
     .px(24)
+    .when(Boolean(mediaEl), (el) => el.child(div().pb(6).child(mediaEl)))
     .child(
       div()
         .when(Boolean(sansFont), (el) => el.font_family(sansFont))

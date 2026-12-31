@@ -34,6 +34,14 @@ Because `#main-stack` hides `#main-terminal` whenever `#main-chat` is active, He
 
 `AgentChat` isolates unsent composer text, attached files, and cursor/selection ranges per `(tabId, agent.address)` using a bounded in-memory LRU draft store (`createChatDraftStore` + `buildChatDraftKey`) keyed by `composerDraftKey`. Switching between chats saves the outgoing chat's draft synchronously by `composerDraftKey` and restores the target chat's draft inside the deferred switch task (`cx.timer.after(0, ...)`), ensuring drafts never leak across conversations and `set_value()` never runs synchronously inside `render()`.
 
+## Interactive New-Session Mascot
+
+When `visibleRows.length === 0`, `AgentChat` renders the monochrome theme-adaptive Goddard UFO mascot using a continuous 32ms (~31.25 FPS) parametric Bézier vector rig (`createGoddardMascotRig` / `stepGoddardMascotRig` / `renderGoddardMascot` via `PathBuilder` + `window.paint_path`) with a single constant theme color across every action (no abrupt color shifts):
+- `ready` with empty composer: `idle` pose with continuous zero-gravity floating, subtle tilt oscillation, and smooth raised-cosine blinking driven by `onBreathTick`.
+- `ready` with text in composer (`composerHasText === true`): smoothly eases into `reading` (eyelid lowers and pupil tracks downward toward the composer).
+- `loading_indicator` (>= 150ms slow cold load), working, or sending: smoothly eases into `thinking` (tilted saucer with arched brow looking up-right). During `< 150ms` `loading_clean` cold switches and whenever `visibleRows.length > 0`, `mascotRig` does not advance and no mascot renders.
+- No-agent empty state: static `idle` mascot above the empty-state message.
+
 ## Multi-Agent Model Discovery & Pre-Interaction Switching
 
 `AgentChat` proactively discovers full model catalogs and configured defaults per provider (`claude` catalog cache & settings, `agy models` & settings, `opencode models` & config/state, `pi --list-models` & settings, `codex` config/cache, `gemini` settings) on chat activation (`scheduleAgentSwitch` → `loadModelCatalog`), caching results in a bounded map (`modelCatalogCache`, max 16 entries, 60s TTL). Brand-new chats immediately show the configured/live default model before any prompt is sent, and selecting a model records an optimistic per-chat override (`selectedModelByChat`) while dispatching `/model <id>` via `hc send` and probing the terminal screen cleanly (rolling back and surfacing an error toast if the CLI explicitly rejects the `/model` switch).
