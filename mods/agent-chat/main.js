@@ -75,6 +75,7 @@ import {
   computeStableVisibleWindowStart,
   computeTableColumnLayout,
   computeTextShimmerColors,
+  createChatActivityStore,
   createChatDraftStore,
   createChatTranscriptCache,
   createMessageQueueStore,
@@ -653,9 +654,7 @@ export default class AgentChat extends View {
     this.slashOpen = false;
     this.slashQuery = "";
     this.slashIndex = 0;
-    this.sending = false;
-    this.awaitingReplyUntil = 0;
-    this.workingStartedAt = 0;
+    this.chatActivity = createChatActivityStore({ maxChats: 24 });
     this.workingPulse = 0;
     this.breathPhase = 0;
     this.mascotRig = createGoddardMascotRig("idle", Date.now());
@@ -688,7 +687,6 @@ export default class AgentChat extends View {
     this.lastKnownNearBottom = false;
     this.lastSettleActivityAt = 0;
     this.lastUserScrollInputAt = 0;
-    this.queueFlushAwaitingWorkUntil = 0;
     this.followNextReplyChatKey = null;
     this.cancelDispatchRefreshTasks();
     this.breathTickCounter = 0;
@@ -720,8 +718,7 @@ export default class AgentChat extends View {
     this.pendingSeenKey = null;
     this.pendingUserMessages = new Map();
     this.messageQueue = createMessageQueueStore({ maxChats: 24, maxPerChat: 12 });
-    this.flushingQueue = false;
-    this.queueFlushAwaitingWorkUntil = 0;
+    this.flushingQueueByChat = new Set();
     this.followNextReplyChatKey = null;
     this.optimisticMsgSeq = 0;
     this.transcriptCache = createChatTranscriptCache({ maxEntries: 8 });
@@ -798,8 +795,8 @@ export default class AgentChat extends View {
     this.seenMarkerTracker?.clear?.();
     this.pendingUserMessages?.clear?.();
     this.messageQueue?.clearAll?.();
-    this.flushingQueue = false;
-    this.queueFlushAwaitingWorkUntil = 0;
+    this.chatActivity?.clearAll?.();
+    this.flushingQueueByChat?.clear?.();
     this.followNextReplyChatKey = null;
     this.cancelDispatchRefreshTasks();
     this.draftStore?.clear?.();
@@ -818,6 +815,37 @@ export default class AgentChat extends View {
     try { this.modelFilterInput?.release?.(); } catch {}
     try { this.modelScrollHandle?.release?.(); } catch {}
     try { this.scrollHandle?.release(); } catch {}
+  }
+
+  get sending() {
+    return this.chatActivity?.isSending?.(this.activeAgentKey) || false;
+  }
+
+  get awaitingReplyUntil() {
+    return this.chatActivity?.getAwaitingReplyUntil?.(this.activeAgentKey) || 0;
+  }
+
+  set awaitingReplyUntil(val) {
+    if (!this.activeAgentKey) return;
+    this.chatActivity?.setAwaitingReplyUntil?.(this.activeAgentKey, val);
+  }
+
+  get workingStartedAt() {
+    return this.chatActivity?.getWorkingStartedAt?.(this.activeAgentKey) || 0;
+  }
+
+  set workingStartedAt(val) {
+    if (!this.activeAgentKey) return;
+    this.chatActivity?.setWorkingStartedAt?.(this.activeAgentKey, val);
+  }
+
+  get queueFlushAwaitingWorkUntil() {
+    return this.chatActivity?.getQueueFlushAwaitingWorkUntil?.(this.activeAgentKey) || 0;
+  }
+
+  set queueFlushAwaitingWorkUntil(val) {
+    if (!this.activeAgentKey) return;
+    this.chatActivity?.setQueueFlushAwaitingWorkUntil?.(this.activeAgentKey, val);
   }
 
   cancelDispatchRefreshTasks() {
@@ -850,7 +878,8 @@ export default class AgentChat extends View {
   pruneExitedSessions({ includeActive = false } = {}) {
     if (
       (!includeActive || !this.activeAgentKey) &&
-      (!this.transcriptCache || this.transcriptCache.size() === 0)
+      (!this.transcriptCache || this.transcriptCache.size() === 0) &&
+      (!this.chatActivity || this.chatActivity.size() === 0)
     ) {
       return;
     }
@@ -881,7 +910,19 @@ export default class AgentChat extends View {
         if (!live || (snap?.agentApp && live.app && live.app !== snap.agentApp)) {
           this.transcriptCache.delete(key);
           this.pendingUserMessages?.delete?.(key);
+          this.chatActivity?.delete?.(key);
+          this.flushingQueueByChat?.delete?.(key);
           if (snapAddr) clearAgentSessionPath(snapAddr);
+        }
+      }
+    }
+    if (this.chatActivity && typeof this.chatActivity.keys === "function") {
+      for (const key of this.chatActivity.keys()) {
+        if (!includeActive && key === this.activeAgentKey) continue;
+        const addr = extractAddressFromChatKey(key);
+        if (!addr || !liveByAddress.has(addr)) {
+          this.chatActivity.delete(key);
+          this.flushingQueueByChat?.delete?.(key);
         }
       }
     }
@@ -1012,11 +1053,24 @@ export default class AgentChat extends View {
       this.loadingStartedAt > 0 &&
       (now - this.loadingStartedAt) >= LOADING_INDICATOR_DELAY_MS;
     const resolvedCtx = this.resolveCurrentContext();
+    if (this.syncPendingContextSwitch(resolvedCtx, cx)) return;
     const activeAgent = resolvedCtx.agent || this.activeAgent;
+    const resolvedKey = buildChatDraftKey(resolvedCtx.activeTab?.id, activeAgent?.address);
+    const activeChatKey = resolvedKey || this.activeAgentKey;
+    if (activeChatKey && activeAgent) {
+      this.chatActivity?.syncAgentStatus?.(activeChatKey, {
+        status: activeAgent.status,
+        since: activeAgent.since || resolvedCtx.activeTab?.working_since,
+        now,
+      });
+    }
+    const chatSending = Boolean(activeChatKey && this.chatActivity?.isSending?.(activeChatKey));
+    const chatAwaitingReply = Boolean(activeChatKey && this.chatActivity?.isAwaitingReply?.(activeChatKey, now));
+    const chatWorkingStartedAt = activeChatKey ? (this.chatActivity?.getWorkingStartedAt?.(activeChatKey) || 0) : 0;
     const isThinking =
       activeAgent?.status === "working" ||
-      this.sending ||
-      now < this.awaitingReplyUntil;
+      chatSending ||
+      chatAwaitingReply;
     const isAgentWorking = isThinking;
     if (
       this.wasAgentWorking &&
@@ -1052,7 +1106,7 @@ export default class AgentChat extends View {
           emptyState,
           composerHasText: this.composerHasText,
           isWorking: activeAgent?.status === "working",
-          isSending: this.sending,
+          isSending: chatSending,
         });
         stepGoddardMascotRig(this.mascotRig, targetState, now);
         isMascotActive = true;
@@ -1073,11 +1127,11 @@ export default class AgentChat extends View {
       }
       const activity = describeWorkingActivity({
         agent: activeAgent,
-        tab: null,
+        tab: resolvedCtx.activeTab || null,
         groupedItems: this.groupedItems,
-        sending: this.sending,
-        awaitingReply: now < this.awaitingReplyUntil,
-        startedAt: this.workingStartedAt,
+        sending: chatSending,
+        awaitingReply: chatAwaitingReply,
+        startedAt: chatWorkingStartedAt,
         now,
       });
       if (activity) {
@@ -1128,7 +1182,9 @@ export default class AgentChat extends View {
       return;
     }
     this.pruneExitedSessions({ includeActive: false });
-    const { activeTab, agent, terminal } = this.resolveCurrentContext();
+    const resolvedCtx = this.resolveCurrentContext();
+    if (this.syncPendingContextSwitch(resolvedCtx, cx)) return;
+    const { activeTab, agent, terminal } = resolvedCtx;
     if (!agent) {
       this.cancelPendingSeenTask();
       return;
@@ -1136,32 +1192,31 @@ export default class AgentChat extends View {
     this.scheduleMarkAgentSeen(agent, terminal, cx);
     this.pollCounter += 1;
     const now = Date.now();
-    if (agent.status === "working") {
-      this.queueFlushAwaitingWorkUntil = 0;
-      if (!this.workingStartedAt) {
-        this.workingStartedAt = Number(agent.since || activeTab?.working_since || now);
-      }
-    } else if (!this.sending && now >= this.awaitingReplyUntil) {
-      this.workingStartedAt = 0;
-    }
+    const activeChatKey = buildChatDraftKey(activeTab?.id, agent.address);
+    this.chatActivity?.syncAgentStatus?.(activeChatKey, {
+      status: agent.status,
+      since: agent.since || activeTab?.working_since,
+      now,
+    });
+    const chatSending = Boolean(activeChatKey && this.chatActivity?.isSending?.(activeChatKey));
+    const chatAwaitingReply = Boolean(activeChatKey && this.chatActivity?.isAwaitingReply?.(activeChatKey, now));
     if (this.sessionPath && !this.watchToken && !safeIsChecking()) {
       this.ensureWatcher(dirnameOf(this.sessionPath), cx);
     }
-    const activeChatKey = buildChatDraftKey(activeTab?.id, agent.address);
     const awaitingDispatchedReply = Boolean(
       shouldFollowDispatchedReply({
         followChatKey: this.followNextReplyChatKey,
         activeChatKey,
         userScrolledUp: this.userScrolledUp,
       }) &&
-      (now < (this.awaitingReplyUntil || 0) || this.getActivePendingUserMessages(activeChatKey).length > 0),
+      (chatAwaitingReply || this.getActivePendingUserMessages(activeChatKey).length > 0),
     );
     const isActive =
       agent.status === "working" ||
       agent.status === "blocked" ||
-      this.sending ||
-      now < this.awaitingReplyUntil ||
-      this.getActivePendingUserMessages().length > 0 ||
+      chatSending ||
+      chatAwaitingReply ||
+      this.getActivePendingUserMessages(activeChatKey).length > 0 ||
       this.messageQueue.count(activeChatKey) > 0;
     if (isActive) {
       this.workingPulse = (this.workingPulse + 1) % 3;
@@ -1490,8 +1545,8 @@ export default class AgentChat extends View {
     this.hasLoadedInitialRows = false;
     this.blockedCard = null;
     this.slashOutputs = [];
-    this.workingStartedAt = 0;
-    this.awaitingReplyUntil = 0;
+    this.wasAgentWorking = false;
+    this.mascotCelebrateUntil = 0;
     this.mascotDockPresence = 0;
     this.mascotDockLastNow = 0;
     this.lastWorkingActivity = null;
@@ -1501,6 +1556,8 @@ export default class AgentChat extends View {
     if (chatKey) {
       this.transcriptCache?.delete?.(chatKey);
       this.pendingUserMessages?.delete?.(chatKey);
+      this.chatActivity?.delete?.(chatKey);
+      this.flushingQueueByChat?.delete?.(chatKey);
     }
     this.refreshGate.markTranscriptMutated();
     this.rebuildVisibleRows();
@@ -1522,6 +1579,8 @@ export default class AgentChat extends View {
     const agentExitedOnSameTab = Boolean(prevKey && !nextKey && tabId && tabId === this.activeTabId);
     if (agentExitedOnSameTab) {
       this.transcriptCache?.delete?.(prevKey);
+      this.chatActivity?.delete?.(prevKey);
+      this.flushingQueueByChat?.delete?.(prevKey);
       if (prevAddress) this.scheduleDeferredClearAgentSessionPath(prevAddress, cx);
     } else if (prevKey) {
       this.saveTranscriptSnapshot(prevKey);
@@ -1583,9 +1642,15 @@ export default class AgentChat extends View {
     this.lastKnownNearBottom = false;
     this.lastSettleActivityAt = 0;
     this.lastUserScrollInputAt = 0;
-    this.queueFlushAwaitingWorkUntil = 0;
     this.followNextReplyChatKey = null;
     this.cancelDispatchRefreshTasks();
+    if (nextKey && agent) {
+      this.chatActivity?.syncAgentStatus?.(nextKey, {
+        status: agent.status,
+        since: agent.since,
+        now: Date.now(),
+      });
+    }
 
     if (cached) {
       this.sessionPath = cached.sessionPath;
@@ -1675,6 +1740,28 @@ export default class AgentChat extends View {
     });
   }
 
+  syncPendingContextSwitch(resolvedCtx, cx) {
+    if (!this.activeAgentKey) return false;
+    const resolvedKey = buildChatDraftKey(resolvedCtx?.activeTab?.id, resolvedCtx?.agent?.address);
+    const switchedToDifferentAgent = Boolean(resolvedCtx?.agent && resolvedKey && resolvedKey !== this.activeAgentKey);
+    const switchedToEmptyTab = Boolean(
+      !resolvedCtx?.agent &&
+      resolvedCtx?.activeTab?.id &&
+      this.activeTabId &&
+      resolvedCtx.activeTab.id !== this.activeTabId,
+    );
+    if (!switchedToDifferentAgent && !switchedToEmptyTab) return false;
+    this.scheduleAgentSwitch(
+      resolvedCtx.agent || null,
+      resolvedCtx.activeTab?.id || null,
+      resolvedCtx.space?.folder || "",
+      cx,
+      resolvedCtx.space?.machine || null,
+    );
+    cx?.notify?.();
+    return true;
+  }
+
   async refreshTranscript(cx, { forceLocate = false, retryOnUnconfirmed = false } = {}) {
     if (!isMainChatVisible()) return;
     const runToken = this.refreshGate.tryStart(forceLocate);
@@ -1682,28 +1769,27 @@ export default class AgentChat extends View {
     const { epoch, forceLocate: effectiveForceLocate } = runToken;
 
     try {
-      const { activeTab, agent, pane, space } = this.resolveCurrentContext();
+      const resolvedCtx = this.resolveCurrentContext();
+      if (this.syncPendingContextSwitch(resolvedCtx, cx)) return;
+      const { activeTab, agent, pane, space } = resolvedCtx;
       if (!agent?.address) return;
       const prevStatus = this.activeAgent?.status || null;
       const finishedWorking = prevStatus === "working" && agent.status !== "working";
       this.activeAgent = agent;
-      if (agent.status === "working") {
-        this.queueFlushAwaitingWorkUntil = 0;
-        if (!this.workingStartedAt) {
-          this.workingStartedAt = Number(agent.since || activeTab?.working_since || Date.now());
-        }
-      } else if (!this.sending && Date.now() >= this.awaitingReplyUntil) {
-        this.workingStartedAt = 0;
-      }
+      const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
+      this.chatActivity?.syncAgentStatus?.(chatKey, {
+        status: agent.status,
+        since: agent.since || activeTab?.working_since,
+        now: Date.now(),
+      });
       if (finishedWorking) {
         this.lastSettleActivityAt = Date.now();
-        if (this.getActivePendingUserMessages(buildChatDraftKey(activeTab?.id, agent.address)).length === 0) {
-          this.awaitingReplyUntil = 0;
+        if (this.getActivePendingUserMessages(chatKey).length === 0) {
+          this.chatActivity?.clearAwaitingReply?.(chatKey);
         }
       }
       const kind = detectAgentKind(agent);
       const cwd = pane?.cwd || space?.folder || "";
-      const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
       let needsRender = prevStatus !== (agent.status || null);
 
       // 1. Update blocked approval/question card when agent is waiting
@@ -1842,7 +1928,7 @@ export default class AgentChat extends View {
         const hasRemainingPending = this.getActivePendingUserMessages(chatKey).length > 0;
         const latestItem = this.groupedItems?.[this.groupedItems.length - 1] || null;
         if (changed && !hasRemainingPending && latestItem?.kind === "assistant") {
-          this.awaitingReplyUntil = 0;
+          this.chatActivity?.clearAwaitingReply?.(chatKey);
           if (this.followNextReplyChatKey === chatKey) {
             this.followNextReplyChatKey = null;
           }
@@ -2295,7 +2381,7 @@ export default class AgentChat extends View {
       const resolvedChatKey = chatKey || this.activeAgentKey || this.composerDraftKey;
       const hasPendingUser = this.getActivePendingUserMessages(resolvedChatKey).length > 0;
       if (nextLast?.kind === "assistant" && !hasPendingUser) {
-        this.awaitingReplyUntil = 0;
+        this.chatActivity?.clearAwaitingReply?.(resolvedChatKey);
       }
       const nowTs = Date.now();
       this.lastSettleActivityAt = nowTs;
@@ -3063,7 +3149,7 @@ export default class AgentChat extends View {
     this.resetModelMenuState();
     this.modelTriggerAnchor = null;
 
-    if (shouldQueueComposerMessage({ agentStatus: agent.status, isSending: this.sending, isSlash: false })) {
+    if (shouldQueueComposerMessage({ agentStatus: agent.status, isSending: this.chatActivity?.isSending?.(sendDraftKey), isSlash: false })) {
       if (sendDraftKey) {
         this.messageQueue.enqueue(sendDraftKey, {
           rawText: combined,
@@ -3087,7 +3173,7 @@ export default class AgentChat extends View {
       return;
     }
 
-    if (this.sending) return;
+    if (this.chatActivity?.isSending?.(sendDraftKey)) return;
 
     if (sendDraftKey) {
       this.draftStore.delete(sendDraftKey);
@@ -3145,7 +3231,7 @@ export default class AgentChat extends View {
 
     // Queue non-slash messages submitted while the agent is still working so the user
     // can inspect, send now, edit, or delete them without disrupting the active turn.
-    if (shouldQueueComposerMessage({ agentStatus: agent.status, isSending: this.sending, isSlash })) {
+    if (shouldQueueComposerMessage({ agentStatus: agent.status, isSending: this.chatActivity?.isSending?.(sendDraftKey), isSlash })) {
       if (sendDraftKey) {
         this.messageQueue.enqueue(sendDraftKey, {
           rawText: savedDraftText,
@@ -3169,7 +3255,7 @@ export default class AgentChat extends View {
       return;
     }
 
-    if (this.sending) return;
+    if (this.chatActivity?.isSending?.(sendDraftKey)) return;
 
     const beforeSlashLines = isSlash ? await this.readTerminalScreenLines(agent.address) : null;
     if (sendDraftKey) {
@@ -3215,15 +3301,19 @@ export default class AgentChat extends View {
   }) {
     if (!agentAddress || !text) return;
     let slashEntryId = null;
-
-    this.sending = true;
-    this.workingStartedAt = Date.now();
-    this.awaitingReplyUntil = isSlash ? this.workingStartedAt + 2200 : this.workingStartedAt + 12000;
-    this.userScrolledUp = false;
-    this.hasUnreadBelow = false;
-    this.lastSliceStart = null;
-    this.pendingScrollToBottom = true;
-    this.followNextReplyChatKey = !isSlash && chatKey ? chatKey : null;
+    const isStillActive = () => !this.closed && (!chatKey || !this.activeAgentKey || this.activeAgentKey === chatKey);
+    const startNow = Date.now();
+    this.chatActivity?.beginSend?.(chatKey, {
+      now: startNow,
+      awaitingMs: isSlash ? 2200 : 12000,
+    });
+    if (isStillActive()) {
+      this.userScrolledUp = false;
+      this.hasUnreadBelow = false;
+      this.lastSliceStart = null;
+      this.pendingScrollToBottom = true;
+      this.followNextReplyChatKey = !isSlash && chatKey ? chatKey : null;
+    }
     let sendSucceeded = false;
 
     let optimisticMsg = null;
@@ -3231,20 +3321,22 @@ export default class AgentChat extends View {
       if (chatKey && /^\/(?:clear|new)(?:\s|$)/i.test(text)) {
         this.pendingUserMessages?.delete?.(chatKey);
       }
-      slashEntryId = `slash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const entry = {
-        id: slashEntryId,
-        kind: "slash_output",
-        command: text,
-        output: "",
-        pending: true,
-        isInteractiveMenu: false,
-        menuOptions: [],
-        beforeLines: beforeSlashLines || [],
-        ts: Date.now(),
-      };
-      this.slashOutputs = [...(this.slashOutputs || []).slice(-11), entry];
-      this.rebuildVisibleRows();
+      if (isStillActive()) {
+        slashEntryId = `slash-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const entry = {
+          id: slashEntryId,
+          kind: "slash_output",
+          command: text,
+          output: "",
+          pending: true,
+          isInteractiveMenu: false,
+          menuOptions: [],
+          beforeLines: beforeSlashLines || [],
+          ts: Date.now(),
+        };
+        this.slashOutputs = [...(this.slashOutputs || []).slice(-11), entry];
+        this.rebuildVisibleRows();
+      }
     } else if (chatKey) {
       let baseUserCount = 0;
       for (const it of this.groupedItems || []) {
@@ -3256,21 +3348,25 @@ export default class AgentChat extends View {
         chatKey,
         baseItemCount: (this.groupedItems || []).length,
         baseUserCount,
-        now: Date.now(),
+        now: startNow,
         seq: this.optimisticMsgSeq,
       });
       if (optimisticMsg) {
-        const shouldLaunchFlight =
-          (this.visibleRows?.length || 0) === 0 &&
-          this.mascotEmptyReadyChatKey === chatKey &&
-          !this.mascotDockFlight &&
-          this.mascotDockFlightPlayedChatKey !== chatKey;
-        if (shouldLaunchFlight) {
-          this.startMascotDockFlight(Date.now());
+        if (isStillActive()) {
+          const shouldLaunchFlight =
+            (this.visibleRows?.length || 0) === 0 &&
+            this.mascotEmptyReadyChatKey === chatKey &&
+            !this.mascotDockFlight &&
+            this.mascotDockFlightPlayedChatKey !== chatKey;
+          if (shouldLaunchFlight) {
+            this.startMascotDockFlight(startNow);
+          }
         }
         this.addPendingUserMessage(chatKey, optimisticMsg);
-        this.rebuildVisibleRows();
-        this.scrollToBottom(cx);
+        if (isStillActive()) {
+          this.rebuildVisibleRows();
+          this.scrollToBottom(cx);
+        }
       }
     }
     cx.notify();
@@ -3280,18 +3376,21 @@ export default class AgentChat extends View {
       sendSucceeded = true;
     } catch (err) {
       this.logger?.error?.("send-message", err);
-      this.awaitingReplyUntil = 0;
-      this.followNextReplyChatKey = null;
-      this.queueFlushAwaitingWorkUntil = 0;
+      this.chatActivity?.failSend?.(chatKey);
+      if (this.followNextReplyChatKey === chatKey) {
+        this.followNextReplyChatKey = null;
+      }
       if (optimisticMsg && chatKey) {
         this.removePendingUserMessage(chatKey, optimisticMsg.id);
-        this.rebuildVisibleRows();
-        if ((this.visibleRows?.length || 0) === 0) {
-          this.mascotDockFlight = null;
-          this.mascotDockPresence = 0;
-          this.mascotDockLastNow = 0;
-          if (this.mascotDockFlightPlayedChatKey === chatKey) {
-            this.mascotDockFlightPlayedChatKey = null;
+        if (isStillActive()) {
+          this.rebuildVisibleRows();
+          if ((this.visibleRows?.length || 0) === 0) {
+            this.mascotDockFlight = null;
+            this.mascotDockPresence = 0;
+            this.mascotDockLastNow = 0;
+            if (this.mascotDockFlightPlayedChatKey === chatKey) {
+              this.mascotDockFlightPlayedChatKey = null;
+            }
           }
         }
       }
@@ -3316,7 +3415,7 @@ export default class AgentChat extends View {
           this.lastComposerCaret = rawText.length;
           this.saveCurrentComposerDraft();
         } else {
-          this.draftStore.set(chatKey, {
+          this.draftStore.save(chatKey, {
             text: rawText,
             attachedFiles: [...attachments],
             selectedRange: { start: rawText.length, end: rawText.length },
@@ -3331,31 +3430,36 @@ export default class AgentChat extends View {
         });
       } catch {}
     } finally {
-      this.sending = false;
-      if (sendSucceeded && !isSlash) {
-        this.awaitingReplyUntil = Math.max(this.awaitingReplyUntil || 0, Date.now() + 12000);
-        if (!this.userScrolledUp && this.visibleRows.length > 0) {
+      this.chatActivity?.finishSend?.(chatKey, {
+        succeeded: sendSucceeded,
+        isSlash,
+        now: Date.now(),
+        awaitingMs: 12000,
+      });
+      if (isStillActive()) {
+        if (sendSucceeded && !isSlash && !this.userScrolledUp && this.visibleRows.length > 0) {
           this.scrollToBottom(cx);
         }
-      }
-      const forceLocateSession =
-        !this.sessionPath || /^\/(?:clear|new|resume)(?:\s|$)/i.test(text);
-      this.cancelDispatchRefreshTasks();
-      const refreshDelays = forceLocateSession ? [150, 600, 1400, 2600] : [150, 600, 1500];
-      for (const delay of refreshDelays) {
-        const task = cx.timer.after(delay, (c) => {
-          if (this.closed) return;
-          c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession || !this.sessionPath }));
-        });
-        this.dispatchRefreshTasks.push(task);
-      }
-      if (isSlash && slashEntryId) {
-        this.cancelSlashCaptureTasks();
-        for (const delay of [260, 650, 1300, 2200]) {
-          const tHandle = cx.timer.after(delay, (c) => {
-            c.spawn((sCx) => this.captureSlashCommandOutput(agentAddress, slashEntryId, beforeSlashLines || [], text, sCx));
+        const forceLocateSession =
+          !this.sessionPath || /^\/(?:clear|new|resume)(?:\s|$)/i.test(text);
+        this.cancelDispatchRefreshTasks();
+        const refreshDelays = forceLocateSession ? [150, 600, 1400, 2600] : [150, 600, 1500];
+        for (const delay of refreshDelays) {
+          const task = cx.timer.after(delay, (c) => {
+            if (this.closed || (chatKey && this.activeAgentKey && this.activeAgentKey !== chatKey)) return;
+            c.spawn((sCx) => this.refreshTranscript(sCx, { forceLocate: forceLocateSession || !this.sessionPath }));
           });
-          this.slashCaptureTasks.push(tHandle);
+          this.dispatchRefreshTasks.push(task);
+        }
+        if (isSlash && slashEntryId) {
+          this.cancelSlashCaptureTasks();
+          for (const delay of [260, 650, 1300, 2200]) {
+            const tHandle = cx.timer.after(delay, (c) => {
+              if (this.closed || (chatKey && this.activeAgentKey && this.activeAgentKey !== chatKey)) return;
+              c.spawn((sCx) => this.captureSlashCommandOutput(agentAddress, slashEntryId, beforeSlashLines || [], text, sCx));
+            });
+            this.slashCaptureTasks.push(tHandle);
+          }
         }
       }
       cx.notify();
@@ -3363,7 +3467,7 @@ export default class AgentChat extends View {
   }
 
   async sendQueuedMessageNow(chatKey, itemId, cx) {
-    if (!chatKey || !itemId || this.sending) return;
+    if (!chatKey || !itemId || this.chatActivity?.isSending?.(chatKey)) return;
     const { activeTab, agent } = this.resolveCurrentContext();
     const activeKey = buildChatDraftKey(activeTab?.id, agent?.address);
     if (!agent?.address || activeKey !== chatKey) return;
@@ -3420,10 +3524,12 @@ export default class AgentChat extends View {
     const chatKey = buildChatDraftKey(activeTab?.id, agent.address);
     if (!chatKey) return;
     const hasQueued = this.messageQueue.count(chatKey) > 0;
+    const isSending = Boolean(this.chatActivity?.isSending?.(chatKey));
+    const isFlushing = Boolean(this.flushingQueueByChat?.has?.(chatKey));
     const canFlush = canAutoFlushQueuedMessage({
       agentStatus: agent.status,
-      isSending: this.sending,
-      isFlushing: this.flushingQueue,
+      isSending,
+      isFlushing,
       hasBlockedCard: Boolean(this.blockedCard),
       hasQueued,
     });
@@ -3431,9 +3537,9 @@ export default class AgentChat extends View {
     if (
       shouldDeferQueueAutoFlush({
         now: Date.now(),
-        queueFlushAwaitingWorkUntil: this.queueFlushAwaitingWorkUntil,
+        queueFlushAwaitingWorkUntil: this.chatActivity?.getQueueFlushAwaitingWorkUntil?.(chatKey) || 0,
         agentStatus: agent.status,
-        awaitingReplyUntil: this.awaitingReplyUntil,
+        awaitingReplyUntil: this.chatActivity?.getAwaitingReplyUntil?.(chatKey) || 0,
       })
     ) {
       return;
@@ -3441,8 +3547,9 @@ export default class AgentChat extends View {
 
     const nextItem = this.messageQueue.shift(chatKey);
     if (!nextItem) return;
-    this.flushingQueue = true;
-    this.queueFlushAwaitingWorkUntil = Date.now() + 4000;
+    if (!this.flushingQueueByChat) this.flushingQueueByChat = new Set();
+    this.flushingQueueByChat.add(chatKey);
+    this.chatActivity?.setQueueFlushAwaitingWorkUntil?.(chatKey, Date.now() + 4000);
     cx.spawn(async (sCx) => {
       try {
         await this.dispatchMessageToAgent({
@@ -3457,7 +3564,7 @@ export default class AgentChat extends View {
           cx: sCx,
         });
       } finally {
-        this.flushingQueue = false;
+        this.flushingQueueByChat?.delete?.(chatKey);
       }
     });
   }
@@ -3755,8 +3862,10 @@ export default class AgentChat extends View {
       const prepared = this.getPreparedRow(item, resolvedRowId, scopeKey, widthBucket, chatFontSize);
       const segments = prepared?.segments || [];
       const isLastRow = this.visibleRows?.[this.visibleRows.length - 1]?.id === item.id;
+      const rowAgent = renderCtx.agent || this.activeAgent;
+      const rowChatKey = renderCtx.chatKey || this.activeAgentKey;
       const isStreaming = Boolean(
-        isLastRow && (this.activeAgent?.status === "working" || this.sending)
+        isLastRow && (rowAgent?.status === "working" || this.chatActivity?.isSending?.(rowChatKey))
       );
 
       return v_flex()
@@ -4839,13 +4948,21 @@ export default class AgentChat extends View {
 
   renderWorkingBanner(agent, t, activeTab = null, { hideDockedMascot = false } = {}) {
     const now = Date.now();
+    const chatKey = buildChatDraftKey(activeTab?.id, agent?.address) || this.activeAgentKey;
+    if (chatKey && agent) {
+      this.chatActivity?.syncAgentStatus?.(chatKey, {
+        status: agent.status,
+        since: agent.since || activeTab?.working_since,
+        now,
+      });
+    }
     const activity = describeWorkingActivity({
       agent,
       tab: activeTab,
       groupedItems: this.groupedItems,
-      sending: this.sending,
-      awaitingReply: now < this.awaitingReplyUntil,
-      startedAt: this.workingStartedAt,
+      sending: Boolean(chatKey && this.chatActivity?.isSending?.(chatKey)),
+      awaitingReply: Boolean(chatKey && this.chatActivity?.isAwaitingReply?.(chatKey, now)),
+      startedAt: chatKey ? (this.chatActivity?.getWorkingStartedAt?.(chatKey) || 0) : 0,
       now,
     });
     if (activity) {
@@ -5848,7 +5965,7 @@ export default class AgentChat extends View {
       if (alreadyOnScreen.buckets.length > 0) {
         return { ...alreadyOnScreen, source: "terminal", fetchedAt: Date.now() };
       }
-      if (agent.status === "working" || agent.status === "blocked" || this.sending) {
+      if (agent.status === "working" || agent.status === "blocked" || this.chatActivity?.isAddressSending?.(agent.address)) {
         return null;
       }
       await hc(["send", "--force", "--json", agent.address, cmd]);
@@ -7433,13 +7550,15 @@ export default class AgentChat extends View {
     const val = rawVal.trim();
     const attached = this.attachedFiles || [];
     const isWorking = agent?.status === "working";
+    const composerChatKey = this.activeAgentKey || buildChatDraftKey(this.activeTabId, agent?.address);
+    const isSending = Boolean(composerChatKey && this.chatActivity?.isSending?.(composerChatKey));
     const hasInput = val.length > 0 || attached.length > 0;
     const willQueue = hasInput && shouldQueueComposerMessage({
       agentStatus: agent?.status,
-      isSending: this.sending,
+      isSending,
       isSlash: isSlashCommandMessage(val),
     });
-    const canSend = hasInput && (willQueue || !this.sending);
+    const canSend = hasInput && (willQueue || !isSending);
     const isFocused = Boolean(this.composer?.is_focused?.());
     const pad = this.columnPad();
     const { chatFont, chatFontSize } = this.getLayoutSettings();
@@ -7929,6 +8048,8 @@ export default class AgentChat extends View {
       const { activeTab, agent, pane, space, terminal } = this.resolveCurrentContext();
       const prevKey = this.activeAgentKey;
       this.scheduleAgentSwitch(agent, activeTab?.id || null, space?.folder || "", cx, space?.machine || null);
+      renderCtx.agent = agent;
+      renderCtx.chatKey = buildChatDraftKey(activeTab?.id, agent?.address) || this.activeAgentKey;
       this.scheduleMarkAgentSeen(agent, terminal, cx);
       if (becameVisible && agent && prevKey === this.activeAgentKey && !this.pendingSwitchTask) {
         if (agent.app && this.activeAgentApp && agent.app !== this.activeAgentApp) {
@@ -8195,7 +8316,7 @@ export default class AgentChat extends View {
                   emptyState,
                   hasActiveFlight: Boolean(this.mascotDockFlight),
                   playedChatKey: this.mascotDockFlightPlayedChatKey,
-                  isSending: this.sending,
+                  isSending: Boolean(this.chatActivity?.isSending?.(this.activeAgentKey)),
                   hasPendingUserMessages: this.getActivePendingUserMessages().length > 0,
                 })
               ) {
@@ -8205,7 +8326,7 @@ export default class AgentChat extends View {
                 emptyState,
                 composerHasText: this.composerHasText,
                 isWorking: agent?.status === "working",
-                isSending: this.sending,
+                isSending: Boolean(this.chatActivity?.isSending?.(this.activeAgentKey)),
               });
               return el.child(
                 renderEditorialEmptyState({

@@ -5081,3 +5081,214 @@ export function composeActionMessage(actionPrompt, userInput) {
   }
   return `${prompt}\n\n${input}`;
 }
+
+const DEFAULT_CHAT_ACTIVITY = Object.freeze({
+  sending: false,
+  awaitingReplyUntil: 0,
+  workingStartedAt: 0,
+  observedWorking: false,
+  queueFlushAwaitingWorkUntil: 0,
+});
+
+function isIdleChatActivity(entry) {
+  return (
+    !entry ||
+    (!entry.sending &&
+      !(entry.awaitingReplyUntil > 0) &&
+      !(entry.workingStartedAt > 0) &&
+      !entry.observedWorking &&
+      !(entry.queueFlushAwaitingWorkUntil > 0))
+  );
+}
+
+function normalizePositiveTs(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Bounded per-chat activity/dispatch lifecycle store isolated by `chatKey` (`tabId::agentAddress`).
+ * Prevents in-flight sends, awaiting-reply windows, working elapsed timers, and queue flush holds
+ * from leaking across sessions when switching agents.
+ */
+export function createChatActivityStore({ maxChats = 24 } = {}) {
+  const capChats = Math.max(1, Number(maxChats) || 24);
+  const byChat = new Map();
+
+  const evictIfNeeded = () => {
+    while (byChat.size > capChats) {
+      let victim = null;
+      for (const [k, v] of byChat.entries()) {
+        if (!v?.sending) {
+          victim = k;
+          break;
+        }
+      }
+      if (victim === null) {
+        victim = byChat.keys().next().value;
+      }
+      if (victim === undefined || victim === null) break;
+      byChat.delete(victim);
+    }
+  };
+
+  const touchChat = (chatKey, entry) => {
+    if (!chatKey) return;
+    if (byChat.has(chatKey)) byChat.delete(chatKey);
+    if (!isIdleChatActivity(entry)) {
+      byChat.set(chatKey, entry);
+      evictIfNeeded();
+    }
+  };
+
+  const ensureCopy = (chatKey) => {
+    const existing = chatKey ? byChat.get(chatKey) : null;
+    return existing ? { ...existing } : { ...DEFAULT_CHAT_ACTIVITY };
+  };
+
+  return {
+    get(chatKey) {
+      return ensureCopy(chatKey);
+    },
+
+    beginSend(chatKey, { now = Date.now(), awaitingMs = 12000 } = {}) {
+      if (!chatKey) return;
+      const entry = ensureCopy(chatKey);
+      const ts = normalizePositiveTs(now) || Date.now();
+      const holdMs = Math.max(0, Number(awaitingMs) || 0);
+      entry.sending = true;
+      entry.workingStartedAt = ts;
+      entry.awaitingReplyUntil = ts + holdMs;
+      entry.observedWorking = false;
+      touchChat(chatKey, entry);
+    },
+
+    finishSend(chatKey, { succeeded = false, isSlash = false, now = Date.now(), awaitingMs = 12000 } = {}) {
+      if (!chatKey) return;
+      const entry = ensureCopy(chatKey);
+      entry.sending = false;
+      if (succeeded && !isSlash) {
+        const ts = normalizePositiveTs(now) || Date.now();
+        const holdMs = Math.max(0, Number(awaitingMs) || 0);
+        entry.awaitingReplyUntil = Math.max(entry.awaitingReplyUntil || 0, ts + holdMs);
+      }
+      touchChat(chatKey, entry);
+    },
+
+    failSend(chatKey) {
+      if (!chatKey) return;
+      byChat.delete(chatKey);
+    },
+
+    syncAgentStatus(chatKey, { status = null, since = 0, now = Date.now() } = {}) {
+      if (!chatKey) return;
+      const hasEntry = byChat.has(chatKey);
+      if (status !== "working" && !hasEntry) return;
+      const entry = ensureCopy(chatKey);
+      const ts = normalizePositiveTs(now) || Date.now();
+      if (status === "working") {
+        entry.queueFlushAwaitingWorkUntil = 0;
+        if (!entry.sending) {
+          entry.observedWorking = true;
+        }
+        if (!entry.workingStartedAt) {
+          const parsedSince = normalizePositiveTs(since);
+          entry.workingStartedAt = parsedSince || ts;
+        }
+      } else if (!entry.sending) {
+        if (entry.observedWorking) {
+          entry.awaitingReplyUntil = 0;
+          entry.workingStartedAt = 0;
+          entry.observedWorking = false;
+        } else if (ts >= (entry.awaitingReplyUntil || 0)) {
+          entry.awaitingReplyUntil = 0;
+          entry.workingStartedAt = 0;
+        }
+      }
+      touchChat(chatKey, entry);
+    },
+
+    clearAwaitingReply(chatKey) {
+      if (!chatKey || !byChat.has(chatKey)) return;
+      const entry = ensureCopy(chatKey);
+      entry.awaitingReplyUntil = 0;
+      touchChat(chatKey, entry);
+    },
+
+    setAwaitingReplyUntil(chatKey, until) {
+      if (!chatKey) return;
+      const val = normalizePositiveTs(until);
+      if (val === 0 && !byChat.has(chatKey)) return;
+      const entry = ensureCopy(chatKey);
+      entry.awaitingReplyUntil = val;
+      touchChat(chatKey, entry);
+    },
+
+    setWorkingStartedAt(chatKey, ts) {
+      if (!chatKey) return;
+      const val = normalizePositiveTs(ts);
+      if (val === 0 && !byChat.has(chatKey)) return;
+      const entry = ensureCopy(chatKey);
+      entry.workingStartedAt = val;
+      touchChat(chatKey, entry);
+    },
+
+    setQueueFlushAwaitingWorkUntil(chatKey, until) {
+      if (!chatKey) return;
+      const val = normalizePositiveTs(until);
+      if (val === 0 && !byChat.has(chatKey)) return;
+      const entry = ensureCopy(chatKey);
+      entry.queueFlushAwaitingWorkUntil = val;
+      touchChat(chatKey, entry);
+    },
+
+    isSending(chatKey) {
+      return Boolean(chatKey && byChat.get(chatKey)?.sending);
+    },
+
+    isAddressSending(address) {
+      const target = typeof address === "string" ? address.trim() : "";
+      if (!target) return false;
+      for (const [k, v] of byChat.entries()) {
+        if (v?.sending && extractAddressFromChatKey(k) === target) {
+          return true;
+        }
+      }
+      return false;
+    },
+
+    getAwaitingReplyUntil(chatKey) {
+      return chatKey ? (byChat.get(chatKey)?.awaitingReplyUntil || 0) : 0;
+    },
+
+    isAwaitingReply(chatKey, now = Date.now()) {
+      const until = this.getAwaitingReplyUntil(chatKey);
+      return until > 0 && now < until;
+    },
+
+    getWorkingStartedAt(chatKey) {
+      return chatKey ? (byChat.get(chatKey)?.workingStartedAt || 0) : 0;
+    },
+
+    getQueueFlushAwaitingWorkUntil(chatKey) {
+      return chatKey ? (byChat.get(chatKey)?.queueFlushAwaitingWorkUntil || 0) : 0;
+    },
+
+    delete(chatKey) {
+      if (!chatKey) return;
+      byChat.delete(chatKey);
+    },
+
+    clearAll() {
+      byChat.clear();
+    },
+
+    keys() {
+      return Array.from(byChat.keys());
+    },
+
+    size() {
+      return byChat.size;
+    },
+  };
+}

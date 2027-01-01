@@ -4134,4 +4134,334 @@ describe("AgentChat end-to-end functional flows", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("isolates working label and UFO mascot strictly to the executing session across rapid switches, in-flight sends, pre-render ticks, and background completion", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "goddard-working-isolation-"));
+    const prevDateNow = Date.now;
+    let fakeNow = 3_000_000;
+    Date.now = () => fakeNow;
+    const prevWindow = globalThis.window;
+    globalThis.window = {
+      paint_path: (builtPath, color) => ({
+        _kind: "paint_path",
+        _color: color,
+        _children: [],
+        absolute() { return this; },
+        inset_0() { return this; },
+      }),
+      theme() { return mockState.theme; },
+      active: true,
+      visible: true,
+    };
+
+    const findById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const ch of node._children || []) {
+        const hit = findById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectText = (node, out = []) => {
+      if (typeof node === "string") out.push(node);
+      else if (node && typeof node === "object") {
+        for (const ch of node._children || []) collectText(ch, out);
+      }
+      return out;
+    };
+    const collectPaintPaths = (node, out = []) => {
+      if (!node || typeof node !== "object") return out;
+      if (node._kind === "paint_path") out.push(node);
+      for (const ch of node._children || []) collectPaintPaths(ch, out);
+      return out;
+    };
+
+    try {
+      mockState.appHome = tmpDir;
+      const agentA = { address: "tA", pane: "pA", tab: "tb-a", app: "claude", status: "done", focused: true };
+      const agentB = { address: "tB", pane: "pB", tab: "tb-b", app: "claude", status: "done", focused: true };
+      const agentC = { address: "tC", pane: "pC", tab: "tb-c", app: "claude", status: "done", focused: true };
+
+      const setMultiWorld = (activeTabId) => {
+        mockState.spaces = [{
+          id: "sp-1",
+          active: true,
+          folder: tmpDir,
+          tabs: [
+            { id: "tb-a", active: activeTabId === "tb-a", panes: 1 },
+            { id: "tb-b", active: activeTabId === "tb-b", panes: 1 },
+            { id: "tb-c", active: activeTabId === "tb-c", panes: 1 },
+          ],
+        }];
+        mockState.panes = [
+          { pane: "pA", tab: "tb-a", terminal: "tA", cwd: tmpDir },
+          { pane: "pB", tab: "tb-b", terminal: "tB", cwd: tmpDir },
+          { pane: "pC", tab: "tb-c", terminal: "tC", cwd: tmpDir },
+        ];
+        mockState.terminals = [
+          { address: "tA", tab: "tb-a", pane: "pA", turn: 1 },
+          { address: "tB", tab: "tb-b", pane: "pB", turn: 1 },
+          { address: "tC", tab: "tb-c", pane: "pC", turn: 1 },
+        ];
+        mockState.agents = [agentA, agentB, agentC];
+      };
+
+      const makeSeedItems = (prefix) => [
+        { id: `${prefix}-u1`, kind: "user", text: `Prompt ${prefix}` },
+        { id: `${prefix}-a1`, kind: "assistant", markdown: `Answer ${prefix}` },
+      ];
+
+      let sendGate = null;
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "send" && sendGate) {
+          return sendGate.promise;
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      setMultiWorld("tb-a");
+      const cx = createFakeCx();
+      const view = new AgentChat();
+      view.init({}, cx);
+      view.locateSession = async () => ({ located: null, livePids: [], liveAgentPid: null });
+      await cx.flush();
+
+      // Seed cached history for A (messages) and B (messages); C remains uncached/empty
+      view.transcriptCache.set("tb-a::tA", {
+        address: "tA",
+        sessionPath: null,
+        sessionId: "sess-a",
+        sessionPid: null,
+        agentApp: "claude",
+        sessionSource: "pid",
+        lastLocateAt: fakeNow,
+        lastTranscriptFileSig: "",
+        lastFallbackRaw: "",
+        parserState: null,
+        groupedItems: makeSeedItems("A"),
+        visibleLimit: 40,
+        hasLoadedInitialRows: true,
+        seenRowIds: new Set(["A-u1", "A-a1"]),
+      });
+      view.transcriptCache.set("tb-b::tB", {
+        address: "tB",
+        sessionPath: null,
+        sessionId: "sess-b",
+        sessionPid: null,
+        agentApp: "claude",
+        sessionSource: "pid",
+        lastLocateAt: fakeNow,
+        lastTranscriptFileSig: "",
+        lastFallbackRaw: "",
+        parserState: null,
+        groupedItems: makeSeedItems("B"),
+        visibleLimit: 40,
+        hasLoadedInitialRows: true,
+        seenRowIds: new Set(["B-u1", "B-a1"]),
+      });
+
+      view.render(cx);
+      await cx.flush();
+      assert.equal(view.activeAgentKey, "tb-a::tA");
+
+      // 1. Immediate switch after send (within 12s awaitingReplyUntil window)
+      const sendStart = fakeNow;
+      await view.dispatchMessageToAgent({
+        agentAddress: "tA",
+        chatKey: "tb-a::tA",
+        text: "Do work",
+        rawText: "Do work",
+        cx,
+      });
+      await cx.flush();
+      fakeNow += 120;
+      view.onBreathTick(cx);
+      let treeA = view.render(cx);
+      assert.ok(findById(treeA, "agent-chat-working"), "Agent A should display working banner after send");
+      assert.ok(findById(treeA, "agent-chat-working-shimmer"), "Agent A should display shimmer text");
+      assert.ok(collectPaintPaths(findById(treeA, "agent-chat-working")).length === 2, "Agent A should show docked UFO");
+
+      // Switch to idle Agent B (cached with messages)
+      setMultiWorld("tb-b");
+      let treeB = view.render(cx);
+      await cx.flush();
+      assert.equal(view.activeAgentKey, "tb-b::tB");
+      assert.equal(findById(treeB, "agent-chat-working"), null, "idle Agent B must NOT show working banner");
+      assert.equal(findById(treeB, "agent-chat-working-shimmer"), null, "idle Agent B must NOT show working shimmer");
+      assert.equal(collectText(treeB).includes("Working"), false, "idle Agent B assistant row must show Answer, not Working");
+      for (let i = 0; i < 6; i += 1) {
+        fakeNow += 32;
+        view.onBreathTick(cx);
+      }
+      assert.equal(view.mascotDockPresence, 0, "idle Agent B dock presence must remain 0");
+      treeB = view.render(cx);
+      assert.equal(findById(treeB, "agent-chat-working"), null);
+
+      // Switch to idle empty Agent C
+      setMultiWorld("tb-c");
+      let treeC = view.render(cx);
+      await cx.flush();
+      assert.equal(view.activeAgentKey, "tb-c::tC");
+      assert.equal(findById(treeC, "agent-chat-working"), null, "empty idle Agent C must NOT show working banner");
+      assert.equal(view.chatActivity.isSending("tb-c::tC"), false);
+      assert.equal(view.chatActivity.isAwaitingReply("tb-c::tC", fakeNow), false);
+
+      // Switch back to Agent A -> A's working banner and original elapsed start resume
+      setMultiWorld("tb-a");
+      treeA = view.render(cx);
+      await cx.flush();
+      assert.equal(view.activeAgentKey, "tb-a::tA");
+      assert.equal(view.chatActivity.getWorkingStartedAt("tb-a::tA"), sendStart);
+      assert.ok(findById(treeA, "agent-chat-working"), "Agent A working banner must still be active on return");
+
+      // 2. Switch while hc send is still in flight (both resolve and reject)
+      let resolveSendA;
+      let rejectSendA;
+      sendGate = {
+        promise: new Promise((resolve, reject) => {
+          resolveSendA = resolve;
+          rejectSendA = reject;
+        }),
+      };
+      const inFlightA = view.dispatchMessageToAgent({
+        agentAddress: "tA",
+        chatKey: "tb-a::tA",
+        text: "Slow send A",
+        rawText: "Slow send A",
+        cx,
+      });
+      assert.equal(view.chatActivity.isSending("tb-a::tA"), true);
+
+      // Switch to idle Agent B while Agent A's hc send is still pending
+      setMultiWorld("tb-b");
+      treeB = view.render(cx);
+      await cx.flush();
+      assert.equal(view.chatActivity.isSending("tb-b::tB"), false, "Agent B must not inherit Agent A's sending lock");
+      assert.equal(findById(treeB, "agent-chat-working"), null, "Agent B must not show Sending/Working while A sends");
+      assert.equal(collectText(treeB).includes("Working"), false);
+
+      // Agent B can send independently without being blocked or queued by A
+      sendGate = null;
+      await view.dispatchMessageToAgent({
+        agentAddress: "tB",
+        chatKey: "tb-b::tB",
+        text: "Independent B",
+        rawText: "Independent B",
+        cx,
+      });
+      await cx.flush();
+      view.chatActivity.syncAgentStatus("tb-b::tB", { status: "working", since: fakeNow, now: fakeNow });
+      view.chatActivity.syncAgentStatus("tb-b::tB", { status: "done", now: fakeNow + 10 });
+      view.mascotDockPresence = 0;
+      view.lastWorkingActivity = null;
+
+      // Resolve Agent A's in-flight send while viewing idle Agent B -> B remains untouched
+      const rowsBeforeResolve = view.visibleRows.length;
+      resolveSendA({ code: 0, stdout: "", stderr: "" });
+      await inFlightA;
+      await cx.flush();
+      assert.equal(view.visibleRows.length, rowsBeforeResolve);
+      assert.equal(view.mascotDockPresence, 0);
+      assert.equal(findById(view.render(cx), "agent-chat-working"), null);
+
+      // Same for rejected in-flight send on Agent A while viewing Agent B
+      setMultiWorld("tb-a");
+      view.render(cx);
+      await cx.flush();
+      sendGate = {
+        promise: new Promise((_resolve, reject) => {
+          rejectSendA = reject;
+        }),
+      };
+      const failingA = view.dispatchMessageToAgent({
+        agentAddress: "tA",
+        chatKey: "tb-a::tA",
+        text: "Will fail A",
+        rawText: "Will fail A",
+        cx,
+      });
+      setMultiWorld("tb-b");
+      view.render(cx);
+      await cx.flush();
+      const rowsBeforeReject = view.visibleRows.length;
+      sendGate = null;
+      rejectSendA(new Error("boom"));
+      await failingA;
+      await cx.flush();
+      assert.equal(view.visibleRows.length, rowsBeforeReject);
+      assert.equal(view.mascotDockPresence, 0);
+      assert.equal(view.chatActivity.isSending("tb-a::tA"), false);
+      assert.equal(findById(view.render(cx), "agent-chat-working"), null);
+
+      // 3. Pre-render timer switch race (onBreathTick & onPollTick before render())
+      setMultiWorld("tb-a");
+      agentA.status = "working";
+      agentA.since = fakeNow;
+      view.render(cx);
+      await cx.flush();
+      view.groupedItems = makeSeedItems("A");
+      view.rebuildVisibleRows();
+      fakeNow += 200;
+      view.onBreathTick(cx);
+      assert.ok(view.mascotDockPresence > 0);
+      assert.equal(view.wasAgentWorking, true);
+
+      // Switch world state to idle Agent B and tick timers BEFORE render()
+      setMultiWorld("tb-b");
+      agentB.status = "done";
+      fakeNow += 32;
+      view.onBreathTick(cx);
+      assert.equal(view.activeAgentKey, "tb-b::tB", "onBreathTick must switch activeAgentKey before evaluating mascot");
+      assert.equal(view.mascotDockPresence, 0, "no dock bleed on pre-render onBreathTick");
+      assert.equal(view.mascotCelebrateUntil, 0, "no celebration bleed on pre-render onBreathTick");
+      assert.equal(findById(view.render(cx), "agent-chat-working"), null);
+
+      // Repeat for onPollTick
+      setMultiWorld("tb-a");
+      view.render(cx);
+      await cx.flush();
+      setMultiWorld("tb-b");
+      view.onPollTick(cx);
+      assert.equal(view.activeAgentKey, "tb-b::tB", "onPollTick must switch activeAgentKey before evaluating status");
+      assert.equal(view.mascotDockPresence, 0);
+
+      // 4. Background completion: A finishes while viewing B -> returning to A within 12s shows no ghost banner
+      setMultiWorld("tb-a");
+      agentA.status = "done";
+      view.render(cx);
+      await cx.flush();
+      await view.dispatchMessageToAgent({
+        agentAddress: "tA",
+        chatKey: "tb-a::tA",
+        text: "Quick task",
+        rawText: "Quick task",
+        cx,
+      });
+      await cx.flush();
+      // A is observed working
+      agentA.status = "working";
+      agentA.since = fakeNow;
+      view.onPollTick(cx);
+      // User switches to B
+      setMultiWorld("tb-b");
+      view.render(cx);
+      await cx.flush();
+      // A finishes in background within 12s
+      agentA.status = "done";
+      fakeNow += 1000;
+      // User returns to A
+      setMultiWorld("tb-a");
+      treeA = view.render(cx);
+      await cx.flush();
+      assert.equal(view.chatActivity.getAwaitingReplyUntil("tb-a::tA"), 0, "stale awaitingReplyUntil must clear on return");
+      assert.equal(findById(treeA, "agent-chat-working"), null, "no ghost working strip after background completion");
+
+      view.close();
+    } finally {
+      Date.now = prevDateNow;
+      globalThis.window = prevWindow;
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

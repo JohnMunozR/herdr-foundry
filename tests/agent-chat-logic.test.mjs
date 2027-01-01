@@ -29,6 +29,7 @@ import {
   computeStableVisibleWindowStart,
   computeTableColumnLayout,
   computeTextShimmerColors,
+  createChatActivityStore,
   createChatDraftStore,
   createChatTranscriptCache,
   createMessageQueueStore,
@@ -3505,4 +3506,86 @@ test("canArmMascotEmptyReady enforces one-shot launch arming per empty session",
   assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", isSending: true }), false);
   assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-a::t1", hasPendingUserMessages: true }), false);
   assert.equal(canArmMascotEmptyReady({ activeAgentKey: "tb-b::t2", playedChatKey: "tb-a::t1" }), true);
+});
+
+test("createChatActivityStore isolates dispatch state, tracks observedWorking completion, and evicts safely", () => {
+  const store = createChatActivityStore({ maxChats: 3 });
+
+  // Idle defaults & non-mutating reads
+  assert.deepEqual(store.get("tb-a::t1"), {
+    sending: false,
+    awaitingReplyUntil: 0,
+    workingStartedAt: 0,
+    observedWorking: false,
+    queueFlushAwaitingWorkUntil: 0,
+  });
+  assert.equal(store.size(), 0);
+  store.syncAgentStatus("tb-a::t1", { status: "done", now: 1000 });
+  assert.equal(store.size(), 0);
+
+  // Per-chat send isolation
+  store.beginSend("tb-a::t1", { now: 10_000, awaitingMs: 12_000 });
+  assert.equal(store.isSending("tb-a::t1"), true);
+  assert.equal(store.isSending("tb-b::t2"), false);
+  assert.equal(store.isAddressSending("t1"), true);
+  assert.equal(store.isAddressSending("t2"), false);
+  assert.equal(store.getWorkingStartedAt("tb-a::t1"), 10_000);
+  assert.equal(store.getAwaitingReplyUntil("tb-a::t1"), 22_000);
+  assert.equal(store.isAwaitingReply("tb-a::t1", 15_000), true);
+  assert.equal(store.isAwaitingReply("tb-b::t2", 15_000), false);
+
+  // finishSend(succeeded: true) clears sending and extends awaitingReplyUntil
+  store.finishSend("tb-a::t1", { succeeded: true, isSlash: false, now: 11_000, awaitingMs: 12_000 });
+  assert.equal(store.isSending("tb-a::t1"), false);
+  assert.equal(store.isAddressSending("t1"), false);
+  assert.equal(store.getAwaitingReplyUntil("tb-a::t1"), 23_000);
+
+  // Before observedWorking: transient non-working keeps awaitingReplyUntil active until expiry
+  store.syncAgentStatus("tb-a::t1", { status: "done", now: 12_000 });
+  assert.equal(store.isAwaitingReply("tb-a::t1", 12_000), true);
+  assert.equal(store.getWorkingStartedAt("tb-a::t1"), 10_000);
+
+  // Once observed working and then done: immediately clears awaitingReplyUntil & workingStartedAt
+  store.setQueueFlushAwaitingWorkUntil("tb-a::t1", 20_000);
+  store.syncAgentStatus("tb-a::t1", { status: "working", since: 13_000, now: 13_500 });
+  assert.equal(store.get("tb-a::t1").observedWorking, true);
+  assert.equal(store.getQueueFlushAwaitingWorkUntil("tb-a::t1"), 0);
+  store.syncAgentStatus("tb-a::t1", { status: "done", now: 14_000 });
+  assert.equal(store.getAwaitingReplyUntil("tb-a::t1"), 0);
+  assert.equal(store.getWorkingStartedAt("tb-a::t1"), 0);
+  assert.equal(store.size(), 0);
+
+  // Without observedWorking: expiry clears awaitingReplyUntil & workingStartedAt
+  store.beginSend("tb-a::t1", { now: 10_000, awaitingMs: 5_000 });
+  store.finishSend("tb-a::t1", { succeeded: true, isSlash: false, now: 10_000, awaitingMs: 5_000 });
+  store.syncAgentStatus("tb-a::t1", { status: "done", now: 16_000 });
+  assert.equal(store.getAwaitingReplyUntil("tb-a::t1"), 0);
+  assert.equal(store.getWorkingStartedAt("tb-a::t1"), 0);
+  assert.equal(store.size(), 0);
+
+  // clearAwaitingReply clears awaitingReplyUntil only, keeping workingStartedAt while active
+  store.beginSend("tb-a::t1", { now: 10_000, awaitingMs: 12_000 });
+  store.finishSend("tb-a::t1", { succeeded: true, isSlash: false, now: 10_000, awaitingMs: 12_000 });
+  store.clearAwaitingReply("tb-a::t1");
+  assert.equal(store.getAwaitingReplyUntil("tb-a::t1"), 0);
+  assert.equal(store.getWorkingStartedAt("tb-a::t1"), 10_000);
+
+  // failSend clears and deletes the entry completely
+  store.failSend("tb-a::t1");
+  assert.equal(store.size(), 0);
+
+  // LRU eviction prefers non-sending entries over actively sending ones
+  store.beginSend("tb-s::s1", { now: 1_000, awaitingMs: 12_000 });
+  store.setAwaitingReplyUntil("tb-w::w1", 20_000);
+  store.setAwaitingReplyUntil("tb-w::w2", 20_000);
+  store.setAwaitingReplyUntil("tb-w::w3", 20_000);
+  assert.equal(store.size(), 3);
+  assert.equal(store.isSending("tb-s::s1"), true);
+  assert.equal(store.getAwaitingReplyUntil("tb-w::w1"), 0);
+
+  // delete and clearAll
+  store.delete("tb-w::w2");
+  assert.equal(store.size(), 2);
+  store.clearAll();
+  assert.equal(store.size(), 0);
 });
