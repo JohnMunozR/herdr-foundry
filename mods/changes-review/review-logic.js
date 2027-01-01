@@ -4144,3 +4144,86 @@ export function findMatchingOpenFileTabForReview(openFileTabs, spaceTabIds, file
   }
   return null;
 }
+
+/**
+ * Build a stable hover tracking key for a diff row within a file.
+ */
+export function buildDiffHoverRowKey(openKey, rowIndex) {
+  if (!Number.isInteger(rowIndex) || rowIndex < 0) return null;
+  return `${openKey || "none"}::${rowIndex}`;
+}
+
+/**
+ * Compute the next hovered diff row key while ignoring stale exit events from previously hovered rows.
+ */
+export function resolveNextHoveredDiffRowKey(currentKey, hovered, rowKey) {
+  const cur = typeof currentKey === "string" && currentKey ? currentKey : null;
+  if (typeof rowKey !== "string" || !rowKey) return cur;
+  if (hovered) return rowKey;
+  return cur === rowKey ? null : cur;
+}
+
+/**
+ * Determine whether the line-number gutter should display the comment icon button.
+ */
+export function shouldShowDiffCommentButton({ isCommentable = false, isFirstSeg = false, isHovered = false } = {}) {
+  return Boolean(isCommentable && isFirstSeg && isHovered);
+}
+
+/**
+ * Fixed height (px) for the inline review comment composer inside `#changes-diff-lines`:
+ * 1px top border + 8px py + 24px header + 6px gap + 78px textarea box + 6px gap + 24px footer + 8px py + 1px bottom border.
+ */
+export const REVIEW_INLINE_COMPOSER_HEIGHT = 156;
+
+/**
+ * Compute extra vertical height (px) appended underneath a diff code line for either
+ * the active inline comment composer or a static saved inline comment card.
+ */
+export function computeDiffRowExtraHeight({
+  hasActiveComposer = false,
+  savedCommentLineCount = 0,
+  composerHeight = REVIEW_INLINE_COMPOSER_HEIGHT,
+} = {}) {
+  if (hasActiveComposer) {
+    return Math.max(0, Math.round(Number(composerHeight) || REVIEW_INLINE_COMPOSER_HEIGHT));
+  }
+  const lineCount = Math.floor(Number(savedCommentLineCount) || 0);
+  if (lineCount > 0) {
+    return 13 + lineCount * 16;
+  }
+  return 0;
+}
+
+/**
+ * Resolve footer action button labels for the inline review comment composer.
+ */
+export function getInlineCommentActionLabels({ isExisting = false, isSending = false } = {}) {
+  return {
+    cancelLabel: "Cancel",
+    saveLabel: isExisting ? "Edit note" : "Add note",
+    sendNowLabel: isSending ? "Sending…" : "Send now",
+  };
+}
+
+/**
+ * Build a normalized review note payload from the active inline comment editor state.
+ */
+export function buildInlineCommentNote(activeComment, rawText) {
+  if (!activeComment || typeof activeComment !== "object") return null;
+  const text = String(rawText ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  if (!text) return null;
+  return {
+    fileKey: activeComment.fileKey || activeComment.file || "",
+    serviceId: activeComment.serviceId || "",
+    serviceName: activeComment.serviceName || "",
+    repoRoot: activeComment.repoRoot || "",
+    file: activeComment.file || activeComment.fileKey || "",
+    displayPath: activeComment.displayPath || activeComment.file || activeComment.fileKey || "",
+    baseRef: activeComment.baseRef || "",
+    line: activeComment.line,
+    side: normalizeCommentSide(activeComment.side),
+    text,
+    snippet: String(activeComment.snippet || "").trim(),
+  };
+}

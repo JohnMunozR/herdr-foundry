@@ -131,6 +131,13 @@ import {
   hasAgentActivityChanged,
   shouldRefreshReviewOnContextSwitch,
   shouldRefreshReviewOnShow,
+  buildDiffHoverRowKey,
+  resolveNextHoveredDiffRowKey,
+  shouldShowDiffCommentButton,
+  REVIEW_INLINE_COMPOSER_HEIGHT,
+  computeDiffRowExtraHeight,
+  getInlineCommentActionLabels,
+  buildInlineCommentNote,
 } from "../mods/changes-review/review-logic.js";
 import {
   statFileEntry as filesSearchStatFileEntry,
@@ -1740,7 +1747,7 @@ describe("changes-review review-logic", () => {
     const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..");
     const mainSource = readFileSync(join(repoRoot, "mods/changes-review/main.js"), "utf8");
 
-    const composerStart = mainSource.indexOf("renderCommentComposer(");
+    const composerStart = mainSource.indexOf("\n  renderCommentComposer(");
     const composerEnd = mainSource.indexOf("render(cx)", composerStart);
     assert.ok(composerStart > 0 && composerEnd > composerStart, "renderCommentComposer method must exist");
     const composerSrc = mainSource.slice(composerStart, composerEnd);
@@ -3895,5 +3902,96 @@ describe("changes-review review-logic", () => {
     assert.match(mainSrc, /restoreContextStateSnapshot\(/);
     assert.match(mainSrc, /shouldRefreshReviewOnContextSwitch\(/);
     assert.match(mainSrc, /shouldRefreshReviewOnShow\(/);
+  });
+
+  test("diff hover gutter helpers track row hover safely and ignore stale exits", () => {
+    // buildDiffHoverRowKey
+    assert.equal(buildDiffHoverRowKey("svc::a.js", 0), "svc::a.js::0");
+    assert.equal(buildDiffHoverRowKey("svc::a.js", 12), "svc::a.js::12");
+    assert.equal(buildDiffHoverRowKey("", 3), "none::3");
+    assert.equal(buildDiffHoverRowKey("svc::a.js", -1), null);
+    assert.equal(buildDiffHoverRowKey("svc::a.js", 1.5), null);
+    assert.equal(buildDiffHoverRowKey("svc::a.js", null), null);
+
+    // resolveNextHoveredDiffRowKey
+    const kA = buildDiffHoverRowKey("svc::a.js", 1);
+    const kB = buildDiffHoverRowKey("svc::a.js", 2);
+    assert.equal(resolveNextHoveredDiffRowKey(null, true, kA), kA);
+    assert.equal(resolveNextHoveredDiffRowKey(kA, true, kB), kB);
+    // Stale exit from row A after entering row B must NOT clear row B
+    assert.equal(resolveNextHoveredDiffRowKey(kB, false, kA), kB);
+    assert.equal(resolveNextHoveredDiffRowKey(kB, false, kB), null);
+    assert.equal(resolveNextHoveredDiffRowKey(kB, true, ""), kB);
+    assert.equal(resolveNextHoveredDiffRowKey("", false, kA), null);
+
+    // shouldShowDiffCommentButton
+    assert.equal(shouldShowDiffCommentButton({ isCommentable: true, isFirstSeg: true, isHovered: true }), true);
+    assert.equal(shouldShowDiffCommentButton({ isCommentable: true, isFirstSeg: false, isHovered: true }), false);
+    assert.equal(shouldShowDiffCommentButton({ isCommentable: false, isFirstSeg: true, isHovered: true }), false);
+    assert.equal(shouldShowDiffCommentButton({ isCommentable: true, isFirstSeg: true, isHovered: false }), false);
+    assert.equal(shouldShowDiffCommentButton(), false);
+  });
+
+  test("computeDiffRowExtraHeight sizes inline composer and saved comment cards deterministically", () => {
+    assert.equal(REVIEW_INLINE_COMPOSER_HEIGHT, 156);
+    assert.equal(computeDiffRowExtraHeight({ hasActiveComposer: true }), 156);
+    assert.equal(computeDiffRowExtraHeight({ hasActiveComposer: true, savedCommentLineCount: 4 }), 156);
+    assert.equal(computeDiffRowExtraHeight({ hasActiveComposer: false, savedCommentLineCount: 1 }), 29);
+    assert.equal(computeDiffRowExtraHeight({ hasActiveComposer: false, savedCommentLineCount: 3 }), 61);
+    assert.equal(computeDiffRowExtraHeight({ hasActiveComposer: false, savedCommentLineCount: 0 }), 0);
+    assert.equal(computeDiffRowExtraHeight(), 0);
+  });
+
+  test("inline comment action labels and note builder normalize drafts cleanly", () => {
+    assert.deepEqual(getInlineCommentActionLabels({ isExisting: false, isSending: false }), {
+      cancelLabel: "Cancel",
+      saveLabel: "Add note",
+      sendNowLabel: "Send now",
+    });
+    assert.deepEqual(getInlineCommentActionLabels({ isExisting: true, isSending: false }), {
+      cancelLabel: "Cancel",
+      saveLabel: "Edit note",
+      sendNowLabel: "Send now",
+    });
+    assert.deepEqual(getInlineCommentActionLabels({ isExisting: true, isSending: true }), {
+      cancelLabel: "Cancel",
+      saveLabel: "Edit note",
+      sendNowLabel: "Sending…",
+    });
+
+    assert.equal(buildInlineCommentNote(null, "hi"), null);
+    assert.equal(buildInlineCommentNote({ fileKey: "svc::a.js", line: 10 }, "   \r\n  "), null);
+
+    const note = buildInlineCommentNote(
+      {
+        fileKey: "svc::src/a.js",
+        serviceId: "svc",
+        serviceName: "api",
+        repoRoot: "/repo/api",
+        file: "src/a.js",
+        displayPath: "src/a.js",
+        baseRef: "origin/main",
+        line: 14,
+        side: "old",
+        snippet: "  const oldVal = 1;\n",
+      },
+      "  line 1\r\nline 2  ",
+    );
+    assert.deepEqual(note, {
+      fileKey: "svc::src/a.js",
+      serviceId: "svc",
+      serviceName: "api",
+      repoRoot: "/repo/api",
+      file: "src/a.js",
+      displayPath: "src/a.js",
+      baseRef: "origin/main",
+      line: 14,
+      side: "old",
+      text: "line 1\nline 2",
+      snippet: "const oldVal = 1;",
+    });
+    const formatted = formatReviewAgentMessage([note], { workspaceRoot: "/repo" });
+    assert.match(formatted, /`src\/a\.js:14` \(removed line\):/);
+    assert.match(formatted, /  line 1\n  line 2/);
   });
 });

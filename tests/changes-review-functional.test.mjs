@@ -158,6 +158,7 @@ moduleApi.registerHooks({
                 if (prop === "when") return (cond, fn) => { if (cond && typeof fn === "function") fn(proxy); return proxy; };
                 if (prop === "when_some") return (val, fn) => { if (val != null && typeof fn === "function") fn(proxy, val); return proxy; };
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
+                if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
                 if (prop === "on_size_change") return (fn) => { target._handlers.size_change = fn; return proxy; };
                 if (prop === "on_key_down") return (fn) => { target._handlers.key_down = fn; return proxy; };
                 if (prop === "on_mouse_down") return (_btn, fn) => { target._handlers.mouse_down = fn; return proxy; };
@@ -1253,6 +1254,444 @@ describe("ChangesReview end-to-end functional flows", () => {
       await waitForRefreshIdle(view, cx, { minGen: genBeforeDirtySwitch + 1 });
       assert.deepEqual(view.files.map((f) => f.path).sort(), ["b-edit.js", "b-second.js"]);
     } finally {
+      view?.close?.();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("opens review comment composer only from hover gutter message-icon button or saved comment card, never from clicking code lines", async () => {
+    const findNodeById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const c of node._children || []) {
+        const hit = findNodeById(c, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectByIdPrefix = (node, prefix, out = []) => {
+      if (!node || typeof node !== "object") return out;
+      if (typeof node._id === "string" && node._id.startsWith(prefix)) out.push(node);
+      for (const c of node._children || []) collectByIdPrefix(c, prefix, out);
+      return out;
+    };
+    const findSvgArg = (node, targetArg) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._kind === "svg" && node._arg === targetArg) return node;
+      for (const c of node._children || []) {
+        const hit = findSvgArg(c, targetArg);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const prevProps = mockState.props;
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-cr-hover-btn-"));
+    let view = null;
+    try {
+      const homeDir = path.join(tmpRoot, "home");
+      const appHomeDir = path.join(tmpRoot, "app-home");
+      await fs.mkdir(homeDir, { recursive: true });
+      await fs.mkdir(appHomeDir, { recursive: true });
+
+      const tabId = uniqueTabId("tb-hover-btn");
+      const fileKey = "svc::src/example.js";
+      resetHarness({
+        homeDir,
+        appHomeDir,
+        spaceFolder: tmpRoot,
+        paneCwd: tmpRoot,
+        spaceId: "sp-1",
+        tabId,
+      });
+      mockState.props = { role: "viewer", spaceId: "sp-1", sourceTabId: tabId };
+      mockState.sharedData["changes-review.activeDiff"] = {
+        "sp-1": {
+          spaceId: "sp-1",
+          sourceTabId: tabId,
+          workspaceRoot: tmpRoot,
+          on: null,
+          openFileKey: fileKey,
+          openFile: {
+            key: fileKey,
+            serviceId: "svc",
+            serviceName: "svc",
+            repoRoot: tmpRoot,
+            path: "src/example.js",
+            displayPath: "src/example.js",
+            status: "M",
+            add: 2,
+            del: 1,
+            baseRef: "origin/main",
+          },
+          files: [],
+          services: [],
+          requestSeq: 1,
+          ts: Date.now(),
+        },
+      };
+
+      const cx = createFakeCx();
+      view = new ChangesReview();
+      view.init(mockState.props, cx);
+      view.open = fileKey;
+      view.viewerWidth = 360;
+      view.diffViewportWidth = 360;
+      view.diffViewportHeight = 400;
+      const longAddedLine = "+const veryLongIdentifier = someFunction(argumentOne, argumentTwo, argumentThree, argumentFour);";
+      view.setLines([
+        "@@ -1,3 +1,4 @@",
+        " const unchanged = 1;",
+        "-const removed = oldVal();",
+        longAddedLine,
+        " const tail = 2;",
+      ], "src/example.js");
+      view.viewerLoadedKey = "1|svc::src/example.js|||0";
+
+      // 1. Initially (no hover): no comment buttons, code rows have NO click handler
+      const tree0 = view.render(cx);
+      assert.equal(collectByIdPrefix(tree0, "diff-comment-btn-").length, 0);
+      const delRow0 = findNodeById(tree0, `diff-row-${fileKey}-2`);
+      const addRow0 = findNodeById(tree0, `diff-row-${fileKey}-3`);
+      const hunkRow0 = findNodeById(tree0, `diff-row-${fileKey}-0`);
+      assert.ok(delRow0 && addRow0 && hunkRow0);
+      assert.equal(delRow0._handlers.click, undefined, "deleted code row must not open comment composer on click");
+      assert.equal(addRow0._handlers.click, undefined, "added code row must not open comment composer on click");
+      assert.equal(view.activeComment, null);
+
+      // Hunk header row keeps hover-free behavior (no comment button on hover)
+      assert.equal(hunkRow0._handlers.hover, undefined);
+
+      // 2. Hovering deleted line (row 2) replaces its line number with comment icon button
+      delRow0._handlers.hover(true, cx);
+      const treeHoverDel = view.render(cx);
+      const delBtns = collectByIdPrefix(treeHoverDel, "diff-comment-btn-");
+      assert.equal(delBtns.length, 1);
+      assert.equal(delBtns[0]._id, `diff-comment-btn-${fileKey}-2`);
+      assert.equal(delBtns[0]._tooltip, "Add comment on line 2");
+      assert.ok(findSvgArg(delBtns[0], "mods/changes-review/icons/comment.svg"));
+
+      // Clicking the message-icon button opens the inline composer inside row 2 (not duplicated at bottom)
+      const layoutBeforeComposer = view.computeDiffRowLayout(new Map(), view.getReviewWrapCols(), fileKey);
+      const row2HeightBefore = layoutBeforeComposer.heights[2];
+      const row3OffsetBefore = layoutBeforeComposer.offsets[3];
+      delBtns[0]._handlers.click({}, cx);
+      assert.equal(view.activeComment?.line, 2);
+      assert.equal(view.activeComment?.side, "old");
+      assert.equal(view.commentInput.is_focused(), true);
+      const layoutWithComposer = view.computeDiffRowLayout(new Map(), view.getReviewWrapCols(), fileKey);
+      assert.equal(layoutWithComposer.heights[2], row2HeightBefore + 156);
+      assert.equal(layoutWithComposer.offsets[3], row3OffsetBefore + 156);
+      const treeWithComposer = view.render(cx);
+      const allComposers = collectByIdPrefix(treeWithComposer, "review-comment-composer");
+      assert.equal(allComposers.length, 1, "must render exactly one inline composer (no bottom duplicate)");
+      const row2WithComposer = findNodeById(treeWithComposer, `diff-row-${fileKey}-2`);
+      assert.ok(row2WithComposer);
+      assert.ok(findNodeById(row2WithComposer, `diff-code-row-${fileKey}-2`));
+      assert.ok(findNodeById(row2WithComposer, "review-comment-composer"));
+
+      // Close composer before testing wrapped row & stale hover exit
+      view.cancelActiveComment(cx);
+
+      // 3. Hovering a wrapped added line (row 3) renders ONLY ONE comment button (first segment)
+      addRow0._handlers.hover(true, cx);
+      // Stale hover-exit from row 2 must NOT clear row 3
+      delRow0._handlers.hover(false, cx);
+      const treeHoverAdd = view.render(cx);
+      const addBtns = collectByIdPrefix(treeHoverAdd, "diff-comment-btn-");
+      assert.equal(addBtns.length, 1);
+      assert.equal(addBtns[0]._id, `diff-comment-btn-${fileKey}-3`);
+      assert.equal(addBtns[0]._tooltip, "Add comment on line 2");
+      addBtns[0]._handlers.click({}, cx);
+      assert.equal(view.activeComment?.line, 2);
+      assert.equal(view.activeComment?.side, "new");
+
+      // 4. Scrolling clears hover state and restores the line number
+      view.cancelActiveComment(cx);
+      view.diffScrollPx = 0;
+      const layout = view.computeDiffRowLayout(new Map(), view.getReviewWrapCols(), fileKey);
+      view.scrollDiffByPx(20, { ...layout, totalHeight: 1200 }, cx);
+      assert.equal(view.hoveredDiffRowKey, null);
+      assert.equal(collectByIdPrefix(view.render(cx), "diff-comment-btn-").length, 0);
+
+      // 5. Viewport exit on #changes-diff-wrap clears hover state
+      view.diffScrollPx = 0;
+      const treeReset = view.render(cx);
+      findNodeById(treeReset, `diff-row-${fileKey}-1`)._handlers.hover(true, cx);
+      assert.ok(view.hoveredDiffRowKey);
+      findNodeById(view.render(cx), "changes-diff-wrap")._handlers.hover(false, cx);
+      assert.equal(view.hoveredDiffRowKey, null);
+
+      // 6. Existing saved comment: code row still has no click handler; gutter button & saved card replace card inline with composer
+      const notesKey = `${"sp-1"}::${tabId}`;
+      mockState.sharedData["goddard.reviewNotes"] = {
+        [notesKey]: [{
+          fileKey,
+          serviceId: "svc",
+          serviceName: "svc",
+          repoRoot: tmpRoot,
+          file: "src/example.js",
+          displayPath: "src/example.js",
+          line: 2,
+          side: "new",
+          baseRef: "origin/main",
+          text: "Existing review note",
+          snippet: longAddedLine.slice(1),
+        }],
+      };
+      const treeWithSaved = view.render(cx);
+      const codeRowWithSaved = findNodeById(treeWithSaved, `diff-code-row-${fileKey}-3`);
+      const outerWrapperWithSaved = findNodeById(treeWithSaved, `diff-row-${fileKey}-3`);
+      const savedCard = findNodeById(treeWithSaved, `diff-saved-comment-${fileKey}-3`);
+      assert.ok(codeRowWithSaved && outerWrapperWithSaved && savedCard);
+      assert.equal(codeRowWithSaved._handlers.click, undefined, "code row with saved comment must not trigger edit on click");
+      assert.equal(outerWrapperWithSaved._handlers.click, undefined, "outer wrapper with saved comment must not trigger edit on click");
+
+      // Hover reveals edit button in gutter; clicking replaces saved card inline inside row 3
+      codeRowWithSaved._handlers.hover(true, cx);
+      const editBtn = findNodeById(view.render(cx), `diff-comment-btn-${fileKey}-3`);
+      assert.ok(editBtn);
+      assert.equal(editBtn._tooltip, "Edit comment on line 2");
+      editBtn._handlers.click({}, cx);
+      assert.equal(view.activeComment?.line, 2);
+      assert.equal(view.activeComment?.side, "new");
+      assert.equal(view.commentText, "Existing review note");
+      const treeEditingSaved = view.render(cx);
+      const row3Editing = findNodeById(treeEditingSaved, `diff-row-${fileKey}-3`);
+      assert.ok(findNodeById(row3Editing, "review-comment-composer"));
+      assert.equal(findNodeById(row3Editing, `diff-saved-comment-${fileKey}-3`), null, "static saved card must be replaced while editing");
+      assert.equal(collectByIdPrefix(treeEditingSaved, "review-comment-composer").length, 1);
+
+      // Cancelling restores the static saved comment card
+      view.cancelActiveComment(cx);
+      const treeRestored = view.render(cx);
+      assert.ok(findNodeById(treeRestored, `diff-saved-comment-${fileKey}-3`));
+      assert.equal(collectByIdPrefix(treeRestored, "review-comment-composer").length, 0);
+
+      // Clicking the saved comment card also opens the inline editor pre-filled
+      savedCard._handlers.click({}, cx);
+      assert.equal(view.activeComment?.line, 2);
+      assert.equal(view.activeComment?.side, "new");
+      assert.equal(view.commentText, "Existing review note");
+
+      // 7. Short viewport auto-scrolls so the row + inline composer fit in view
+      view.cancelActiveComment(cx);
+      view.diffViewportHeight = 180;
+      view.diffScrollPx = 0;
+      const tailRow = findNodeById(view.render(cx), `diff-row-${fileKey}-4`);
+      tailRow._handlers.hover(true, cx);
+      findNodeById(view.render(cx), `diff-comment-btn-${fileKey}-4`)._handlers.click({}, cx);
+      const shortLayout = view.computeDiffRowLayout(view.buildCommentMapForFile(fileKey), view.getReviewWrapCols(), fileKey);
+      assert.ok(view.diffScrollPx > 0, "short viewport must scroll down to reveal inline composer");
+      assert.ok(shortLayout.offsets[4] + shortLayout.heights[4] <= view.diffScrollPx + view.diffViewportHeight);
+
+      // 8. Orphaned-line fallback: activeComment missing from this.rows renders composer at viewer bottom
+      view.cancelActiveComment(cx);
+      view.activeComment = {
+        fileKey,
+        serviceId: "svc",
+        serviceName: "svc",
+        repoRoot: tmpRoot,
+        file: "src/example.js",
+        displayPath: "src/example.js",
+        line: 999,
+        side: "new",
+        baseRef: "origin/main",
+        snippet: "orphaned line",
+      };
+      const treeFallback = view.render(cx);
+      const diffLinesNode = findNodeById(treeFallback, "changes-diff-lines");
+      assert.equal(findNodeById(diffLinesNode, "review-comment-composer"), null, "orphaned comment must not mount inside diff rows");
+      assert.ok(findNodeById(treeFallback, "review-comment-composer"), "orphaned comment must render via bottom fallback");
+    } finally {
+      mockState.props = prevProps;
+      view?.close?.();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("labels inline save button as Add note / Edit note and dispatches Send now directly without touching reviewNotes", async () => {
+    const findNodeById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const c of node._children || []) {
+        const hit = findNodeById(c, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const findSvgArg = (node, targetArg) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._kind === "svg" && node._arg === targetArg) return node;
+      for (const c of node._children || []) {
+        const hit = findSvgArg(c, targetArg);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const prevProps = mockState.props;
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-cr-send-now-"));
+    let view = null;
+    try {
+      const homeDir = path.join(tmpRoot, "home");
+      const appHomeDir = path.join(tmpRoot, "app-home");
+      await fs.mkdir(homeDir, { recursive: true });
+      await fs.mkdir(appHomeDir, { recursive: true });
+
+      const tabId = uniqueTabId("tb-send-now");
+      const fileKey = "svc::src/example.js";
+      const notesKey = `sp-1::${tabId}`;
+      const existingQueuedNote = {
+        fileKey,
+        serviceId: "svc",
+        serviceName: "svc",
+        repoRoot: tmpRoot,
+        file: "src/example.js",
+        displayPath: "src/example.js",
+        line: 3,
+        side: "new",
+        baseRef: "origin/main",
+        text: "Queued note stays intact",
+        snippet: "const keep = true;",
+      };
+
+      resetHarness({
+        homeDir,
+        appHomeDir,
+        spaceFolder: tmpRoot,
+        paneCwd: tmpRoot,
+        spaceId: "sp-1",
+        tabId,
+        termAddr: "t1",
+      });
+      mockState.props = { role: "viewer", spaceId: "sp-1", sourceTabId: tabId };
+      mockState.sharedData["changes-review.activeDiff"] = {
+        "sp-1": {
+          spaceId: "sp-1",
+          sourceTabId: tabId,
+          workspaceRoot: tmpRoot,
+          on: null,
+          openFileKey: fileKey,
+          openFile: {
+            key: fileKey,
+            serviceId: "svc",
+            serviceName: "svc",
+            repoRoot: tmpRoot,
+            path: "src/example.js",
+            displayPath: "src/example.js",
+            status: "M",
+            add: 2,
+            del: 1,
+            baseRef: "origin/main",
+          },
+          files: [],
+          services: [],
+          requestSeq: 1,
+          ts: Date.now(),
+        },
+      };
+      mockState.sharedData["goddard.reviewNotes"] = {
+        [notesKey]: [existingQueuedNote],
+      };
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "send") {
+          return { code: 0, stdout: JSON.stringify({ started: true }), stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+
+      const cx = createFakeCx();
+      view = new ChangesReview();
+      view.init(mockState.props, cx);
+      view.open = fileKey;
+      view.viewerWidth = 800;
+      view.diffViewportWidth = 800;
+      view.diffViewportHeight = 400;
+      view.setLines([
+        "@@ -1,3 +1,3 @@",
+        " const a = 1;",
+        "+const b = 2;",
+        " const keep = true;",
+      ], "src/example.js");
+      view.viewerLoadedKey = "1|svc::src/example.js|||0";
+
+      // 1. New line shows "Add note" + "Send now" (disabled when empty)
+      view.startComment(fileKey, 2, "new", "const b = 2;", cx, 2);
+      const treeEmpty = view.render(cx);
+      const saveEmpty = findNodeById(treeEmpty, "inline-save-btn");
+      const sendEmpty = findNodeById(treeEmpty, "inline-send-now-btn");
+      assert.ok(saveEmpty && sendEmpty);
+      assert.ok(collectTreeText(saveEmpty).includes("Add note"));
+      assert.ok(collectTreeText(sendEmpty).includes("Send now"));
+      assert.ok(findSvgArg(sendEmpty, "mods/changes-review/icons/send.svg"));
+      assert.equal(saveEmpty._handlers.click, undefined);
+      assert.equal(sendEmpty._handlers.click, undefined);
+
+      // 2. Existing comment line shows "Edit note" + "Send now"
+      view.cancelActiveComment(cx);
+      view.startComment(fileKey, 3, "new", "const keep = true;", cx, 3);
+      const treeEdit = view.render(cx);
+      assert.ok(collectTreeText(findNodeById(treeEdit, "inline-save-btn")).includes("Edit note"));
+      assert.ok(collectTreeText(findNodeById(treeEdit, "inline-send-now-btn")).includes("Send now"));
+
+      // 3. Send now on a new comment dispatches hc send directly and leaves goddard.reviewNotes untouched
+      view.cancelActiveComment(cx);
+      view.startComment(fileKey, 2, "new", "const b = 2;", cx, 2);
+      view.commentInput.set_value("Please extract this constant");
+      const sendNowBtn = findNodeById(view.render(cx), "inline-send-now-btn");
+      assert.equal(typeof sendNowBtn._handlers.click, "function");
+      sendNowBtn._handlers.click({}, cx);
+      await cx.flush({ maxAfterMs: 100 });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const sendCalls = mockState.hcCalls.filter((args) => args[0] === "send");
+      assert.equal(sendCalls.length, 1);
+      assert.equal(sendCalls[0][1], "--json");
+      assert.equal(sendCalls[0][2], "t1");
+      assert.match(sendCalls[0][3], /src\/example\.js:2/);
+      assert.match(sendCalls[0][3], /Please extract this constant/);
+      assert.equal(view.activeComment, null, "composer must close after successful Send now");
+      assert.deepEqual(mockState.sharedData["goddard.reviewNotes"][notesKey], [existingQueuedNote]);
+      assert.ok(mockState.notifyCalls.some((n) => n.level === "success" && /Review comment sent/i.test(n.title)));
+
+      // 4. Send now when no active agent exists keeps draft intact and notifies error
+      mockState.agents = [];
+      mockState.terminals = [];
+      mockState.panes = [];
+      mockState.hcCalls = [];
+      mockState.notifyCalls = [];
+      view.startComment(fileKey, 2, "new", "const b = 2;", cx, 2);
+      view.commentInput.set_value("Keep this draft");
+      findNodeById(view.render(cx), "inline-send-now-btn")._handlers.click({}, cx);
+      assert.equal(mockState.hcCalls.filter((a) => a[0] === "send").length, 0);
+      assert.equal(view.activeComment?.line, 2);
+      assert.equal(view.commentText, "Keep this draft");
+      assert.match(String(view.viewerNote || ""), /No active agent/);
+      assert.ok(mockState.notifyCalls.some((n) => n.level === "error"));
+
+      // 5. Send now when hc send fails keeps draft intact, notifies error, and leaves reviewNotes untouched
+      mockState.agents = [{ address: "t1", app: "claude", status: "idle", turn: 1, tab: tabId }];
+      mockState.terminals = [{ address: "t1", cwd: tmpRoot, status: "idle", turn: 1 }];
+      mockState.panes = [{ pane: "p1", tab: tabId, terminal: "t1", cwd: tmpRoot, labels: {} }];
+      mockState.hcCalls = [];
+      mockState.notifyCalls = [];
+      mockState.hcImpl = async (args) => {
+        if (args[0] === "send") {
+          return { code: 1, stdout: "", stderr: JSON.stringify({ error: { kind: "blocked", message: "blocked" } }) };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      findNodeById(view.render(cx), "inline-send-now-btn")._handlers.click({}, cx);
+      await cx.flush({ maxAfterMs: 100 });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(view.activeComment?.line, 2);
+      assert.equal(view.commentText, "Keep this draft");
+      assert.match(String(view.viewerNote || ""), /Failed to send comment/);
+      assert.deepEqual(mockState.sharedData["goddard.reviewNotes"][notesKey], [existingQueuedNote]);
+      assert.ok(mockState.notifyCalls.some((n) => n.level === "error"));
+    } finally {
+      mockState.props = prevProps;
       view?.close?.();
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }

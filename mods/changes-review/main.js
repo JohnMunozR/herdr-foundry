@@ -129,6 +129,13 @@ import {
   buildReviewNavNotice,
   computeReviewNavAnchorRect,
   findMatchingOpenFileTabForReview,
+  buildDiffHoverRowKey,
+  resolveNextHoveredDiffRowKey,
+  shouldShowDiffCommentButton,
+  REVIEW_INLINE_COMPOSER_HEIGHT,
+  computeDiffRowExtraHeight,
+  getInlineCommentActionLabels,
+  buildInlineCommentNote,
 } from "./review-logic.js";
 import {
   NAV_HIGHLIGHT_DURATION_MS,
@@ -160,7 +167,6 @@ import { createModLogger, renderErrorFallbackCard } from "./diagnostics.js";
 const reviewWrapCache = new WeakMap();
 const REVIEW_ROW_HEIGHT = 20;
 const REVIEW_HUNK_ROW_HEIGHT = 26;
-const REVIEW_COMPOSER_EST_HEIGHT = 156;
 const AGENT_JSONL_TAIL_BYTES = 393_216;
 const AGENT_JSONL_HEAD_BYTES = DEFAULT_JSONL_HEAD_BYTES;
 const SUBAGENT_JSONL_TAIL_BYTES = 131_072;
@@ -959,6 +965,7 @@ export default class ChangesReview extends View {
     this.activeComment = null; // { fileKey, serviceId, serviceName, repoRoot, file, displayPath, line, side, baseRef, snippet }
     this.commentText = "";
     this.sendingReview = false;
+    this.sendingInlineComment = false;
     this.busy = false;
     this.pendingRefresh = false;
     this.pendingRefreshForce = false;
@@ -973,6 +980,7 @@ export default class ChangesReview extends View {
     this.viewerExpandingGapId = null;
     this.reviewCtrlHeld = false;
     this.reviewHoveredTokenKey = null;
+    this.hoveredDiffRowKey = null;
     this.reviewNavDisambig = null;
     this.reviewNavNotice = null;
     this.reviewNavLoading = null;
@@ -1154,9 +1162,11 @@ export default class ChangesReview extends View {
     this.reviewNavDropdownScroll = null;
     this.reviewCtrlHeld = false;
     this.reviewHoveredTokenKey = null;
+    this.hoveredDiffRowKey = null;
     this.reviewNavDisambig = null;
     this.reviewNavNotice = null;
     this.reviewNavLoading = null;
+    this.sendingInlineComment = false;
     this.reviewHighlightRowIndex = null;
     this.reviewHighlightLine = null;
     this.reviewHighlightCol = null;
@@ -1603,7 +1613,6 @@ export default class ChangesReview extends View {
       cx?.notify();
       return;
     }
-    const hadComposer = Boolean(this.activeComment && this.activeComment.fileKey === fileKey);
     const ctx = this.getSessionContext();
     const diff = this.isViewerMode() ? readActiveDiff(ctx.spaceId) : null;
     const file =
@@ -1617,8 +1626,7 @@ export default class ChangesReview extends View {
       const commentMap = this.buildCommentMapForFile(fileKey, ctx);
       const layout = this.computeDiffRowLayout(commentMap, this.getReviewWrapCols(), fileKey);
       const baseVpH = this.getDiffViewportHeight();
-      const targetVpH = hadComposer ? baseVpH : Math.max(80, baseVpH - REVIEW_COMPOSER_EST_HEIGHT);
-      this.diffScrollPx = computeDiffScrollOffsetForRow(layout, rowIndex, targetVpH, "nearest", this.diffScrollPx);
+      this.diffScrollPx = computeDiffScrollOffsetForRow(layout, rowIndex, baseVpH, "nearest", this.diffScrollPx);
     }
     cx.notify();
   }
@@ -1627,9 +1635,7 @@ export default class ChangesReview extends View {
     if (!this.activeComment) return;
     const ctx = this.getSessionContext();
     const curReviews = this.getSessionReviews(ctx);
-    const raw = (this.commentInput.value() ?? "").replace(/\r\n/g, "\n");
-    const text = raw.trim();
-    const { fileKey, serviceId, serviceName, repoRoot, file, displayPath, baseRef, line, side, snippet } = this.activeComment;
+    const { fileKey, line, side } = this.activeComment;
     const normSide = normalizeCommentSide(side);
     const matchesTarget = (r) =>
       r &&
@@ -1637,22 +1643,10 @@ export default class ChangesReview extends View {
       r.line === line &&
       normalizeCommentSide(r.side) === normSide;
 
+    const item = buildInlineCommentNote(this.activeComment, this.commentInput.value());
     let nextReviews;
-    if (text) {
+    if (item) {
       const idx = curReviews.findIndex(matchesTarget);
-      const item = {
-        fileKey,
-        serviceId,
-        serviceName,
-        repoRoot,
-        file,
-        displayPath,
-        baseRef: baseRef || "",
-        line,
-        side: normSide,
-        text,
-        snippet,
-      };
       if (idx >= 0) {
         nextReviews = curReviews.map((r, i) => (i === idx ? item : r));
       } else {
@@ -1665,6 +1659,7 @@ export default class ChangesReview extends View {
     this.cancelFocusCommentTask();
     this.activeComment = null;
     this.commentText = "";
+    this.viewerNote = null;
     this.commentInput.set_value("");
     cx.notify();
   }
@@ -1673,6 +1668,7 @@ export default class ChangesReview extends View {
     this.cancelFocusCommentTask();
     this.activeComment = null;
     this.commentText = "";
+    this.viewerNote = null;
     this.commentInput.set_value("");
     cx.notify();
   }
@@ -1821,31 +1817,13 @@ export default class ChangesReview extends View {
     return allAgents.find((a) => !isRunner(a.address, null)) || allAgents[0] || null;
   }
 
-  sendReview(cx) {
-    const ctx = this.getSessionContext();
-    const sessionReviews = this.getSessionReviews(ctx);
-    if (this.sendingReview || sessionReviews.length === 0) return;
-    const agent = this.findActiveAgent();
-    if (!agent) {
-      this.panelNote = "No active agent found to send review notes to.";
-      cx?.notify();
-      return;
-    }
-
-    const message = formatReviewAgentMessage(sessionReviews, {
-      workspaceRoot: ctx.workspaceRoot,
-      fallbackRoot: this.root,
-    });
-    const reviewCount = sessionReviews.length;
-
-    this.sendingReview = true;
-    this.panelNote = null;
+  dispatchMessageToAgent(agent, message, { reviewCount = 1, mode = "batch", onSuccess, onError, onFinally } = {}, cx) {
     this.logger?.action("review.sendStarted", {
       agentAddress: agent.address,
       reviewCount,
+      mode,
       messageLength: message.length,
     }, cx);
-    cx?.notify();
 
     const runSend = async (asyncCx) => {
       try {
@@ -1899,6 +1877,7 @@ export default class ChangesReview extends View {
             this.logger?.action("review.sendSubmitNudge", {
               agentAddress: agent.address,
               attempt: nudges,
+              mode,
               reason: decision.reason,
               submitKey: decision.submitKey,
             }, asyncCx);
@@ -1910,22 +1889,26 @@ export default class ChangesReview extends View {
         this.logger?.action("review.sendSuccess", {
           agentAddress: agent.address,
           reviewCount,
+          mode,
           started: sendResult?.started ?? null,
           nudges,
         }, asyncCx);
-        notify({ title: "Review notes sent to agent", level: "success" });
-        this.clearComments(asyncCx);
+        if (typeof onSuccess === "function") {
+          onSuccess(asyncCx, { sendResult, nudges });
+        }
       } catch (e) {
         if (this._viewerClosed) return;
         this.logger?.error("review.sendFailed", e, {
           agentAddress: agent.address,
           reviewCount,
+          mode,
         }, asyncCx);
-        this.panelNote = `Failed to send review: ${e?.message || e}`;
+        if (typeof onError === "function") {
+          onError(e, asyncCx);
+        }
       } finally {
-        if (!this._viewerClosed) {
-          this.sendingReview = false;
-          try { asyncCx?.notify(); } catch {}
+        if (!this._viewerClosed && typeof onFinally === "function") {
+          onFinally(asyncCx);
         }
       }
     };
@@ -1935,6 +1918,113 @@ export default class ChangesReview extends View {
     } else {
       runSend(cx);
     }
+  }
+
+  sendReview(cx) {
+    const ctx = this.getSessionContext();
+    const sessionReviews = this.getSessionReviews(ctx);
+    if (this.sendingReview || sessionReviews.length === 0) return;
+    const agent = this.findActiveAgent();
+    if (!agent) {
+      this.panelNote = "No active agent found to send review notes to.";
+      cx?.notify();
+      return;
+    }
+
+    const message = formatReviewAgentMessage(sessionReviews, {
+      workspaceRoot: ctx.workspaceRoot,
+      fallbackRoot: this.root,
+    });
+
+    this.sendingReview = true;
+    this.panelNote = null;
+    cx?.notify();
+
+    this.dispatchMessageToAgent(
+      agent,
+      message,
+      {
+        reviewCount: sessionReviews.length,
+        mode: "batch",
+        onSuccess: (asyncCx) => {
+          notify({ title: "Review notes sent to agent", level: "success" });
+          this.clearComments(asyncCx);
+        },
+        onError: (e) => {
+          this.panelNote = `Failed to send review: ${e?.message || e}`;
+        },
+        onFinally: (asyncCx) => {
+          this.sendingReview = false;
+          try { asyncCx?.notify(); } catch {}
+        },
+      },
+      cx,
+    );
+  }
+
+  sendActiveCommentNow(cx) {
+    if (!this.activeComment || this.sendingInlineComment || this.sendingReview) return;
+    const note = buildInlineCommentNote(this.activeComment, this.commentInput.value());
+    if (!note) return;
+    const agent = this.findActiveAgent();
+    if (!agent) {
+      const msg = "No active agent found to send review comment to.";
+      this.viewerNote = msg;
+      notify({
+        title: "No active agent found",
+        body: "Start or focus an agent session to send this comment.",
+        level: "error",
+      });
+      cx?.notify();
+      return;
+    }
+
+    const ctx = this.getSessionContext();
+    const message = formatReviewAgentMessage([note], {
+      workspaceRoot: ctx.workspaceRoot,
+      fallbackRoot: this.root,
+    });
+    const targetFileKey = note.fileKey;
+    const targetLine = note.line;
+    const targetSide = note.side;
+
+    this.sendingInlineComment = true;
+    this.viewerNote = null;
+    cx?.notify();
+
+    this.dispatchMessageToAgent(
+      agent,
+      message,
+      {
+        reviewCount: 1,
+        mode: "inline",
+        onSuccess: (asyncCx) => {
+          notify({ title: "Review comment sent to agent", level: "success" });
+          if (
+            this.activeComment &&
+            this.activeComment.fileKey === targetFileKey &&
+            this.activeComment.line === targetLine &&
+            normalizeCommentSide(this.activeComment.side) === targetSide
+          ) {
+            this.cancelActiveComment(asyncCx);
+          }
+        },
+        onError: (e) => {
+          const msg = String(e?.message || e);
+          this.viewerNote = `Failed to send comment: ${msg}`;
+          notify({
+            title: "Failed to send comment to agent",
+            body: msg,
+            level: "error",
+          });
+        },
+        onFinally: (asyncCx) => {
+          this.sendingInlineComment = false;
+          try { asyncCx?.notify(); } catch {}
+        },
+      },
+      cx,
+    );
   }
 
   fileReviewKey(file) {
@@ -4096,6 +4186,7 @@ export default class ChangesReview extends View {
     if (isCurrentlyActive) {
       this.viewerMarkdownRendered = false;
       this.viewerMarkdownLoading = false;
+      this.hoveredDiffRowKey = null;
       this.viewerMarkdownLoadGen = (this.viewerMarkdownLoadGen || 0) + 1;
       cx?.notify();
       return;
@@ -4103,6 +4194,7 @@ export default class ChangesReview extends View {
 
     this.viewerMarkdownRendered = true;
     this.viewerMarkdownFileId = fileId;
+    this.hoveredDiffRowKey = null;
     this.diffScrollbarDrag = null;
     if (this.activeComment) {
       this.cancelFocusCommentTask();
@@ -4301,6 +4393,7 @@ export default class ChangesReview extends View {
       this.reviewNavDisambig = null;
       this.reviewNavNotice = null;
       this.reviewHoveredTokenKey = null;
+      this.hoveredDiffRowKey = null;
       this.reviewHighlightRowIndex = null;
       this.reviewHighlightLine = null;
       this.reviewHighlightCol = null;
@@ -4354,18 +4447,6 @@ export default class ChangesReview extends View {
           return this.rows.findIndex((r) => r.number === targetLine);
         };
 
-        if (shouldConsumeDirectives && diff?.focusLine != null) {
-          const rowIdx = findRowForTarget(diff.focusLine, diff.focusSide);
-          if (rowIdx >= 0) {
-            const ctxNow = this.getSessionContext();
-            const cMap = this.buildCommentMapForFile(openFile.key, ctxNow);
-            const layout = this.computeDiffRowLayout(cMap, this.getReviewWrapCols(), openFile.key);
-            this.diffScrollPx = computeDiffScrollOffsetForRow(layout, rowIdx, this.getDiffViewportHeight(), "center");
-          }
-        } else if (prevOpenKey !== openFile.key || opts.forceScrollTop) {
-          this.diffScrollPx = 0;
-        }
-
         if (diff?.openCommentLine != null && diff?.openCommentLine !== undefined && shouldConsumeDirectives) {
           const commentSide = normalizeCommentSide(diff.openCommentSide);
           const rowIdx = findRowForTarget(diff.openCommentLine, commentSide);
@@ -4380,6 +4461,18 @@ export default class ChangesReview extends View {
             cur ? cur.text : "",
             asyncCx,
           );
+        }
+
+        if (shouldConsumeDirectives && diff?.focusLine != null) {
+          const rowIdx = findRowForTarget(diff.focusLine, diff.focusSide);
+          if (rowIdx >= 0) {
+            const ctxNow = this.getSessionContext();
+            const cMap = this.buildCommentMapForFile(openFile.key, ctxNow);
+            const layout = this.computeDiffRowLayout(cMap, this.getReviewWrapCols(), openFile.key);
+            this.diffScrollPx = computeDiffScrollOffsetForRow(layout, rowIdx, this.getDiffViewportHeight(), "center");
+          }
+        } else if (prevOpenKey !== openFile.key || opts.forceScrollTop) {
+          this.diffScrollPx = 0;
         }
       } catch (e) {
         if (this._viewerClosed || gen !== this.viewerLoadGen) return;
@@ -4464,6 +4557,7 @@ export default class ChangesReview extends View {
   setLines(lines, filePath = "", gapOpts = null) {
     const baseRows = diffRows(lines, filePath);
     this.rows = gapOpts ? annotateDiffGaps(baseRows, gapOpts) : baseRows;
+    this.hoveredDiffRowKey = null;
     this.viewerSourceFilePath = filePath || "";
     this.diffWidth = computeDiffContentWidth(this.rows);
   }
@@ -4520,6 +4614,7 @@ export default class ChangesReview extends View {
 
     const oldScrollPx = this.diffScrollPx || 0;
     this.rows = result.rows;
+    this.hoveredDiffRowKey = null;
     this.diffWidth = computeDiffContentWidth(this.rows);
     const newLayout = this.computeDiffRowLayout(commentMap, wrapCols, openKey);
     this.diffScrollPx = computeAnchorPreservedScrollPx(
@@ -4690,13 +4785,18 @@ export default class ChangesReview extends View {
     const len = rows.length;
     const activeOpenKey = openKey || this.open || "";
 
+    const active = this.activeComment && this.activeComment.fileKey === activeOpenKey ? this.activeComment : null;
+    const activeLine = active ? active.line : null;
+    const activeSide = active ? normalizeCommentSide(active.side) : "";
+    const activeSig = active ? `${activeLine}:${activeSide}` : "";
+
     let commentSig = "";
     if (commentMap && commentMap.size > 0) {
       commentMap.forEach((rec, cKey) => {
         commentSig += `${cKey}:${rec?.text?.length || 0};`;
       });
     }
-    const cacheSig = `${len}|${wrapCols}|${activeOpenKey}|${commentSig}`;
+    const cacheSig = `${len}|${wrapCols}|${activeOpenKey}|${activeSig}|${commentSig}`;
     if (
       this._rowLayoutCache &&
       this._rowLayoutCache.rows === rows &&
@@ -4720,11 +4820,12 @@ export default class ChangesReview extends View {
       let h = Math.max(1, lineCount) * REVIEW_ROW_HEIGHT;
       if (r.number !== undefined) {
         const rowSide = r.kind === "-" ? "old" : "new";
-        const existing = commentMap ? commentMap.get(buildCommentKey(activeOpenKey, r.number, rowSide)) : null;
-        if (existing) {
-          const cLines = this.getWrappedCommentLines(existing.text, wrapCols);
-          h += 13 + cLines.length * 16;
-        }
+        const hasActiveComposer = Boolean(active && r.number === activeLine && rowSide === activeSide);
+        const existing = !hasActiveComposer && commentMap
+          ? commentMap.get(buildCommentKey(activeOpenKey, r.number, rowSide))
+          : null;
+        const savedCommentLineCount = existing ? this.getWrappedCommentLines(existing.text, wrapCols).length : 0;
+        h += computeDiffRowExtraHeight({ hasActiveComposer, savedCommentLineCount });
       }
       heights[i] = h;
     }
@@ -4774,6 +4875,7 @@ export default class ChangesReview extends View {
     const next = Math.max(0, Math.min(maxScrollPx, prev + Math.round(deltaPx)));
     if (next !== this.diffScrollPx) {
       this.diffScrollPx = next;
+      this.hoveredDiffRowKey = null;
       cx?.notify();
     }
   }
@@ -4851,6 +4953,14 @@ export default class ChangesReview extends View {
         timerCx.notify();
       });
     }
+  }
+
+  handleDiffRowHover(hovered, rowKey, cx) {
+    if (this._viewerClosed) return;
+    const next = resolveNextHoveredDiffRowKey(this.hoveredDiffRowKey, hovered, rowKey);
+    if (next === this.hoveredDiffRowKey) return;
+    this.hoveredDiffRowKey = next;
+    cx?.notify?.();
   }
 
   handleReviewTokenHover(nextKey, tokenKey, cx) {
@@ -5378,7 +5488,7 @@ export default class ChangesReview extends View {
     });
   }
 
-  diffRow(rowObj, rowIndex, t, p, dt, commentMap, activeOpenKey = null, wrapCols = 96, expectedHeight = REVIEW_ROW_HEIGHT, openFile = null, diffRowLayout = null) {
+  diffRow(rowObj, rowIndex, t, p, dt, commentMap, activeOpenKey = null, wrapCols = 96, expectedHeight = REVIEW_ROW_HEIGHT, openFile = null, diffRowLayout = null, sansFont = null) {
     const { kind, number, text, tokens, gap } = rowObj;
     const openKey = activeOpenKey || this.open || "none";
     const rowId = `diff-row-${openKey}-${rowIndex}`;
@@ -5563,6 +5673,8 @@ export default class ChangesReview extends View {
       this.activeComment.line === number &&
       normalizeCommentSide(this.activeComment.side) === rowSide
     );
+    const hoverRowKey = isCommentable ? buildDiffHoverRowKey(openKey, rowIndex) : null;
+    const isRowHovered = Boolean(hoverRowKey && this.hoveredDiffRowKey === hoverRowKey);
 
     const isAdd = kind === "+";
     const isDel = kind === "-";
@@ -5686,9 +5798,49 @@ export default class ChangesReview extends View {
           .hover((s) => s.bg(hoverBg))
         )
         .child(
-          div().w(36).pr(6).flex_none().border_r(1).border_color(p.line).text_right()
-            .text_color(isHighlightedRow ? p.signalRedInk : (existing || isActive ? p.inkPrimary : diffColor || p.inkMuted))
-            .child(!isFirstSeg || number === undefined ? "\u00a0" : String(number))
+          shouldShowDiffCommentButton({ isCommentable, isFirstSeg, isHovered: isRowHovered })
+            ? h_flex()
+                .w(36)
+                .h_full()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .border_r(1)
+                .border_color(p.line)
+                .child(
+                  h_flex()
+                    .id(`diff-comment-btn-${openKey}-${rowIndex}`)
+                    .w(24)
+                    .h(16)
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(RADIUS_XS)
+                    .border_1()
+                    .border_color(existing || isActive ? p.signalRedLine : p.lineStrong)
+                    .bg(existing || isActive ? p.signalRedSoft : p.surface)
+                    .text_color(existing || isActive ? p.signalRedInk : p.inkSecondary)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(p.signalRed).border_color(p.signalRed).text_color(p.accentForeground))
+                    .tooltip(existing ? `Edit comment on line ${number}` : `Add comment on line ${number}`)
+                    .on_mouse_down("left", (_e, stopCx) => stopCx.stop_propagation())
+                    .on_click((_e, clickCx) => {
+                      clickCx.stop_propagation();
+                      this.handleDiffRowActivate(rowIndex, openKey, clickCx);
+                    })
+                    .child(svg("mods/changes-review/icons/comment.svg").size(11).flex_none())
+                )
+            : h_flex()
+                .w(36)
+                .h_full()
+                .pr(6)
+                .flex_none()
+                .items_center()
+                .justify_end()
+                .border_r(1)
+                .border_color(p.line)
+                .text_color(isHighlightedRow ? p.signalRedInk : (existing || isActive ? p.inkPrimary : diffColor || p.inkMuted))
+                .child(!isFirstSeg || number === undefined ? "\u00a0" : String(number))
         )
         .child(
           div().w(10).flex_none().text_center().font_semibold()
@@ -5735,7 +5887,7 @@ export default class ChangesReview extends View {
         .child(renderSegContent(seg, wrapIdx));
 
     const codeHeight = Math.max(1, segments.length) * REVIEW_ROW_HEIGHT;
-    const row = segments.length <= 1
+    const baseRow = segments.length <= 1
       ? buildVisualSubRow(segments[0], true, true, 0)
       : v_flex().w_full().h(codeHeight).flex_none().overflow_hidden()
           .border_l(2)
@@ -5746,32 +5898,39 @@ export default class ChangesReview extends View {
           .hover((s) => s.bg(hoverBg))
           .children(segments.map((seg, idx) => buildVisualSubRow(seg, idx === 0, false, idx)));
 
-    if (!existing) {
-      return row
-        .id(rowId)
-        .when(isCommentable, (e) => e
-          .cursor_pointer()
-          .on_click((ev, clickCx) => {
-            if (isNavModifierHeld(ev?.modifiers || ev) || this.reviewCtrlHeld) return;
-            this.handleDiffRowActivate(rowIndex, openKey, clickCx);
-          })
-        );
+    const hasInlineAttachment = Boolean(isActive || existing);
+    const row = baseRow
+      .id(hasInlineAttachment ? `diff-code-row-${openKey}-${rowIndex}` : rowId)
+      .when(Boolean(hoverRowKey), (e) =>
+        e.on_hover((hovered, hoverCx) => this.handleDiffRowHover(hovered, hoverRowKey, hoverCx))
+      );
+
+    if (!hasInlineAttachment) {
+      return row;
+    }
+
+    if (isActive) {
+      const composerH = computeDiffRowExtraHeight({ hasActiveComposer: true });
+      const totalRowH = expectedHeight || (codeHeight + composerH);
+      return v_flex().id(rowId).w_full().h(totalRowH).flex_none().overflow_hidden()
+        .child(row)
+        .child(this.renderCommentComposer(p, commentMap, openKey, sansFont));
     }
 
     const commentLines = this.getWrappedCommentLines(existing.text, wrapCols);
-    const commentBoxH = 13 + commentLines.length * 16;
+    const commentBoxH = computeDiffRowExtraHeight({ savedCommentLineCount: commentLines.length });
     const totalRowH = expectedHeight || (codeHeight + commentBoxH);
 
     return v_flex().id(rowId).w_full().h(totalRowH).flex_none().overflow_hidden()
-      .cursor_pointer()
-      .on_click((ev, clickCx) => {
-        if (isNavModifierHeld(ev?.modifiers || ev) || this.reviewCtrlHeld) return;
-        this.handleDiffRowActivate(rowIndex, openKey, clickCx);
-      })
       .child(row)
       .child(
-        h_flex().w_full().min_w(0).h(commentBoxH).pl(12).pr(16).py(6).bg(p.canvas).border_y(1).border_color(p.line)
+        h_flex()
+          .id(`diff-saved-comment-${openKey}-${rowIndex}`)
+          .w_full().min_w(0).h(commentBoxH).pl(12).pr(16).py(6).bg(p.canvas).border_y(1).border_color(p.line)
           .cursor_pointer().hover((s) => s.bg(p.recessed))
+          .on_click((_ev, clickCx) => {
+            this.handleDiffRowActivate(rowIndex, openKey, clickCx);
+          })
           .child(
             h_flex().w_full().min_w(0).gap(8).items_start()
               .child(div().pt(2).flex_none().child(svg("mods/changes-review/icons/comment.svg").size(11).text_color(p.signalRedInk)))
@@ -5788,20 +5947,26 @@ export default class ChangesReview extends View {
   }
 
   /**
-   * Renders the docked review-comment composer below `#changes-diff-viewport`.
+   * Renders the inline review-comment composer directly underneath the target diff line
+   * (or below `#changes-diff-viewport` as a fallback when the line is absent from the diff).
    */
-  renderCommentComposer(p, commentMap, openKey) {
+  renderCommentComposer(p, commentMap, openKey, sansFont = null) {
     const active = this.activeComment;
     if (!active || active.fileKey !== openKey) return div();
     const activeSide = normalizeCommentSide(active.side);
     const existing = commentMap ? commentMap.get(buildCommentKey(openKey, active.line, activeSide)) : null;
-    const canSave = Boolean(this.commentText.trim());
+    const isSending = Boolean(this.sendingInlineComment);
+    const canAct = Boolean(this.commentText.trim()) && !isSending;
+    const labels = getInlineCommentActionLabels({ isExisting: Boolean(existing), isSending });
     const lineTitle = activeSide === "old" ? `Line ${active.line} (removed)` : `Line ${active.line}`;
     return v_flex().id("review-comment-composer").w_full().min_w(0).flex_none()
-      .px(10).py(8).gap(6).bg(p.canvas).border_y(1).border_color(p.line)
+      .h(REVIEW_INLINE_COMPOSER_HEIGHT)
+      .when(Boolean(sansFont), (el) => el.font_family(sansFont))
+      .pl(12).pr(16).py(8).gap(6).bg(p.canvas).border_y(1).border_color(p.line)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
       .child(
-        h_flex().w_full().min_w(0).items_center().justify_between().gap(8)
+        h_flex().w_full().min_w(0).h(24).items_center().justify_between().gap(8)
           .child(
             h_flex().items_center().gap(6).min_w(0).flex_1()
               .child(svg("mods/changes-review/icons/comment.svg").size(11).flex_none().text_color(p.signalRedInk))
@@ -5828,27 +5993,39 @@ export default class ChangesReview extends View {
       )
       .child(
         h_flex().w_full().min_w(0).h(24).gap(8).items_center().justify_between()
-          .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(p.inkMuted).child("Esc to cancel, Cmd/Ctrl+Enter to save"))
+          .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(p.inkMuted).child(
+            existing ? "Esc to cancel, Cmd/Ctrl+Enter to edit note" : "Esc to cancel, Cmd/Ctrl+Enter to add note"
+          ))
           .child(
             h_flex().flex_none().gap(6).items_center()
               .child(
-                h_flex().id("inline-cancel-btn").h(24).px(9).flex_none().items_center().rounded(RADIUS_SM)
-                  .border_1().border_color(p.lineStrong).bg(p.surface)
-                  .text_color(p.inkPrimary).text_size(11).font_medium().cursor_pointer()
-                  .hover((s) => s.border_color(p.lineInk).bg(p.surface))
+                h_flex().id("inline-cancel-btn").h(24).px(8).flex_none().items_center().rounded(RADIUS_SM)
+                  .text_color(p.inkSecondary).text_size(11).font_medium().cursor_pointer()
+                  .hover((s) => s.bg(p.recessed).text_color(p.inkPrimary))
                   .on_click((_e, cx) => this.cancelActiveComment(cx))
-                  .child("Cancel")
+                  .child(labels.cancelLabel)
               )
               .child(
-                h_flex().id("inline-save-btn").h(24).px(10).flex_none().items_center().rounded(RADIUS_SM)
+                h_flex().id("inline-save-btn").h(24).px(9).flex_none().items_center().rounded(RADIUS_SM)
                   .border_1()
-                  .border_color(canSave ? p.signalRed : p.line)
-                  .bg(canSave ? p.signalRed : p.recessed)
-                  .text_color(canSave ? p.accentForeground : p.inkMuted)
+                  .border_color(canAct ? p.lineStrong : p.line)
+                  .bg(canAct ? p.surface : p.recessed)
+                  .text_color(canAct ? p.inkPrimary : p.inkMuted)
+                  .text_size(11).font_medium()
+                  .when(canAct, (e) => e.cursor_pointer().hover((s) => s.border_color(p.lineInk).bg(p.surface)).on_click((_e, cx) => this.saveActiveComment(cx)))
+                  .child(labels.saveLabel)
+              )
+              .child(
+                h_flex().id("inline-send-now-btn").h(24).px(10).gap(5).flex_none().items_center().rounded(RADIUS_SM)
+                  .border_1()
+                  .border_color(canAct ? p.signalRed : p.line)
+                  .bg(canAct ? p.signalRed : p.recessed)
+                  .text_color(canAct ? p.accentForeground : p.inkMuted)
                   .text_size(11).font_semibold()
-                  .when(canSave, (e) => e.cursor_pointer().hover((s) => s.opacity(0.92)))
-                  .on_click((_e, cx) => this.saveActiveComment(cx))
-                  .child(existing ? "Update" : "Save")
+                  .tooltip("Send this comment directly to the active agent without saving it to Review notes")
+                  .when(canAct, (e) => e.cursor_pointer().hover((s) => s.opacity(0.92)).on_click((_e, cx) => this.sendActiveCommentNow(cx)))
+                  .child(svg("mods/changes-review/icons/send.svg").size(10.5).flex_none())
+                  .child(labels.sendNowLabel)
               )
           )
       );
@@ -6124,6 +6301,7 @@ export default class ChangesReview extends View {
           const nextPx = resolveDiffScrollbarDragPx(thumbTop, drag.trackHeight, drag.thumbHeight, drag.maxScrollPx);
           if (nextPx !== this.diffScrollPx) {
             this.diffScrollPx = nextPx;
+            this.hoveredDiffRowKey = null;
             dirty = true;
           }
         }
@@ -6225,6 +6403,7 @@ export default class ChangesReview extends View {
           } else if (k === "home") {
             if (this.diffScrollPx !== 0) {
               this.diffScrollPx = 0;
+              this.hoveredDiffRowKey = null;
               cx.notify();
             }
             cx.stop_propagation();
@@ -6232,6 +6411,7 @@ export default class ChangesReview extends View {
             const maxPx = Math.max(0, diffRowLayout.totalHeight - diffViewportH);
             if (this.diffScrollPx !== maxPx) {
               this.diffScrollPx = maxPx;
+              this.hoveredDiffRowKey = null;
               cx.notify();
             }
             cx.stop_propagation();
@@ -6290,7 +6470,7 @@ export default class ChangesReview extends View {
               if (diffSlice && diffRowLayout && this.rows.length > 0) {
                 for (let i = diffSlice.start; i < diffSlice.end; i++) {
                   visibleRowEls.push(
-                    this.diffRow(this.rows[i], i, t, p, dt, commentMap, openKey, wrapCols, diffRowLayout.heights[i], openFile, diffRowLayout)
+                    this.diffRow(this.rows[i], i, t, p, dt, commentMap, openKey, wrapCols, diffRowLayout.heights[i], openFile, diffRowLayout, fonts.sans)
                   );
                 }
               }
@@ -6332,6 +6512,12 @@ export default class ChangesReview extends View {
                 )
                 .child(
                   div().id("changes-diff-wrap").size_full().relative().overflow_hidden().font_family(mono).text_size(11.5)
+                    .on_hover((hovered, hoverCx) => {
+                      if (!hovered && this.hoveredDiffRowKey !== null) {
+                        this.hoveredDiffRowKey = null;
+                        hoverCx.notify();
+                      }
+                    })
                     .when(visibleRowEls.length > 0 && Boolean(diffSlice), (el) => el
                       .child(
                         v_flex()
@@ -6380,6 +6566,7 @@ export default class ChangesReview extends View {
                                 diffScrollbar.thumbHeight,
                                 diffScrollbar.maxScrollPx,
                               );
+                              this.hoveredDiffRowKey = null;
                             }
                             dragCx.notify();
                           })
@@ -6411,8 +6598,16 @@ export default class ChangesReview extends View {
                 );
             })()
       )
-      .when(!markdownActive && Boolean(this.activeComment && this.activeComment.fileKey === openKey), (el) =>
-        el.child(this.renderCommentComposer(p, commentMap, openKey))
+      .when(
+        !markdownActive &&
+        Boolean(this.activeComment && this.activeComment.fileKey === openKey) &&
+        !this.rows.some((r) =>
+          r &&
+          r.number !== undefined &&
+          r.number === this.activeComment.line &&
+          (r.kind === "-" ? "old" : "new") === normalizeCommentSide(this.activeComment.side)
+        ),
+        (el) => el.child(this.renderCommentComposer(p, commentMap, openKey, fonts.sans))
       )
       .when(Boolean(this.reviewNavLoading && !this.reviewNavDisambig), (el) =>
         el.child(
