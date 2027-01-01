@@ -208,7 +208,11 @@ moduleApi.registerHooks({
                 if (prop === "pl" || prop === "pr" || prop === "px" || prop === "max_w" || prop === "left" || prop === "right" || prop === "bottom" || prop === "w") {
                   return (v) => { target._styles[prop] = v; return proxy; };
                 }
+                if (prop === "justify_center" || prop === "flex_1" || prop === "w_full") {
+                  return () => { target._styles[prop] = true; return proxy; };
+                }
                 if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
+                if (prop === "on_size_change") return (fn) => { target._handlers.size_change = fn; return proxy; };
                 if (prop === "on_hover") return (fn) => { target._handlers.hover = fn; return proxy; };
                 if (prop === "on_scroll_wheel") return (fn) => { target._handlers.scroll_wheel = fn; return proxy; };
                 if (prop === "on_mouse_down") return (_btn, fn) => { target._handlers.mouse_down = fn; return proxy; };
@@ -2401,17 +2405,26 @@ describe("AgentChat end-to-end functional flows", () => {
     await view.sendComposerMessage(cx);
     assert.equal(sentPayloads.length, 0);
 
-    // 3. Rendered queue card displays English labels: Send now, Edit, Delete, and matches composer width exactly
+    // 3. Rendered queue card displays English labels: Send now, Edit, Delete, and matches composer width natively
     view.contentWidth = 1280;
     const queueTree = view.render(cx);
     const wrap = findById(queueTree, "agent-chat-queue-wrap");
     const card = findById(queueTree, "agent-chat-queue-card");
+    const shell = findById(queueTree, "agent-chat-composer-shell");
+    const composerInner = shell?._children?.[0];
     assert.ok(wrap, "queued messages wrapper must render");
     assert.ok(card, "queued messages card must render above composer");
-    const expectedPad = view.columnPad();
-    assert.equal(wrap._styles.pl, expectedPad, "queue wrapper pl must match composer columnPad()");
-    assert.equal(wrap._styles.pr, expectedPad, "queue wrapper pr must match composer columnPad()");
-    assert.equal(card._styles.max_w, undefined, "queue card must not override composer column width with fixed max_w");
+    assert.ok(shell, "composer shell must render");
+    assert.equal(wrap._styles.pl, undefined, "queue wrapper must not use JS-computed pl padding");
+    assert.equal(wrap._styles.pr, undefined, "queue wrapper must not use JS-computed pr padding");
+    assert.equal(wrap._styles.px, 24, "queue wrapper must use native min horizontal padding");
+    assert.equal(wrap._styles.justify_center, true, "queue wrapper must center via GPUI flex");
+    assert.equal(shell._styles.pl, undefined, "composer shell must not use JS-computed pl padding");
+    assert.equal(shell._styles.pr, undefined, "composer shell must not use JS-computed pr padding");
+    assert.equal(shell._styles.px, 24, "composer shell must use native min horizontal padding");
+    assert.equal(shell._styles.justify_center, true, "composer shell must center via GPUI flex");
+    assert.equal(card._styles.max_w, 740, "queue card must share native max_w(740) column width");
+    assert.equal(composerInner._styles.max_w, 740, "composer inner column must share native max_w(740) column width");
     const cardText = collectText(card).join(" ");
     assert.match(cardText, /2 queued messages/);
     assert.match(cardText, /Follow-up step one/);
@@ -4463,5 +4476,94 @@ describe("AgentChat end-to-end functional flows", () => {
       globalThis.window = prevWindow;
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("centers all chat bands natively with px(24) + max_w(740) so panel width changes never squeeze text", async () => {
+    const findById = (node, id) => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === id) return node;
+      for (const ch of node._children || []) {
+        const hit = findById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    setWorld({
+      activeTabId: "tb-a",
+      mainStackActive: "main-chat",
+      agentsList: [
+        { address: "t1", pane: "p1", tab: "tb-a", status: "working", since: Date.now() - 5000, app: "claude", focused: true },
+      ],
+    });
+
+    const cx = createFakeCx();
+    const view = new AgentChat();
+    view.init({}, cx);
+    view.activeAgent = mockState.agents[0];
+    view.activeAgentKey = "tb-a::t1";
+    view.activeTabId = "tb-a";
+    // Simulate stale wide width (e.g. panel closed on previous space)
+    view.contentWidth = 2300;
+    view.rootWidth = 2300;
+    view.groupedItems = [
+      { id: "u-1", kind: "user", text: "Compare approaches" },
+      { id: "a-1", kind: "assistant", markdown: "See [main.js](file:///repo/main.js)." },
+    ];
+    view.slashOpen = true;
+    view.slashQuery = "/";
+    view.messageQueue.enqueue("tb-a::t1", {
+      rawText: "Follow up",
+      attachments: [],
+      text: "Follow up",
+      now: Date.now(),
+    });
+    view.rebuildVisibleRows();
+
+    const tree = view.render(cx);
+    for (const bandId of [
+      "u-1",
+      "a-1",
+      "agent-chat-working",
+      "agent-chat-latest-links",
+      "agent-chat-queue-wrap",
+      "agent-chat-composer-shell",
+      "agent-chat-slash-layer",
+    ]) {
+      const band = findById(tree, bandId);
+      assert.ok(band, `expected centered band #${bandId}`);
+      assert.equal(band._styles.pl, undefined, `#${bandId} must not apply stale JS pl(pad)`);
+      assert.equal(band._styles.pr, undefined, `#${bandId} must not apply stale JS pr(pad)`);
+      assert.equal(band._styles.px, 24, `#${bandId} must apply native px(24)`);
+      assert.equal(band._styles.justify_center, true, `#${bandId} must center children via GPUI flex`);
+      const inner = band._children?.[0];
+      assert.ok(inner, `expected inner column inside #${bandId}`);
+      assert.equal(inner._styles.flex_1, true, `#${bandId} inner column must be flex_1()`);
+      assert.equal(inner._styles.max_w, 740, `#${bandId} inner column must clamp to max_w(740)`);
+    }
+
+    // Viewport resize 2300 -> 1800 updates contentWidth immediately without rebuilding rows
+    // because effective column width remains 740px on both sides.
+    await cx.flush();
+    let rebuildCount = 0;
+    const origRebuild = view.rebuildVisibleRows.bind(view);
+    view.rebuildVisibleRows = (...args) => {
+      rebuildCount += 1;
+      return origRebuild(...args);
+    };
+    const viewport = findById(tree, "agent-chat-viewport");
+    assert.ok(viewport?._handlers?.size_change, "expected viewport on_size_change handler");
+    viewport._handlers.size_change({ width: 1800, height: 800 }, cx);
+    assert.equal(view.contentWidth, 1800, "contentWidth must update immediately on size change");
+    await cx.flush({ maxAfterMs: 16 });
+    assert.equal(rebuildCount, 0, "effective width stayed 740px so rows must not rebuild");
+
+    // Shrinking below the 740px threshold triggers row rebuild via coalesced resize task
+    viewport._handlers.size_change({ width: 600, height: 800 }, cx);
+    assert.equal(view.contentWidth, 600);
+    await cx.flush({ maxAfterMs: 16 });
+    assert.equal(rebuildCount, 1, "shrinking effective width below 740px must rebuild rows");
+
+    view.close();
   });
 });

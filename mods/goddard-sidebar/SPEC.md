@@ -34,7 +34,8 @@ The `submodule-mod-goddard-sidebar` replaces Herdr's built-in `workspace-chrome`
     - Reads/writes `agents.sort`: `"priority" | "grouped"` (synchronized with `goddard.agentsState.sort`).
     - Reads/writes `space.colors`: `Record<spaceId, "ansi6" | "ansi3" | "ansi4" | "ansi5" | "ansi2" | "ansi1">`.
     - Reads/writes `sidebar.width` and `sidebar.collapsed` during explicit user rail toggles.
-  - Herdr commands: `mod.open`, `space.new`, `space.select`, `space.move`, `layout.resize`, `layout.hide`, `pane.focus`, `terminal.peek`, `terminal.pin`, `app.settings`.
+    - Reads `goddard.spacePanels` (read-only) during explicit space/agent click handlers to pre-sync `#panel` atomically before `space.select` / `pane.focus`.
+  - Herdr commands: `mod.open`, `space.new`, `space.select`, `space.move`, `layout.resize`, `layout.hide`, `layout.show`, `layout.select`, `pane.focus`, `terminal.peek`, `terminal.pin`, `app.settings`.
 - **Allowed deps:**
   - `gpui-kit`: `View`, `div`, `image`, `svg`.
   - `gpui-base`: `v_flex`, `h_flex`, `ScrollHandle`.

@@ -731,3 +731,36 @@ export function buildAgentsVirtualItems({
 
   return { items, heights };
 }
+
+export const SIDEBAR_PANEL_IDS = ["files", "changes", "git"];
+
+/**
+ * Plan atomic #panel visibility/stack pre-synchronization when the user clicks
+ * a space or agent in another space, eliminating the 1-frame deferred pop-in.
+ */
+export function planSpacePanelPreSync({
+  targetSpaceId,
+  activeSpaceId,
+  spacePanels = null,
+  currentPanelVisible = false,
+  currentPanelActive = null,
+  enabledPanels = SIDEBAR_PANEL_IDS,
+} = {}) {
+  if (!targetSpaceId || targetSpaceId === activeSpaceId) return null;
+  const stored =
+    spacePanels && typeof spacePanels === "object" && !Array.isArray(spacePanels)
+      ? spacePanels[targetSpaceId] ?? null
+      : null;
+  const want =
+    typeof stored === "string" &&
+    Array.isArray(enabledPanels) &&
+    enabledPanels.includes(stored)
+      ? stored
+      : null;
+  const now = currentPanelVisible ? currentPanelActive ?? null : null;
+  if (want === now) return null;
+  return {
+    action: want ? "show" : "hide",
+    child: want,
+  };
+}

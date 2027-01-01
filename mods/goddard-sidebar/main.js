@@ -69,6 +69,7 @@ import {
   trackAgentChanges,
   sortAndGroupAgents,
   buildAgentsVirtualItems,
+  planSpacePanelPreSync,
 } from "./sidebar-logic.js";
 
 const ICON_DIR = "mods/goddard-sidebar/icons";
@@ -93,6 +94,31 @@ function readSharedObject(key) {
   } catch {
     return {};
   }
+}
+
+function applyTargetSpacePanel(targetSpaceId) {
+  if (!targetSpaceId) return;
+  try {
+    const activeSpaceId = (spaces() ?? []).find((s) => s?.active)?.id ?? null;
+    const root = layout();
+    const panel = findLayoutNode(root, "panel");
+    const body = findLayoutNode(root, "panel-body");
+    const spacePanels = readSharedObject("goddard.spacePanels");
+    const plan = planSpacePanelPreSync({
+      targetSpaceId,
+      activeSpaceId,
+      spacePanels,
+      currentPanelVisible: Boolean(panel && !panel.hidden),
+      currentPanelActive: body?.active ?? null,
+    });
+    if (!plan) return;
+    if (plan.action === "show") {
+      run("layout.select", { stack: "panel-body", child: plan.child });
+      run("layout.show", { id: "panel" });
+    } else if (plan.action === "hide") {
+      run("layout.hide", { id: "panel" });
+    }
+  } catch {}
 }
 
 function toggleSidebarWidth() {
@@ -828,6 +854,7 @@ export default class GoddardSidebar extends View {
               const idx = (spaces() ?? []).findIndex((s) => s.id === w.id);
               if (idx !== -1) run("space.move", { id: from, index: idx + 1 });
             } else if (from === w.id) {
+              applyTargetSpacePanel(w.id);
               run("space.select", { id: w.id });
             }
             cx.notify();
@@ -917,7 +944,10 @@ export default class GoddardSidebar extends View {
           .tooltip(w.name)
           .when(w.active, (el) => el.bg(p.surface))
           .when(!w.active, (el) => el.hover((s) => s.bg(p.recessed)))
-          .on_click(() => run("space.select", { id: w.id }))
+          .on_click(() => {
+            applyTargetSpacePanel(w.id);
+            run("space.select", { id: w.id });
+          })
           .on_mouse_down("right", () => {
             openOverlay({
               mod: "goddard-modals",
@@ -1552,11 +1582,15 @@ export default class GoddardSidebar extends View {
           .cursor_pointer()
           .when(on, (el) => el.bg(p.surface).border_1().border_color(p.line))
           .hover((s) => s.bg(p.recessed))
-          .on_click(() =>
-            listedMap.has(k.address)
-              ? run("pane.focus", { terminal: k.address })
-              : run("terminal.peek", { terminal: k.address }),
-          )
+          .on_click(() => {
+            if (listedMap.has(k.address)) {
+              const targetSpace = (agents() ?? []).find((ag) => ag.address === k.address)?.space ?? a.space;
+              applyTargetSpacePanel(targetSpace);
+              run("pane.focus", { terminal: k.address });
+            } else {
+              run("terminal.peek", { terminal: k.address });
+            }
+          })
           .children(
             sub.lines.map((l) =>
               div()
@@ -1732,7 +1766,10 @@ export default class GoddardSidebar extends View {
             else if (this.hoveredAgent === a.address) this.hoveredAgent = null;
             cx.notify();
           })
-          .on_click(() => run("pane.focus", { pane: a.pane }))
+          .on_click(() => {
+            applyTargetSpacePanel(a.space);
+            run("pane.focus", { pane: a.pane });
+          })
           .when(Boolean(pic), (el) =>
             el.child(
               div()
@@ -1820,7 +1857,10 @@ export default class GoddardSidebar extends View {
           .tooltip(a.space_name || a.title || a.address)
           .when(a.focused, (el) => el.bg(p.surface))
           .when(!a.focused, (el) => el.hover((s) => s.bg(p.recessed)))
-          .on_click(() => run("pane.focus", { pane: a.pane }))
+          .on_click(() => {
+            applyTargetSpacePanel(a.space);
+            run("pane.focus", { pane: a.pane });
+          })
           .child(
             div()
               .flex_1()

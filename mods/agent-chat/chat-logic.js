@@ -337,15 +337,17 @@ export function groupChatItems(rawItems) {
 }
 
 export const CHAT_BODY_LINE_HEIGHT_MULT = 1.5;
+export const CHAT_COLUMN_MAX_WIDTH = 740;
+export const CHAT_COLUMN_MIN_PAD = 24;
 
 /**
  * Compute the actual inner column width (px) available to chat row content,
- * mirroring `columnPad()` in `mods/agent-chat/main.js`.
+ * mirroring the native GPUI centered flex column (`px(24)` + `max_w(740)`).
  */
 export function computeEffectiveColumnWidth(contentWidth = 720) {
-  const w = Math.max(320, Number(contentWidth) || 740);
-  const pad = Math.max(24, Math.floor((w - 740) / 2));
-  return Math.max(220, Math.min(740, w - pad * 2));
+  const w = Math.max(320, Number(contentWidth) || CHAT_COLUMN_MAX_WIDTH);
+  const pad = Math.max(CHAT_COLUMN_MIN_PAD, Math.floor((w - CHAT_COLUMN_MAX_WIDTH) / 2));
+  return Math.max(220, Math.min(CHAT_COLUMN_MAX_WIDTH, w - pad * 2));
 }
 
 /**

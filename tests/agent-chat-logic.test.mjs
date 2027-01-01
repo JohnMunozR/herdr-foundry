@@ -5,6 +5,8 @@ import path from "node:path";
 
 import {
   HERDR_SEEN_LABEL,
+  CHAT_COLUMN_MAX_WIDTH,
+  CHAT_COLUMN_MIN_PAD,
   resolveMainStackTarget,
   toggleTabChatMode,
   buildChatDraftKey,
@@ -3588,4 +3590,13 @@ test("createChatActivityStore isolates dispatch state, tracks observedWorking co
   assert.equal(store.size(), 2);
   store.clearAll();
   assert.equal(store.size(), 0);
+});
+
+test("CHAT_COLUMN_MAX_WIDTH and CHAT_COLUMN_MIN_PAD match computeEffectiveColumnWidth", () => {
+  assert.equal(CHAT_COLUMN_MAX_WIDTH, 740);
+  assert.equal(CHAT_COLUMN_MIN_PAD, 24);
+  assert.equal(computeEffectiveColumnWidth(2300), CHAT_COLUMN_MAX_WIDTH);
+  assert.equal(computeEffectiveColumnWidth(1800), CHAT_COLUMN_MAX_WIDTH);
+  assert.equal(computeEffectiveColumnWidth(600), 600 - CHAT_COLUMN_MIN_PAD * 2);
+  assert.equal(computeEffectiveColumnWidth(320), 320 - CHAT_COLUMN_MIN_PAD * 2);
 });

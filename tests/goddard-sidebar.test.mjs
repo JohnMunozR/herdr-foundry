@@ -48,6 +48,7 @@ import {
   trackAgentChanges,
   sortAndGroupAgents,
   buildAgentsVirtualItems,
+  planSpacePanelPreSync,
 } from "../mods/goddard-sidebar/sidebar-logic.js";
 
 describe("goddard-sidebar layout & theme helpers", () => {
@@ -490,5 +491,85 @@ describe("goddard-sidebar agents logic", () => {
     assert.equal(src.includes("ScrollHandle.new()"), true);
     assert.equal(src.includes(".overflow_y_scrollbar()"), true);
     assert.equal(src.includes("props() ?? {}"), true);
+  });
+
+  test("planSpacePanelPreSync computes atomic panel transitions on cross-space clicks", () => {
+    // Same space -> no-op
+    assert.equal(
+      planSpacePanelPreSync({
+        targetSpaceId: "s1",
+        activeSpaceId: "s1",
+        spacePanels: { s1: "files" },
+        currentPanelVisible: false,
+        currentPanelActive: "files",
+      }),
+      null,
+    );
+
+    // Target matches current panel state -> no-op
+    assert.equal(
+      planSpacePanelPreSync({
+        targetSpaceId: "s2",
+        activeSpaceId: "s1",
+        spacePanels: { s2: "changes" },
+        currentPanelVisible: true,
+        currentPanelActive: "changes",
+      }),
+      null,
+    );
+    assert.equal(
+      planSpacePanelPreSync({
+        targetSpaceId: "s2",
+        activeSpaceId: "s1",
+        spacePanels: { s2: null },
+        currentPanelVisible: false,
+        currentPanelActive: "files",
+      }),
+      null,
+    );
+
+    // Target wants panel open while hidden or showing a different panel
+    assert.deepEqual(
+      planSpacePanelPreSync({
+        targetSpaceId: "s2",
+        activeSpaceId: "s1",
+        spacePanels: { s2: "files" },
+        currentPanelVisible: false,
+        currentPanelActive: "git",
+      }),
+      { action: "show", child: "files" },
+    );
+    assert.deepEqual(
+      planSpacePanelPreSync({
+        targetSpaceId: "s2",
+        activeSpaceId: "s1",
+        spacePanels: { s2: "git" },
+        currentPanelVisible: true,
+        currentPanelActive: "files",
+      }),
+      { action: "show", child: "git" },
+    );
+
+    // Target wants panel hidden while open (including missing entry or unknown panel id)
+    assert.deepEqual(
+      planSpacePanelPreSync({
+        targetSpaceId: "s2",
+        activeSpaceId: "s1",
+        spacePanels: { s2: null },
+        currentPanelVisible: true,
+        currentPanelActive: "files",
+      }),
+      { action: "hide", child: null },
+    );
+    assert.deepEqual(
+      planSpacePanelPreSync({
+        targetSpaceId: "s2",
+        activeSpaceId: "s1",
+        spacePanels: { s2: "unknown-panel" },
+        currentPanelVisible: true,
+        currentPanelActive: "files",
+      }),
+      { action: "hide", child: null },
+    );
   });
 });

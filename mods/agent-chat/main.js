@@ -40,6 +40,8 @@ import {
 import * as fs from "fs/promises";
 import {
   CHAT_BODY_LINE_HEIGHT_MULT,
+  CHAT_COLUMN_MAX_WIDTH,
+  CHAT_COLUMN_MIN_PAD,
   CHAT_VIEW_KEY,
   DEFAULT_INITIAL_WINDOW,
   DEFAULT_SEND_ACTIONS,
@@ -3760,9 +3762,12 @@ export default class AgentChat extends View {
   }
 
   columnPad() {
-    const inner = computeEffectiveColumnWidth(this.contentWidth);
-    const total = Math.max(320, Number(this.contentWidth) || 740);
-    return Math.max(24, Math.floor((total - inner) / 2));
+    const total = Math.max(
+      320,
+      Number(this.rootWidth > 0 ? this.rootWidth : this.contentWidth) || CHAT_COLUMN_MAX_WIDTH,
+    );
+    const inner = computeEffectiveColumnWidth(total);
+    return Math.max(CHAT_COLUMN_MIN_PAD, Math.floor((total - inner) / 2));
   }
 
   getLayoutSettings() {
@@ -3783,18 +3788,18 @@ export default class AgentChat extends View {
 
   renderRow(item, renderCtx, cx, isLast = false, rowIndex = 0) {
     if (!item) return div().w_full().flex_none();
-    const { p, pad, chatFont, chatFontSize } = renderCtx;
+    const { p, chatFont, chatFontSize } = renderCtx;
     const enteredAt = item.id ? this.rowEnterTimes?.get(item.id) : null;
     const motion = enteredAt ? computeRowEnterMotion(enteredAt) : null;
     const rowId = item.id || `chat-row-${rowIndex}`;
     const body = this.renderItemBody(item, renderCtx, cx, rowId);
     const isExpandable = item.kind === "tool_group";
-    return div()
+    return h_flex()
       .id(rowId)
       .w_full()
       .flex_none()
-      .pl(pad)
-      .pr(pad)
+      .px(CHAT_COLUMN_MIN_PAD)
+      .justify_center()
       .pt(5)
       .pb(isLast ? 14 : 5)
       .when(Boolean(chatFont), (el) => el.font_family(chatFont))
@@ -3822,7 +3827,13 @@ export default class AgentChat extends View {
         }),
       )
       .on_mouse_down("right", (e, rCx) => this.handleRowSecondaryClick(rowId, e, rCx))
-      .child(body);
+      .child(
+        v_flex()
+          .flex_1()
+          .max_w(CHAT_COLUMN_MAX_WIDTH)
+          .min_w(0)
+          .child(body),
+      );
   }
 
   renderItemBody(item, renderCtx, cx, rowId = null) {
@@ -4806,19 +4817,20 @@ export default class AgentChat extends View {
 
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
-    const pad = this.columnPad();
 
-    return div()
+    return h_flex()
       .id("agent-chat-latest-links")
       .w_full()
-      .pl(pad)
-      .pr(pad)
+      .px(CHAT_COLUMN_MIN_PAD)
+      .justify_center()
       .pt(4)
       .pb(4)
       .flex_none()
       .child(
         h_flex()
-          .w_full()
+          .flex_1()
+          .max_w(CHAT_COLUMN_MAX_WIDTH)
+          .min_w(0)
           .gap(6)
           .flex_wrap()
           .items_center()
@@ -4987,7 +4999,6 @@ export default class AgentChat extends View {
     const displayActivity = activity || (!wantVisible && rawPresence > 0.001 ? this.lastWorkingActivity : null);
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
-    const pad = this.columnPad();
     const dockedState = showDockedMascot
       ? resolveDockedMascotState({
           activity,
@@ -5014,18 +5025,20 @@ export default class AgentChat extends View {
         })
       : [];
 
-    return div()
+    return h_flex()
       .id("agent-chat-working")
       .w_full()
       .h(Math.max(wantVisible ? 1 : 0, style.stripHeight))
       .overflow_hidden()
-      .pl(pad)
-      .pr(pad)
-      .flex()
+      .px(CHAT_COLUMN_MIN_PAD)
+      .justify_center()
       .items_start()
       .flex_none()
       .child(
         h_flex()
+          .flex_1()
+          .max_w(CHAT_COLUMN_MAX_WIDTH)
+          .min_w(0)
           .h(36)
           .items_center()
           .gap(8)
@@ -5105,19 +5118,20 @@ export default class AgentChat extends View {
     if (!card) return null;
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
-    const pad = this.columnPad();
     const isApproval = card.kind === "approval";
 
-    return div()
+    return h_flex()
       .w_full()
-      .pl(pad)
-      .pr(pad)
+      .px(CHAT_COLUMN_MIN_PAD)
+      .justify_center()
       .pt(10)
       .pb(8)
       .flex_none()
       .child(
         v_flex()
-          .w_full()
+          .flex_1()
+          .max_w(CHAT_COLUMN_MAX_WIDTH)
+          .min_w(0)
           .p(12)
           .gap(9)
           .rounded(RADIUS_SM)
@@ -7336,24 +7350,25 @@ export default class AgentChat extends View {
 
     const p = resolveEditorialPalette(t);
     const fonts = resolveEditorialFonts(settings?.());
-    const pad = this.columnPad();
     const headerLabel = items.length === 1 ? "Queued message" : `${items.length} queued messages`;
     const sendNowBg = withHexAlpha(p.signalRed, "24");
     const sendNowBorder = withHexAlpha(p.signalRed, "6b");
     const deleteHoverBg = withHexAlpha(p.signalRed, "1f");
 
-    return div()
+    return h_flex()
       .id("agent-chat-queue-wrap")
       .w_full()
-      .pl(pad)
-      .pr(pad)
+      .px(CHAT_COLUMN_MIN_PAD)
+      .justify_center()
       .pt(6)
       .pb(6)
       .flex_none()
       .child(
         v_flex()
           .id("agent-chat-queue-card")
-          .w_full()
+          .flex_1()
+          .max_w(CHAT_COLUMN_MAX_WIDTH)
+          .min_w(0)
           .rounded(RADIUS_MD)
           .bg(p.surface)
           .border_1()
@@ -7560,7 +7575,6 @@ export default class AgentChat extends View {
     });
     const canSend = hasInput && (willQueue || !isSending);
     const isFocused = Boolean(this.composer?.is_focused?.());
-    const pad = this.columnPad();
     const { chatFont, chatFontSize } = this.getLayoutSettings();
     const bodyFont = chatFont || fonts.sans;
     const { activeState } = this.getActiveModelInfo(agent, pane);
@@ -7597,11 +7611,11 @@ export default class AgentChat extends View {
     const splitMenuOpen = this.activeQuickMenu === "send-actions";
     const splitDividerColor = sendActive ? withHexAlpha(p.accentForeground, "38") : p.lineStrong;
 
-    return div()
+    return h_flex()
       .id("agent-chat-composer-shell")
       .w_full()
-      .pl(pad)
-      .pr(pad)
+      .px(CHAT_COLUMN_MIN_PAD)
+      .justify_center()
       .pt(6)
       .pb(14)
       .flex_none()
@@ -7625,7 +7639,9 @@ export default class AgentChat extends View {
       })
       .child(
         v_flex()
-          .w_full()
+          .flex_1()
+          .max_w(CHAT_COLUMN_MAX_WIDTH)
+          .min_w(0)
           .gap(4)
           .child(
             v_flex()
@@ -8247,16 +8263,20 @@ export default class AgentChat extends View {
               const zoom = Math.max(0.25, Number(settings?.()?.zoom) || 1);
               const nextW = Math.round((size?.width || 720) / zoom);
               const nextH = Math.round((size?.height || 0) / zoom);
-              const widthChanged = Math.abs(nextW - this.contentWidth) >= 8;
+              const prevW = this.contentWidth;
+              const widthChanged = Math.abs(nextW - prevW) >= 8;
               const heightChanged = nextH > 0 && Math.abs(nextH - (this.viewportHeight || 0)) >= 8;
-              if (widthChanged || heightChanged) {
+              const prevBucket = Math.floor(computeEffectiveColumnWidth(prevW) / 16);
+              const nextBucket = Math.floor(computeEffectiveColumnWidth(nextW) / 16);
+              const effectiveWidthChanged = prevBucket !== nextBucket;
+              if (widthChanged) this.contentWidth = nextW;
+              if (heightChanged) this.viewportHeight = nextH;
+              if (effectiveWidthChanged || heightChanged || (widthChanged && (this.activeQuickMenu || this.mascotDockFlight))) {
                 try { this.resizeTask?.cancel(); } catch {}
-                this.resizeTask = cx.timer.after(16, (cx) => {
+                this.resizeTask = cx.timer.after(16, (resizeCx) => {
                   this.resizeTask = null;
-                  if (widthChanged) this.contentWidth = nextW;
-                  if (heightChanged) this.viewportHeight = nextH;
-                  if (widthChanged) this.rebuildVisibleRows();
-                  cx.notify();
+                  if (effectiveWidthChanged) this.rebuildVisibleRows();
+                  resizeCx.notify();
                 });
               }
             })
@@ -8531,13 +8551,21 @@ export default class AgentChat extends View {
         })
         .when(Boolean(slashPopover), (el) =>
           el.child(
-            div()
+            h_flex()
               .id("agent-chat-slash-layer")
               .absolute()
               .bottom(floatingBottom)
-              .left(pad)
-              .right(pad)
-              .child(slashPopover),
+              .left(0)
+              .right(0)
+              .px(CHAT_COLUMN_MIN_PAD)
+              .justify_center()
+              .child(
+                v_flex()
+                  .flex_1()
+                  .max_w(CHAT_COLUMN_MAX_WIDTH)
+                  .min_w(0)
+                  .child(slashPopover),
+              ),
           ),
         )
         .when(Boolean(modelPopover || quickPopover), (el) =>
